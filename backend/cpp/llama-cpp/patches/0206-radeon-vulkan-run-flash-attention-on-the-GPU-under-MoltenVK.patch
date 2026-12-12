@@ -1,0 +1,135 @@
+Author: Maxim Osipov <maxim.osipov@gmail.com>
+Adapted-by: rebased onto LLAMA_VERSION 2fff9e6ba for the Radeon Pro 5500M fork
+
+vulkan: run flash attention on the GPU under MoltenVK
+
+FLASH_ATTN_EXT was unsupported on Vulkan for AMD Macs, so llama.cpp sent
+every attention op to the CPU. The cause is a chain: upstream clears
+subgroup_shuffle on Apple/AMD (issue 15846), and supports_op rejects scalar
+FA whenever shuffle+vote are missing, because the shader uses
+subgroupShuffleXor and subgroupAll. test-backend-ops support -o
+FLASH_ATTN_EXT reported 0 of 5097 cases supported.
+
+Re-enabling shuffle is not the answer -- with it forced on, all 3242
+runnable FA cases fail at err 0.4-0.8, so MoltenVK does mistranslate it.
+(MUL_MAT still passes, so that disable was never protecting matmul.)
+
+The scalar shader already has a subgroup-free path selected by SubGroupSize
+== 0, with shared-memory reductions. One dependency was left outside it: the
+mask block-skip called subgroupAll unconditionally. Guard that with a
+workgroup reduction over shared memory, allow supports_op to accept scalar
+FA on this platform, and select disable_subgroups in the FA tuning.
+
+  test-backend-ops -o FLASH_ATTN_EXT   0 supported  ->  4749 OK / 10 FAIL
+  (the 10 are marginal: err 0.0007-0.0015 against a 5e-4 tolerance)
+
+Measured on a Radeon Pro 5500M, counterbalanced (Qwen3-4B-Instruct-2507
+Q4_K_M, -ngl 99, 120s cooldowns):
+
+  fa off                 pp512 59.0    tg128 36.4
+  fa on (was CPU)        pp512 68-71   tg128 10.2-10.8
+  fa on (now GPU)        pp512 59.2    tg128 38.1
+
+Decode goes from a 3.5x penalty to a 4.7% gain, and quantized KV -- which
+requires FA and was therefore unusable -- now runs at 36.7 tg128 with
+-ctk q4_0 -ctv q4_0, making ~128K context practical on a 4 GB card.
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 20 +++++++++--
+ .../vulkan-shaders/flash_attn.comp            | 34 ++++++++++++++-----
+ 2 files changed, 44 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index cbe850ddd..196e424bd 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1306,7 +1306,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+     // compute, so the sizes requested above are advisory at best. Allows A/B-ing the
+     // subgroup FA path against the shared-memory one in a single binary, which is the only
+     // way to counterbalance the comparison on a machine that drifts this much.
+-    if (device->vendor_id == VK_VENDOR_ID_AMD && getenv("GGML_VK_FA_NO_SUBGROUPS")) {
++    if (device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) {
+         result.subgroup_size = device->subgroup_size;
+         result.disable_subgroups = true;
+     }
+@@ -5321,7 +5321,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+ #ifdef __APPLE__
+         // mac-radeon-ai: extend the AMD subgroup_shuffle workaround to Intel iGPUs too
+         // (same MoltenVK subgroup mistranslation, see subgroup_arithmetic above).
+-        if (device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) {
++        // mac-radeon-ai: this disable is what makes FLASH_ATTN_EXT unsupported on Vulkan
++        // (the scalar path requires subgroupShuffle + subgroupAll), so every FA op falls back
++        // to CPU. The bug it guards against, issue 15846, is about subgroup *arithmetic*.
++        // Knob to test whether shuffle is actually mistranslated here or was disabled with it.
++        if ((device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) &&
++            !getenv("GGML_VK_ENABLE_SUBGROUP_SHUFFLE")) {
+             device->subgroup_shuffle = false;
+         }
+ #endif
+@@ -18200,7 +18205,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 }
+                 if (!coopmat2 && !(device->subgroup_shuffle && device->subgroup_vote)) {
+                     // scalar/coopmat1 FA uses subgroupShuffle/subgroupAll
++#ifdef __APPLE__
++                    // mac-radeon-ai: on MoltenVK those ops are mistranslated, so the flags
++                    // above are cleared -- which made FLASH_ATTN_EXT unsupported outright and
++                    // sent every attention op to the CPU. The scalar shader has a
++                    // subgroup-free path (SubGroupSize == 0, shared-memory reductions), so
++                    // take that instead of falling back off the GPU entirely.
++                    if (device->vendor_id != VK_VENDOR_ID_AMD && device->vendor_id != VK_VENDOR_ID_INTEL) {
++                        return false;
++                    }
++#else
+                     return false;
++#endif
+                 }
+                 return true;
+             }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+index 3422a9606..3d1e63bc2 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+@@ -260,14 +260,32 @@ void main() {
+                     }
+                 }
+                 // skip the block if the mask is entirely -inf
+-                bool all_less = subgroupAll(max_mask <= NEG_FLT_MAX_OVER_2);
+-                barrier();
+-                if (gl_SubgroupInvocationID == 0) {
+-                    tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : 0.0f;
+-                }
+-                barrier();
+-                [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+-                    max_mask = max(max_mask, tmpsh[s]);
++                if (SubGroupSize > 0) {
++                    bool all_less = subgroupAll(max_mask <= NEG_FLT_MAX_OVER_2);
++                    barrier();
++                    if (gl_SubgroupInvocationID == 0) {
++                        tmpsh[gl_SubgroupID] = all_less ? NEG_FLT_MAX_OVER_2 : 0.0f;
++                    }
++                    barrier();
++                    [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
++                        max_mask = max(max_mask, tmpsh[s]);
++                    }
++                } else {
++                    // No-subgroup path: reduce the same max over the whole workgroup in
++                    // shared memory, indexed by gl_LocalInvocationID. Needed on drivers where
++                    // subgroup ops are mistranslated (MoltenVK) -- without this the mask
++                    // block-skip is the one remaining subgroup dependency in this shader.
++                    barrier();
++                    tmpsh[tid] = max_mask;
++                    barrier();
++                    [[unroll]] for (uint s = WorkGroupSize / 2; s > 0; s >>= 1) {
++                        if (tid < s) {
++                            tmpsh[tid] = max(tmpsh[tid], tmpsh[tid + s]);
++                        }
++                        barrier();
++                    }
++                    max_mask = tmpsh[0];
++                    barrier();
+                 }
+                 if (max_mask <= NEG_FLT_MAX_OVER_2) {
+                     continue;
+-- 
+2.41.0
+

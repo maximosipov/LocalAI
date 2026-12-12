@@ -39,52 +39,26 @@ LocalAI's llama backend is a **separate gRPC server process** built from a llama
 1. it must carry the **Vulkan fixes** for this GPU — subgroup matmul, the NaN-producing `SSM_SCAN`/`GATED_DELTA_NET` shaders, the q8_1 activation quantizer, the q8_0 vector-matmul guard, plus the two performance changes (emulated integer dot, and flash attention actually running on the GPU) — and
 2. it must be the **commit LocalAI pins** — `grpc-server.cpp` tracks llama.cpp's internal server API, which moves within days.
 
-So don't build from the llama.cpp fork's branch tip. Check out the pinned commit and cherry-pick the fix commits onto it:
+On this branch both come for free. The fixes ship as patches in `backend/cpp/llama-cpp/patches/0200-*` … `0209-*`, next to LocalAI's own, and `prepare.sh` applies every patch there to the pinned checkout. So the stock flow builds the right tree: `make grpc-server` clones the pin and grafts the gRPC server.
 
-```sh
-PIN="$(sed -n 's/^LLAMA_VERSION?=//p' backend/cpp/llama-cpp/Makefile)"
-
-git clone https://github.com/maximosipov/llama.cpp.git backend/cpp/llama-cpp/llama.cpp
-cd backend/cpp/llama-cpp/llama.cpp
-# Fetch the pinned commit explicitly by SHA. It is a plain master commit, not a tag,
-# and it is not necessarily an ancestor of the fork's branch, so a fork-only clone
-# will not have it.
-git fetch https://github.com/ggml-org/llama.cpp.git "$PIN"
-git checkout -b build "$PIN"
-# The fix commits from the fork's macbook-pro-2019-radeon-5500m-4gb branch, oldest
-# first. Explicit SHAs: upstream llama.cpp history has its own unrelated "vulkan: fix ..."
-# commits, so a message grep is not safe here.
-git cherry-pick 70eba8d88 4e95db0af eed919072 b89dfc7d9 06cacfa2b \
-                6cb05e920 46dd694fb 8f9c65cec ee68acdb2 35955f2b3
-git submodule update --init --recursive --depth 1
-cd ../../../..
-```
-
-| Commit | What it does |
+| Patch | What it does |
 |---|---|
-| `70eba8d88` | matmul subgroup correctness on MoltenVK (RDNA1 + older Intel iGPUs) |
-| `4e95db0af` | NaN `SSM_SCAN` / `GATED_DELTA_NET`: hybrid/state-space models (Granite-4.0-H, Qwen3.5) |
-| `eed919072` | diagnostic env knobs (opt-in, no default change) |
-| `b89dfc7d9` | disable subgroup clustered ops: fixes the q8_1 activation quantizer |
-| `06cacfa2b` | enable emulated integer dot for matmul: +68% prefill on older llama.cpp, but **slower on `2fff9e6ba`**: the wrappers turn it off with `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` |
-| `6cb05e920` | flash-attention subgroup diagnostic knob (superseded by the next one) |
-| `46dd694fb` | **run flash attention on the GPU**: it was silently falling back to CPU |
-| `8f9c65cec` | guard the broken q8_0 `mul_mat_vecq` path |
-| `ee68acdb2` | trust MoltenVK subgroups from 1.4.2 onwards |
-| `35955f2b3` | keep q8_0 off the flash-attention MMQ path |
+| `0200` | matmul subgroup correctness on MoltenVK (RDNA1 + older Intel iGPUs) |
+| `0201` | NaN `SSM_SCAN` / `GATED_DELTA_NET`: hybrid/state-space models (Granite-4.0-H, Qwen3.5) |
+| `0202` | diagnostic env knobs (opt-in, no default change) |
+| `0203` | disable subgroup clustered ops: fixes the q8_1 activation quantizer |
+| `0204` | emulated integer dot for matmul: +68% prefill on older pins, **slower on `2fff9e6ba`**, so the wrappers set `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` |
+| `0205` | flash-attention subgroup diagnostic knob (superseded by the next one) |
+| `0206` | **run flash attention on the GPU**: it was silently falling back to CPU |
+| `0207` | guard the broken q8_0 `mul_mat_vecq` path |
+| `0208` | trust MoltenVK subgroups from 1.4.2 onwards |
+| `0209` | keep q8_0 off the flash-attention MMQ path |
 
-Verified on 2026-12-12: the fork branch was rebased onto LocalAI's current pin, `2fff9e6ba`, so all ten sit directly on it and the result is the same code as the branch tip `3db5ddbbf` minus docs. The rebase needed hand ports in four of them, against upstream's reworked `SSM_SCAN`/`GATED_DELTA_NET` shaders and its split of the integer-dot flag into signed and mixed forms (the emulated path now sets `integer_dot_signed` too). LocalAI's own patches under `patches/` all apply on top. `prepare.sh` grafts on top and the backend builds. If a future `LLAMA_VERSION` bump makes them stop applying, the changes are narrow (`ggml-vulkan.cpp` plus a few `.comp` shaders): diff them off the branch and re-apply.
+They are the llama.cpp fork's commits rebased onto `2fff9e6ba` on 2026-12-12. Four needed hand ports, against upstream's reworked `SSM_SCAN`/`GATED_DELTA_NET` shaders and its split of the integer-dot flag into signed and mixed forms. Verified: from a clean checkout of the pin, all of LocalAI's patches and these ten apply, the backend builds, and chat, decisions and images work. If a future `LLAMA_VERSION` bump makes them stop applying, the changes are narrow (`ggml-vulkan.cpp` plus a few `.comp` shaders): re-port them.
 
-The pin matters for speed, not only for compiling. With the old pin `785322d17` the backend prefilled Gemma-4-E2B at about 75-79 tok/s; on `4c4ca5b18`, 220-258 tok/s. On `2fff9e6ba` a 6K-token prompt prefills at about 240 tok/s through LocalAI, and `llama-bench` pp512 on the same commit reaches 442 tok/s.
+The pin matters for speed, not only for compiling. With the old pin `785322d17` the backend prefilled Gemma-4-E2B at about 75-79 tok/s; on `4c4ca5b18`, 220-258 tok/s. On `2fff9e6ba`, with the integer dot off, `llama-bench` measures 1451 tok/s at 512 tokens and 267-271 tok/s at 11K.
 
-Then graft in LocalAI's gRPC server. **Run this once**: `prepare.sh` applies LocalAI's own patches (about fifty on v5) to the llama.cpp tree and is not idempotent. A second run reverses them (`patch` takes them as already applied) and the build then fails. `make grpc-server` runs `prepare.sh` itself whenever `llama.cpp/` is newer than `llama.cpp/tools/grpc-server/`, so `touch llama.cpp/tools/grpc-server` after grafting. To recover from a double run, re-apply the patch with `patch -d llama.cpp -p1 --forward < patches/0001-add-server-task-type-score.patch` and copy `server-context.cpp` and `server-task.h` from `llama.cpp/tools/server/` into `llama.cpp/tools/grpc-server/` again.
-
-```sh
-cd backend/cpp/llama-cpp
-mkdir -p llama.cpp/tools/grpc-server
-bash prepare.sh
-cd ../../..
-```
+`prepare.sh` is not idempotent: a second run reverses the patches (`patch` takes them as already applied) and the build then fails. `make grpc-server` runs it only when `llama.cpp/tools/grpc-server/` is missing or older than `llama.cpp/`, so after touching the checkout run `touch backend/cpp/llama-cpp/llama.cpp/tools/grpc-server`, or delete `backend/cpp/llama-cpp/llama.cpp` and start clean.
 
 ## 3. Build the Vulkan backend
 

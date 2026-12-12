@@ -1,0 +1,63 @@
+Author: Maxim Osipov <maxim.osipov@gmail.com>
+Adapted-by: rebased onto LLAMA_VERSION 2fff9e6ba for the Radeon Pro 5500M fork
+
+vulkan: add diagnostic env knobs (GGML_VK_FORCE_ARCH, GGML_VK_RM_KQ, GGML_VK_RM_STDQ, GGML_VK_FORCE_INTEGER_DOT)
+
+Debugging aids used to isolate the two correctness fixes on this branch and to
+reproduce this project's throughput measurements. Change no default behavior
+-- reading the env vars is opt-in and falls through to existing behavior when
+unset.
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index ca529de09..19c8a7ca1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -7,6 +7,18 @@
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+     vk::PhysicalDeviceProperties props = device.getProperties();
+ 
++    // mac-radeon-ai: allow forcing the architecture. MoltenVK does not expose
++    // VK_AMD_shader_core_properties, so the AMD branch below always falls through
++    // to OTHER on macOS and every RDNA tuning path is skipped -- even on a card
++    // (Radeon Pro 5500M = Navi14) that is unambiguously RDNA1.
++    if (const char * force_arch = getenv("GGML_VK_FORCE_ARCH")) {
++        if (strcmp(force_arch, "rdna1") == 0) { return vk_device_architecture::AMD_RDNA1; }
++        if (strcmp(force_arch, "rdna2") == 0) { return vk_device_architecture::AMD_RDNA2; }
++        if (strcmp(force_arch, "rdna3") == 0) { return vk_device_architecture::AMD_RDNA3; }
++        if (strcmp(force_arch, "gcn")   == 0) { return vk_device_architecture::AMD_GCN; }
++        if (strcmp(force_arch, "other") == 0) { return vk_device_architecture::OTHER; }
++    }
++
+     if (props.vendorID == VK_VENDOR_ID_AMD) {
+         const std::vector<vk::ExtensionProperties> ext_props = device.enumerateDeviceExtensionProperties();
+ 
+@@ -3616,6 +3628,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         rm_stdq = 2;
+         rm_stdq_int = 2;
+     }
++    // mac-radeon-ai: rows-per-workgroup overrides for tuning. rm_kq drives the
++    // K-quant matvec (q4_K/q6_K), which is ~54% of decode time on this stack.
++    if (const char * e = getenv("GGML_VK_RM_KQ"))   { rm_kq   = atoi(e); }
++    if (const char * e = getenv("GGML_VK_RM_STDQ")) { rm_stdq = atoi(e); }
+     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
+     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
+     auto const &rm_id = [&](uint32_t rows) {
+@@ -5327,6 +5343,11 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
+         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
+         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
++        // mac-radeon-ai: MoltenVK exposes VK_KHR_shader_integer_dot_product but reports
++        // *Accelerated=false (RDNA1 has no native int8 dot), so the mmvq path is off.
++        // Allow forcing it on to measure whether emulated int dot still beats float
++        // dequant on this driver. The signed variant is the one the MMQ path needs.
++        if (getenv("GGML_VK_FORCE_INTEGER_DOT")) { device->integer_dot_product = true; device->integer_dot_signed = true; }
+ 
+         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
+ 
+-- 
+2.41.0
+

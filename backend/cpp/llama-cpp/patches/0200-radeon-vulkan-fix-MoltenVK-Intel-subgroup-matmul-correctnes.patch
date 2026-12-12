@@ -1,0 +1,47 @@
+Author: Maxim Osipov <maxim.osipov@gmail.com>
+Adapted-by: rebased onto LLAMA_VERSION 2fff9e6ba for the Radeon Pro 5500M fork
+
+vulkan: fix MoltenVK/Intel subgroup matmul correctness on RDNA1 and older Intel iGPUs
+
+Vulkan matmul shaders on MoltenVK (Apple's Vulkan-over-Metal layer) produce
+incorrect results on this GPU class when they assume subgroup-uniform control
+flow that MoltenVK does not guarantee. Confirmed via test-backend-ops and via
+coherent-vs-gibberish inference output on an AMD Radeon Pro 5500M (RDNA1).
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 17d3bd544..ca529de09 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5276,8 +5276,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->subgroup_arithmetic = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&
+                                       (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eArithmetic);
+ #ifdef __APPLE__
+-        // Workaround for subgroup arithmetic failing on MoltenVK with AMD GPUs (issue 15846)
+-        if (device->vendor_id == VK_VENDOR_ID_AMD) {
++        // Workaround for subgroup arithmetic failing on MoltenVK with AMD GPUs (issue 15846).
++        // mac-radeon-ai: the same MoltenVK subgroup mistranslation also breaks Intel iGPUs
++        // (UHD 630): the subgroup mul_mat_vec shaders produce numerically wrong matmul
++        // (test-backend-ops -o MUL_MAT: every case fails, err 2-11) -> token-salad. Disabling
++        // subgroup arithmetic routes Intel to the non-subgroup shaders AMD already uses here.
++        if (device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) {
+             device->subgroup_arithmetic = false;
+         }
+ #endif
+@@ -5288,7 +5292,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->subgroup_shuffle = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&
+                                    (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eShuffle);
+ #ifdef __APPLE__
+-        if (device->vendor_id == VK_VENDOR_ID_AMD) {
++        // mac-radeon-ai: extend the AMD subgroup_shuffle workaround to Intel iGPUs too
++        // (same MoltenVK subgroup mistranslation, see subgroup_arithmetic above).
++        if (device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) {
+             device->subgroup_shuffle = false;
+         }
+ #endif
+-- 
+2.41.0
+

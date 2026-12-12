@@ -1,0 +1,92 @@
+Author: Maxim Osipov <maxim.osipov@gmail.com>
+Adapted-by: rebased onto LLAMA_VERSION 2fff9e6ba for the Radeon Pro 5500M fork
+
+vulkan: fix NaN SSM_SCAN/GATED_DELTA_NET output on MoltenVK/RDNA1
+
+Both shaders indexed a shared-memory reduction by gl_SubgroupInvocationID,
+which assumes a workgroup is laid out as one contiguous subgroup of
+SUBGROUP_SIZE -- not guaranteed on MoltenVK. Switch the shared-memory
+variants to gl_LocalInvocationID.x, the true linear thread index; subgroup-op
+variants (used on GPUs where subgroup arithmetic works) are unchanged.
+
+Verified via test-backend-ops -o SSM_SCAN -b Vulkan0 and
+-o GATED_DELTA_NET -b Vulkan0 (NaN/ERR~1.0 before, pass after), and via
+coherent output from Qwen3.5-4B and Granite-4.0-H-Micro on an AMD Radeon Pro
+5500M where output was previously garbage.
+
+---
+ .../vulkan-shaders/gated_delta_net.comp        | 18 +++++++++++++++---
+ .../ggml-vulkan/vulkan-shaders/ssm_scan.comp   | 11 +++++++++++
+ 2 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+index 75c32a067..458299a6b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+@@ -29,6 +29,16 @@ uint row_index(uint r, uint lane) {
+     return r * LANES_PER_COLUMN + lane;
+ }
+ 
++// mac-radeon-ai: subgroup-op variants need the real subgroup lane; the shared-memory
++// variant (used on MoltenVK, where subgroup arithmetic is disabled) must instead use the
++// linear workgroup index, because MoltenVK does not lay a workgroup out as one contiguous
++// subgroup of SUBGROUP_SIZE. local_size_x == SUBGROUP_SIZE so the range matches.
++#if USE_SUBGROUP_ADD || USE_SUBGROUP_CLUSTERED
++#define GDN_INVOCATION_ID gl_SubgroupInvocationID
++#else
++#define GDN_INVOCATION_ID gl_LocalInvocationID.x
++#endif
++
+ layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
+ 
+ layout(push_constant) uniform Parameters {
+@@ -68,7 +78,9 @@ shared FLOAT_TYPE temp[SUBGROUP_SIZE];
+ 
+ // This does a reduction across groups of LANES_PER_COLUMN
+ FLOAT_TYPE reduce_add_shmem(FLOAT_TYPE partial) {
+-    const uint lane = gl_SubgroupInvocationID;
++    // mac-radeon-ai: use gl_LocalInvocationID.x (not gl_SubgroupInvocationID) so the shmem
++    // index matches the linear workgroup layout on MoltenVK (see main() and ssm_scan.comp).
++    const uint lane = gl_LocalInvocationID.x;
+     temp[lane] = partial;
+     barrier();
+     [[unroll]] for (uint s = LANES_PER_COLUMN / 2u; s > 0; s >>= 1u) {
+@@ -116,8 +128,8 @@ FLOAT_TYPE reduce_partial(FLOAT_TYPE partial) {
+ void main() {
+     const uint head_id = gl_WorkGroupID.x;
+     const uint seq_id = gl_WorkGroupID.y;
+-    const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
+-    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
++    const uint lane = GDN_INVOCATION_ID % LANES_PER_COLUMN;
++    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (GDN_INVOCATION_ID / LANES_PER_COLUMN);
+ 
+     const uint iq1 = head_id % neq1;
+     const uint iq3 = seq_id / rq3;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ssm_scan.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ssm_scan.comp
+index 404aa836a..63a18f435 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/ssm_scan.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ssm_scan.comp
+@@ -54,9 +54,20 @@ shared float temp[BLOCK_SIZE];
+ #endif
+ 
+ void main() {
++#if USE_SUBGROUP_ADD
+     const uint subgroup = gl_SubgroupID;
+     const uint lane     = gl_SubgroupInvocationID;
+     const uint tid      = gl_SubgroupID * SUBGROUP_SIZE + lane;
++#else
++    // mac-radeon-ai: MoltenVK does not guarantee gl_SubgroupID/gl_SubgroupInvocationID match
++    // the linear workgroup layout the shared-memory reduction below assumes (a workgroup is
++    // not necessarily one contiguous run of SUBGROUP_SIZE-wide subgroups). local_size_x ==
++    // BLOCK_SIZE, so gl_LocalInvocationID.x is the true linear thread index. Mirrors wkv7.comp
++    // (which passes on this backend). Fixes NaN SSM_SCAN output on AMD RDNA1 via MoltenVK.
++    const uint tid      = gl_LocalInvocationID.x;
++    const uint subgroup = tid / SUBGROUP_SIZE;
++    const uint lane     = tid % SUBGROUP_SIZE;
++#endif
+     const uint subgroup_idx = gl_WorkGroupID.x * (BLOCK_SIZE / SUBGROUP_SIZE) + subgroup;
+ 
+     const uint head_idx =  subgroup_idx / d_head;
+-- 
+2.41.0
+

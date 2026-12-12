@@ -1,0 +1,46 @@
+Author: Maxim Osipov <maxim.osipov@gmail.com>
+Adapted-by: rebased onto LLAMA_VERSION 2fff9e6ba for the Radeon Pro 5500M fork
+
+vulkan: keep q8_0 off the flash-attention MMQ path on MoltenVK
+
+Synced from the ggml fork. test-backend-ops -o FLASH_ATTN_EXT failed 337 of
+4757 cases on a Radeon Pro 5500M and every failure was type_K=q8_0 (err
+0.041-0.092 against a 5e-4 tolerance), while q8_0 passed everywhere outside
+flash attention -- so the signed 8-bit load is fine and the defect is in the
+MMQ block loader, which is the only q8_0 path repacking through
+pack32(i16vec2(...)) from a 16-bit view.
+
+Self-inflicted: the MMQ path became reachable only because this branch enables
+integer dot and trusts 1.4.2 subgroups, so q8_0 KV went from correct-but-slower
+to fast-and-wrong. Routing it back to the dequantize path restores
+4757/4757.
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 3141fae8a..08f97e4af 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2134,6 +2134,17 @@ static bool ggml_vk_fa_type_needs_shmem(ggml_type type) {
+ 
+ static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type, ggml_type v_type) {
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
++    // mac-radeon-ai: keep q8_0 off the MMQ path on MoltenVK. Its block loader in
++    // flash_attn_mmq_funcs.glsl is the only one that repacks through
++    // pack32(i16vec2(...)) from a 16-bit view; every other type packs from
++    // u16vec2. On this driver that mistranslates and *every* graded q8_0 case
++    // fails (337/337, err 0.041-0.092 against a 5e-4 tolerance), while f16,
++    // q4_0, q4_1, q5_0/1 and iq4_nl all pass. Same defect family as the q8_0
++    // mul_mat_vecq guard. Without this, enabling integer dot silently turns
++    // q8_0 KV from correct-but-slow into fast-and-wrong.
++    if (device->driver_id == vk::DriverId::eMoltenvk && k_type == GGML_TYPE_Q8_0) {
++        return false;
++    }
+     return device->integer_dot_product && device->integer_dot_signed && device->subgroup_clustered &&
+            !ggml_vk_fa_type_needs_shmem(v_type) &&
+            (k_type == GGML_TYPE_Q4_0 || k_type == GGML_TYPE_Q4_1 ||
+-- 
+2.41.0
+
