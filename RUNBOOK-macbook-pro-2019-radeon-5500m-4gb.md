@@ -21,7 +21,7 @@ brew install go node cmake grpc protobuf abseil \
   vulkan-headers vulkan-loader molten-vk glslang shaderc spirv-headers libomp
 ```
 
-`go` >= 1.26 and Node/npm are for the LocalAI core; `grpc`/`protobuf`/`abseil` are what the C++ backend links against (LocalAI can also build gRPC from source via `BUILD_GRPC_FOR_BACKEND_LLAMA=1` — much slower, only needed if Homebrew's protobuf disagrees with the checked-in `backend.proto` codegen; Homebrew gRPC 1.86 / protobuf 36.2 / abseil 20260107.1 worked here, on LocalAI v5.2 master).
+`go` >= 1.26 and Node/npm are for the LocalAI core; `grpc`/`protobuf`/`abseil` are what the C++ backend links against (LocalAI can also build gRPC from source via `BUILD_GRPC_FOR_BACKEND_LLAMA=1` — much slower, only needed if Homebrew's protobuf disagrees with the checked-in `backend.proto` codegen; Homebrew gRPC 1.86 / protobuf 36.2 / abseil 20260817.0 worked here, on LocalAI v5.2 master).
 
 ## 1. Build the LocalAI core
 
