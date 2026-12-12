@@ -66,7 +66,7 @@ cd ../../../..
 | `4e95db0af` | NaN `SSM_SCAN` / `GATED_DELTA_NET`: hybrid/state-space models (Granite-4.0-H, Qwen3.5) |
 | `eed919072` | diagnostic env knobs (opt-in, no default change) |
 | `b89dfc7d9` | disable subgroup clustered ops: fixes the q8_1 activation quantizer |
-| `06cacfa2b` | enable emulated integer dot for matmul: **+68% prefill** |
+| `06cacfa2b` | enable emulated integer dot for matmul: +68% prefill on older llama.cpp, but **slower on `2fff9e6ba`**: the wrappers turn it off with `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` |
 | `6cb05e920` | flash-attention subgroup diagnostic knob (superseded by the next one) |
 | `46dd694fb` | **run flash attention on the GPU**: it was silently falling back to CPU |
 | `8f9c65cec` | guard the broken q8_0 `mul_mat_vecq` path |
@@ -131,6 +131,8 @@ export DYLD_LIBRARY_PATH="$P/opt/molten-vk/lib:$P/opt/vulkan-loader/lib:$DYLD_LI
 # any "pick the biggest GPU" heuristic picks it -- and its matmul is numerically wrong
 # under MoltenVK.
 export GGML_VK_VISIBLE_DEVICES=0
+# The fork emulates integer dot on MoltenVK; on llama.cpp 2fff9e6ba that is 1.5-3x slower prefill.
+export GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1
 exec "$(dirname "$0")/grpc-server" "$@"
 EOF
 chmod +x backend/cpp/llama-cpp/run-vulkan.sh
@@ -219,6 +221,8 @@ D="$(cd "$(dirname "$0")" && pwd)"
 export VK_ICD_FILENAMES="$P/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json"
 export DYLD_LIBRARY_PATH="$D/lib:$P/opt/molten-vk/lib:$P/opt/vulkan-loader/lib:$DYLD_LIBRARY_PATH"
 export GGML_VK_VISIBLE_DEVICES=0
+# The fork emulates integer dot on MoltenVK; on llama.cpp 2fff9e6ba that is 1.5-3x slower prefill.
+export GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1
 export SD_LIBRARY="$D/libgosd-fallback.so"
 exec "$D/stablediffusion-ggml" "$@"
 WRAP
