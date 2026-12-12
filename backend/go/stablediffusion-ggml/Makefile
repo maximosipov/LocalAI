@@ -22,6 +22,14 @@ CMAKE_ARGS+=-DGGML_MAX_NAME=128
 # LLAMACPP_GRPC_SERVERS env var (populated automatically in p2p worker mode).
 CMAKE_ARGS+=-DSD_RPC=ON
 
+# ggml-rpc turns its Apple RDMA transport on whenever find_library(rdma) succeeds.
+# The macOS 26 SDK ships librdma.tbd for arm64 only, so on an Intel Mac the library
+# is found, the slice is missing, and libgosd.so fails to link on every ibv_* symbol.
+# RDMA-over-Thunderbolt needs Apple silicon anyway.
+ifeq ($(shell uname -s)-$(shell uname -m),Darwin-x86_64)
+	CMAKE_ARGS+=-DGGML_RPC_RDMA=OFF
+endif
+
 ifeq ($(NATIVE),false)
 	CMAKE_ARGS+=-DGGML_NATIVE=OFF
 endif
