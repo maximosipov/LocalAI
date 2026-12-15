@@ -5,6 +5,7 @@ import (
 	"maps"
 
 	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 type Options struct {
@@ -17,16 +18,25 @@ type Options struct {
 
 	gRPCOptions *pb.ModelOptions
 
+	// gRPCOptionsFinalizer runs on a copy of gRPCOptions right before a real
+	// load in this process, never on a cache hit and never in distributed
+	// mode (the router completes the options when it sends a load). It lets
+	// the caller add a value that is costly to fetch or must not sit in the
+	// options for long, such as a credential.
+	gRPCOptionsFinalizer func(context.Context, *pb.ModelOptions) error
+
 	externalBackends map[string]string
 
 	grpcAttempts      int
 	grpcAttemptsDelay int
 	parallelRequests  bool
 
-	// modelSizeBytes is the estimated total weight size in bytes, pre-computed
-	// by the caller using the vram estimation scaffolding.  When non-zero it is
-	// registered with the watchdog so size-aware eviction can rank models.
-	modelSizeBytes int64
+	// modelSize returns the estimated total weight size in bytes, computed by
+	// the caller with the vram estimation scaffolding. The loader calls it only
+	// after it loads a model, and registers a non-zero size with the watchdog
+	// so size-aware eviction can rank models. Requests for a model that is
+	// already loaded do not pay for the estimate.
+	modelSize func() int64
 
 	// envVars contains model-specific environment variables to pass to the backend process
 	envVars map[string]string
@@ -98,6 +108,46 @@ func WithLoadGRPCLoadModelOpts(opts *pb.ModelOptions) Option {
 	}
 }
 
+// WithLoadGRPCOptionsFinalizer sets a function that completes the load options
+// just before a real load. If it fails, the load fails with its error.
+func WithLoadGRPCOptionsFinalizer(fn func(context.Context, *pb.ModelOptions) error) Option {
+	return func(o *Options) {
+		o.gRPCOptionsFinalizer = fn
+	}
+}
+
+// finalized returns the options to use for one real load: o itself when there
+// is no finalizer, else a copy that holds a finalized clone of the load
+// options.
+func (o *Options) finalized() (*Options, error) {
+	if o.gRPCOptionsFinalizer == nil || o.gRPCOptions == nil {
+		return o, nil
+	}
+	cp := *o
+	cp.gRPCOptions = proto.Clone(o.gRPCOptions).(*pb.ModelOptions)
+	if err := o.gRPCOptionsFinalizer(o.context, cp.gRPCOptions); err != nil {
+		return nil, err
+	}
+	return &cp, nil
+}
+
+// detachedLoadContext preserves values from ctx while detaching cancellation
+// and deadlines so a local cold load outlives the initiating client request.
+func detachedLoadContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(ctx)
+}
+
+// withoutCancel returns a shallow copy of o whose context preserves values
+// without propagating cancellation or deadlines from the caller's request.
+func (o *Options) withoutCancel() *Options {
+	cp := *o
+	cp.context = detachedLoadContext(o.context)
+	return &cp
+}
+
 func WithContext(ctx context.Context) Option {
 	return func(o *Options) {
 		o.context = ctx
@@ -111,8 +161,14 @@ func WithModelID(id string) Option {
 }
 
 func WithModelSizeBytes(bytes int64) Option {
+	return WithModelSizeEstimate(func() int64 { return bytes })
+}
+
+// WithModelSizeEstimate sets the function that estimates the weight size of
+// the model. The loader calls it only when it loads the model.
+func WithModelSizeEstimate(estimate func() int64) Option {
 	return func(o *Options) {
-		o.modelSizeBytes = bytes
+		o.modelSize = estimate
 	}
 }
 

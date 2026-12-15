@@ -1,11 +1,21 @@
 package utils
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 )
+
+// RemoveIfPresent removes a file and treats "already gone" as success.
+func RemoveIfPresent(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
 
 func ExistsInPath(path string, s string) bool {
 	_, err := os.Stat(filepath.Join(path, s))
@@ -66,5 +76,20 @@ func GenerateUniqueFileName(dir, baseName, ext string) string {
 
 		counter++
 		fileName = fmt.Sprintf("%s_%d%s", baseName, counter, ext)
+	}
+}
+
+// RemoveIntermediateFiles removes every file in paths except keep. A handler
+// that resamples or converts a generated file writes a new file for each
+// step, but sends only the last one, and only that one can be found again by
+// its name. The others would stay on disk with nothing pointing to them. An
+// empty keep removes every path, for an answer that failed. Missing files are
+// skipped.
+func RemoveIntermediateFiles(keep string, paths ...string) {
+	for _, p := range paths {
+		if p == "" || p == keep {
+			continue
+		}
+		_ = os.Remove(p)
 	}
 }

@@ -16,7 +16,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/mudler/LocalAI/pkg/addons/contract"
@@ -41,13 +40,14 @@ const (
 // PackageFacts is the trusted identity and format of the package that wrote
 // the data. A restore and an upgrade compare against it.
 type PackageFacts struct {
-	Digest       string `json:"digest"`
-	SourceID     string `json:"sourceId"`
-	Channel      string `json:"channel,omitempty"`
-	Verification string `json:"verification"`
-	Version      string `json:"version"`
-	Generation   uint64 `json:"generation"`
-	DataFormat   uint64 `json:"dataFormat"`
+	PublisherPrincipal string `json:"publisherPrincipal,omitempty"`
+	Digest             string `json:"digest"`
+	SourceID           string `json:"sourceId"`
+	Channel            string `json:"channel,omitempty"`
+	Verification       string `json:"verification"`
+	Version            string `json:"version"`
+	Generation         uint64 `json:"generation"`
+	DataFormat         uint64 `json:"dataFormat"`
 }
 
 // Manifest describes one backup. Its sha256 is the digest of the receipt.
@@ -64,6 +64,9 @@ type Manifest struct {
 	Files   []FileEntry `json:"files"`
 	// Skipped counts symbolic links and special files that were not copied.
 	Skipped int `json:"skipped,omitempty"`
+	// Cache lists the cache folders of the data (the data.cache of the
+	// package) that the backup left out. A restore creates them empty.
+	Cache []string `json:"cache,omitempty"`
 }
 
 // BackupReceipt is the result of a backup.
@@ -200,17 +203,6 @@ func (r *Recovery) newBackupID() (string, error) {
 	return "b" + r.cfg.Now().UTC().Format("20060102t150405z") + "-" + hex.EncodeToString(b[:]), nil
 }
 
-func freeBytes(path string) (uint64, error) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
-		return 0, err
-	}
-	if st.Bsize <= 0 {
-		return 0, errors.New("the file system reports no block size")
-	}
-	return uint64(st.Bavail) * uint64(st.Bsize), nil
-}
-
 func (r *Recovery) freeSpace(path string) (uint64, error) {
 	if r.free != nil {
 		return r.free(path)
@@ -266,7 +258,7 @@ func replaceJSON(path string, v any) error {
 
 func factsOf(info Info) PackageFacts {
 	return PackageFacts{
-		Digest: info.Receipt.Digest, SourceID: info.Receipt.SourceID, Channel: info.Receipt.Channel,
+		PublisherPrincipal: info.Receipt.PublisherPrincipal(), Digest: info.Receipt.Digest, SourceID: info.Receipt.SourceID, Channel: info.Receipt.Channel,
 		Verification: info.Receipt.Verification, Version: info.Receipt.Manifest.Version,
 		Generation: info.Generation, DataFormat: info.Receipt.Manifest.DataFormat.Max,
 	}
@@ -358,8 +350,18 @@ func (r *Recovery) writeBackup(ctx context.Context, addonID string, info Info, r
 	}
 	r.cleanTemps(addonID)
 	data := r.dataDir(addonID)
+	// Only the package that wrote the data may say what of it is a cache:
+	// on a rollback it is the one that starts on the restored copy.
+	cachePaths := info.Receipt.Manifest.Data.CachePaths()
+	cache := newCacheSet(cachePaths)
+	var recorded []string
+	for _, p := range cachePaths {
+		if cache[p] {
+			recorded = append(recorded, p)
+		}
+	}
 	// The estimate counts every file once, plus the metadata, and a margin.
-	est, err := sizeOf(data)
+	est, err := sizeOf(data, cache)
 	if err != nil {
 		return BackupReceipt{}, err
 	}
@@ -393,7 +395,7 @@ func (r *Recovery) writeBackup(ctx context.Context, addonID string, info Info, r
 	}
 	var skipped int
 	if _, serr := os.Lstat(data); serr == nil {
-		entries, skipped, err = copyData(ctx, data, filepath.Join(tmp, "data"), "data", step)
+		entries, skipped, err = copyData(ctx, data, filepath.Join(tmp, "data"), "data", cache, step)
 		if err != nil {
 			return BackupReceipt{}, err
 		}
@@ -421,7 +423,7 @@ func (r *Recovery) writeBackup(ctx context.Context, addonID string, info Info, r
 		entries = append(entries, FileEntry{Path: "state/" + name})
 	}
 	if r.cfg.SelectionsDir != "" {
-		sel, _, serr := copyData(ctx, r.cfg.SelectionsDir, filepath.Join(stateDir, "selections"), "state/selections", nil)
+		sel, _, serr := copyData(ctx, r.cfg.SelectionsDir, filepath.Join(stateDir, "selections"), "state/selections", nil, nil)
 		if serr != nil && !errors.Is(serr, fs.ErrNotExist) {
 			return BackupReceipt{}, serr
 		}
@@ -434,7 +436,7 @@ func (r *Recovery) writeBackup(ctx context.Context, addonID string, info Info, r
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
 	m := Manifest{Version: manifestVersion, ID: id, AddonID: addonID, Created: r.cfg.Now().UTC(), Reason: reason,
-		Mode: r.cfg.Policy.Mode(), Package: factsOf(info), Enabled: info.Enabled, Files: entries, Skipped: skipped}
+		Mode: r.cfg.Policy.Mode(), Package: factsOf(info), Enabled: info.Enabled, Files: entries, Skipped: skipped, Cache: recorded}
 	if err = writeJSONFile(filepath.Join(tmp, manifestName), m); err != nil {
 		return BackupReceipt{}, err
 	}
@@ -511,6 +513,11 @@ func replaceVerified(dir string, ok bool) error {
 func verifyDir(ctx context.Context, dir string, m Manifest, manifestSum string) error {
 	if m.Version != manifestVersion || m.ID == "" || m.AddonID == "" {
 		return ErrBackupCorrupt
+	}
+	for _, p := range m.Cache {
+		if !contract.ValidDataPath(p) {
+			return ErrBackupCorrupt
+		}
 	}
 	got, _, err := hashFile(filepath.Join(dir, manifestName))
 	if err != nil || got != manifestSum {

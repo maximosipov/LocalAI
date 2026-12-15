@@ -2,12 +2,14 @@ package studio
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/mudler/LocalAI/core/services/studio/chatsearch"
 	"github.com/mudler/LocalAI/core/services/studio/session"
 )
 
@@ -55,7 +57,7 @@ type ChatExportMessage struct {
 // Export returns the chat as a ChatExport. Checkpoints are left out.
 func (s *Service) Export(ctx context.Context, user, conv string) (ChatExport, error) {
 	p := principal(user)
-	rec, err := s.d.Store.GetChat(ctx, p, conv)
+	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil {
 		return ChatExport{}, err
 	}
@@ -66,10 +68,19 @@ func (s *Service) Export(ctx context.Context, user, conv string) (ChatExport, er
 	out := ChatExport{Version: ExportVersion, ExportedAt: time.Now().UTC(), Title: rec.Title, Model: rec.Model,
 		Settings: rec.Settings, Created: rec.Created, Updated: rec.Updated, Messages: []ChatExportMessage{}}
 	for _, e := range entries {
-		if e.Role == session.RoleCheckpoint || e.Role == session.RoleGoal {
+		if e.Role == session.RoleCheckpoint || e.Role == session.RoleGoal || session.DisplayOnly(e.Role) {
 			continue
 		}
 		d := session.DisplayEntry(e)
+		if e.Role == session.RoleAddon {
+			// Written as a tool line, which every server can import, and
+			// which says who wrote it.
+			name := ""
+			if e.Addon != nil {
+				name = e.Addon.ID
+			}
+			d.Role, d.Text = session.RoleTool, "Message from the add-on "+name+": "+e.Text
+		}
 		out.Messages = append(out.Messages, ChatExportMessage{Role: d.Role, Text: d.Text, Attachments: d.Attachments, Note: d.Note, Invoked: d.Invoked, At: d.At})
 	}
 	return out, nil
@@ -87,8 +98,11 @@ func (e ChatExport) Markdown() string {
 			b.WriteString("\n## You\n")
 			if m.Invoked != nil {
 				label := "Skill"
-				if m.Invoked.Kind == session.InvokeAgent {
+				switch m.Invoked.Kind {
+				case session.InvokeAgent:
 					label = "Agent"
+				case session.InvokeCommand:
+					label = "Command"
 				}
 				fmt.Fprintf(&b, "\n_%s: %s_\n", label, m.Invoked.Name)
 			}
@@ -172,7 +186,7 @@ func (s *Service) ImportExport(ctx context.Context, user string, in ChatExport, 
 		return session.ChatRecord{}, err
 	}
 	if state := s.rebuildState(ctx, rec, stored); len(state) > 0 {
-		cur, err := s.d.Store.GetChat(ctx, p, rec.ID)
+		cur, err := s.getChatEffective(ctx, p, rec.ID)
 		if err != nil {
 			return session.ChatRecord{}, err
 		}
@@ -181,7 +195,7 @@ func (s *Service) ImportExport(ctx context.Context, user string, in ChatExport, 
 			return session.ChatRecord{}, err
 		}
 	}
-	return s.d.Store.GetChat(ctx, p, rec.ID)
+	return s.getChatEffective(ctx, p, rec.ID)
 }
 
 // checkImportAttachments refuses attachments that are not paths inside a home
@@ -199,97 +213,66 @@ func checkImportAttachments(atts []session.Attachment) error {
 	return nil
 }
 
-// SearchHit is a chat that matches a search.
-type SearchHit struct {
-	Chat session.ChatRecord
-	// InTitle is true when the title matches.
-	InTitle bool
-	// Seq is the first matching transcript line, or 0 when only the title matches.
-	Seq int64
-	// Snippet is the matching text with a little around it.
-	Snippet string
+// SearchHit is a message (or a chat title) that matches a search. Chat, InTitle,
+// Seq and Snippet are what the first version of the search gave.
+type SearchHit = chatsearch.Hit
+
+// SearchOptions is a search of the chats of one user.
+type SearchOptions struct {
+	// Query is the text to find: words that must all be in a message, or a
+	// phrase in double quotes.
+	Query string
+	// Limit is the most hits; 0 is 50.
+	Limit int
+	// AgentID, Origin, Role, Since and Until narrow the search; see
+	// chatsearch.Query.
+	AgentID, Origin, Role string
+	Since, Until          time.Time
+	// ChatID limits the search to one chat.
+	ChatID string
+	// PerChat returns the best message of each chat.
+	PerChat bool
+	// Titles also matches chat titles.
+	Titles bool
+	// SnippetRunes is the width of a snippet; 0 is the default.
+	SnippetRunes int
+	// Exclude drops the chats it returns true for.
+	Exclude func(session.ChatRecord) bool
 }
 
-// Limits of a search.
-const (
-	maxSearchChats = 500
-	maxSearchBytes = 64 << 20
-)
+// ErrSearchUnavailable means the chat store cannot search text.
+var ErrSearchUnavailable = errors.New("studio: this chat store cannot search text")
+
+// SearchChats finds the user's chats by their messages (and titles) as the
+// store's index allows, newest and best match first. It looks at every chat of
+// the user except sub-agent chats; the owner is applied by the store in the
+// query itself.
+func (s *Service) SearchChats(ctx context.Context, user string, o SearchOptions) (chatsearch.Result, error) {
+	if len(chatsearch.Terms(o.Query)) == 0 {
+		return chatsearch.Result{}, fmt.Errorf("%w: empty query", session.ErrInvalid)
+	}
+	idx, ok := s.d.Store.(chatsearch.Index)
+	if !ok {
+		return chatsearch.Result{}, ErrSearchUnavailable
+	}
+	return idx.SearchText(ctx, chatsearch.Query{
+		Principal: principal(user), Text: o.Query, Limit: o.Limit, AgentID: o.AgentID, Origin: o.Origin,
+		Role: o.Role, Since: o.Since, Until: o.Until, ChatID: o.ChatID, PerChat: o.PerChat, Titles: o.Titles,
+		SnippetRunes: o.SnippetRunes, Exclude: o.Exclude,
+	})
+}
 
 // Search finds the user's chats whose title or user and assistant messages
-// contain query, ignoring case. The newest chats come first. It reads at most
-// the newest maxSearchChats chats and maxSearchBytes of text.
+// contain every word of query, ignoring case: one hit per chat.
 func (s *Service) Search(ctx context.Context, user, query string, limit int) ([]SearchHit, error) {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		return nil, fmt.Errorf("%w: empty query", session.ErrInvalid)
-	}
-	chats, err := s.ListChats(ctx, user, maxSearchChats)
-	if err != nil {
-		return nil, err
-	}
-	var (
-		hits  []SearchHit
-		spent int
-	)
-	for _, rec := range chats {
-		if limit > 0 && len(hits) >= limit {
-			break
-		}
-		hit := SearchHit{Chat: rec}
-		if strings.Contains(strings.ToLower(rec.Title), q) {
-			hit.InTitle = true
-		}
-		if spent < maxSearchBytes {
-			entries, err := s.d.Store.Entries(ctx, rec.ID, 0, 0)
-			if err != nil {
-				return nil, err
-			}
-			for _, e := range entries {
-				spent += len(e.Text)
-				if e.Role != session.RoleUser && e.Role != session.RoleAssistant {
-					continue
-				}
-				// The words the person reads, not the list of files the model gets.
-				text := session.DisplayEntry(e).Text
-				if i := strings.Index(strings.ToLower(text), q); i >= 0 {
-					hit.Seq, hit.Snippet = e.Seq, snippet(text, i, len(q))
-					break
-				}
-			}
-		}
-		if hit.InTitle || hit.Seq != 0 {
-			hits = append(hits, hit)
-		}
-	}
-	return hits, nil
-}
-
-// snippet returns the text around a match, about 120 bytes wide, on rune
-// boundaries.
-func snippet(text string, at, n int) string {
-	at = min(at, len(text))
-	from, to := max(0, at-50), min(len(text), at+n+70)
-	for from > 0 && !utf8.RuneStart(text[from]) {
-		from--
-	}
-	for to < len(text) && !utf8.RuneStart(text[to]) {
-		to++
-	}
-	out := strings.Join(strings.Fields(text[from:to]), " ")
-	if from > 0 {
-		out = "…" + out
-	}
-	if to < len(text) {
-		out += "…"
-	}
-	return out
+	res, err := s.SearchChats(ctx, user, SearchOptions{Query: query, Limit: limit, PerChat: true, Titles: true})
+	return res.Hits, err
 }
 
 // cleanInvocation keeps the invocation of an imported message only when it is
 // one this server writes: a known kind and a short name.
 func cleanInvocation(inv *session.Invocation) *session.Invocation {
-	if inv == nil || (inv.Kind != session.InvokeSkill && inv.Kind != session.InvokeAgent) ||
+	if inv == nil || (inv.Kind != session.InvokeSkill && inv.Kind != session.InvokeCommand && inv.Kind != session.InvokeAgent) ||
 		!utf8.ValidString(inv.Name) || !utf8.ValidString(inv.ID) || len(inv.Name) > 256 || len(inv.ID) > 256 {
 		return nil
 	}

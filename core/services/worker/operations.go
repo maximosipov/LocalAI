@@ -52,6 +52,8 @@ type loadOperation struct {
 	// expired is set by the watchdog. A caller still inside the install reads
 	// it to learn that its backend was killed under it.
 	expired bool
+	// progress is what the sampler last saw of the load. Guarded by s.mu.
+	progress operationProgress
 }
 
 func (s *backendSupervisor) killTTL() time.Duration {
@@ -65,6 +67,13 @@ func (s *backendSupervisor) killTTL() time.Duration {
 // returns nil for an install with no model (an admin backend install): there is
 // no load to bound.
 func (s *backendSupervisor) beginOperation(req workerctl.BackendInstallRequest) *loadOperation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.beginOperationLocked(req)
+}
+
+// beginOperationLocked is beginOperation for a caller that holds s.mu.
+func (s *backendSupervisor) beginOperationLocked(req workerctl.BackendInstallRequest) *loadOperation {
 	if req.ModelID == "" {
 		return nil
 	}
@@ -82,9 +91,6 @@ func (s *backendSupervisor) beginOperation(req workerctl.BackendInstallRequest) 
 		op.id = "anonymous-" + uuid.NewString()
 		op.anonymous = true
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.operations == nil {
 		s.operations = make(map[string]*loadOperation)
 	}
@@ -149,6 +155,10 @@ func (s *backendSupervisor) serveOperations(_ context.Context, req workerctl.Ope
 		if op, ok := s.operations[id]; ok {
 			op.lastRenew = now
 			reply.Renewed = append(reply.Renewed, id)
+			if reply.Progress == nil {
+				reply.Progress = map[string]workerctl.OperationProgress{}
+			}
+			reply.Progress[id] = op.progress.report()
 		} else {
 			reply.Unknown = append(reply.Unknown, id)
 		}
@@ -240,7 +250,8 @@ func (s *backendSupervisor) backendReady(bp *backendProcess) bool {
 	if s.readyFn != nil {
 		return s.readyFn(bp.addr)
 	}
-	client := grpc.NewClientWithToken(bp.addr, false, nil, false, s.cfg.RegistrationToken)
+	client := grpc.NewClientWithToken(bp.addr, false, nil, false, s.cfg.dataToken)
+	defer grpc.CloseBackend(client)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	st, err := client.Status(ctx)

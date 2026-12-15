@@ -1,7 +1,7 @@
 import { test, expect } from './coverage-fixtures.js'
 import { mockChat } from './chat-fixtures.js'
 import { mockSettings } from './settings-fixtures.js'
-import { app, installedAddon, mockAddons } from './addons-fixtures.js'
+import { app, installedAddon, mockAddons, sessionFor } from './addons-fixtures.js'
 
 // The network of a chat's commands: the Network row of the Tools menu,
 // the card a blocked host asks with, and the network-policy host control on
@@ -89,7 +89,7 @@ test.describe('Network of the commands', () => {
     await expect(row).toContainText('Network')
     await expect(page.getByTestId('chat-network-all')).toBeDisabled()
     await expect(page.getByTestId('chat-network-all')).toHaveAttribute('title', 'Limited by your administrator')
-    await expect(row).toContainText('Your administrator allows at most: Package registries.')
+    await expect(row).toContainText('Your administrator allows at most: Custom.')
     await page.getByTestId('chat-network-registries').click()
     await expect.poll(() => state.puts).toEqual(['registries'])
     await expect(page.getByTestId('chat-network-registries')).toHaveAttribute('aria-checked', 'true')
@@ -114,36 +114,74 @@ test.describe('Network of the commands', () => {
     await shot(page, 'network-over-limit-off')
   })
 
-  test('with the limit on registries a chat that asks for all shows registries', async ({ page }) => {
+  test('with the limit on Custom a chat that asks for all shows Custom', async ({ page }) => {
     await stubChat(page, { egress: view({ preset: 'all', ceiling: 'registries', effective: 'registries' }) })
     await page.goto('/app/chats/c1')
     await page.getByTestId('chat-tools-button').click()
     await expect(page.getByTestId('chat-network-registries')).toHaveAttribute('aria-checked', 'true')
     await expect(page.getByTestId('chat-network-all')).toHaveAttribute('aria-checked', 'false')
-    await expect(page.getByTestId('chat-network-asks')).toContainText('the administrator limit is Package registries')
+    await expect(page.getByTestId('chat-network-asks')).toContainText('the administrator limit is Custom')
     await shot(page, 'network-over-limit-registries')
   })
 
-  test('the panel lists the hosts the administrator always allows, read only', async ({ page }) => {
-    await stubChat(page, { egress: view({ preset: 'registries', effective: 'registries', allowed_hosts: ['api.example.org', 'git.example.org:8443'] }) })
+  test('the middle choice is called Custom and keeps the registries id', async ({ page }) => {
+    await stubChat(page, { egress: view() })
     await page.goto('/app/chats/c1')
     await page.getByTestId('chat-tools-button').click()
-    await expect(page.getByTestId('chat-network-allowed-note')).toHaveText('2 hosts are always allowed by your administrator.')
-    await page.getByTestId('chat-network-panel-toggle').click()
-    const list = page.getByTestId('chat-network-allowed')
-    await expect(list).toContainText('Always allowed by your administrator:')
-    await expect(list.getByTestId('chat-network-allowed-host')).toHaveText(['api.example.org', 'git.example.org:8443'])
-    await expect(list.getByRole('button')).toHaveCount(0)
-    await shot(page, 'network-allowed-hosts')
+    const custom = page.getByTestId('chat-network-registries')
+    await expect(custom).toHaveText('Custom')
+    await expect(custom).toHaveAttribute('title', /package registries.*domains your administrator added/)
+    await expect(page.getByTestId('chat-network')).not.toContainText('Package registries')
   })
 
-  test('with the network off the panel says the hosts apply once it is on', async ({ page }) => {
+  test('the panel lists the Custom domains as written, and an administrator can open the network settings from it', async ({ page }) => {
+    await stubChat(page, { egress: view({
+      preset: 'registries', effective: 'registries', allowed_hosts: ['*.example.org', 'git.example.org:8443', '*'],
+      registries: [{ id: 'pypi', title: 'Python (PyPI)', hosts: ['pypi.org'] }, { id: 'extra', title: 'Added by an administrator', hosts: ['mirror.example.com'] }],
+    }) })
+    await page.goto('/app/chats/c1')
+    await page.getByTestId('chat-tools-button').click()
+    await expect(page.getByTestId('chat-network-allowed-note')).toHaveText('Custom domains added by your administrator: 4.')
+    await page.getByTestId('chat-network-panel-toggle').click()
+    const list = page.getByTestId('chat-network-allowed')
+    await expect(list).toContainText('Custom reaches the package registries and these domains')
+    await expect(list.getByTestId('chat-network-allowed-host')).toHaveText(['mirror.example.com', '*.example.org', 'git.example.org:8443', '*'])
+    await expect(list.getByRole('button')).toHaveCount(0)
+    const edit = page.getByTestId('chat-network-edit-domains')
+    await expect(edit).toHaveText('Edit domains')
+    await expect(edit).toHaveAttribute('href', '/app/addons/sandbox?tab=settings&section=network')
+    await expect(page.getByTestId('chat-network-custom-admin')).toHaveCount(0)
+    await shot(page, 'network-custom-domains')
+  })
+
+  test('a person who is not an administrator sees the list and a note, and no link', async ({ page }) => {
+    await stubChat(page, { egress: view({ preset: 'registries', effective: 'registries', allowed_hosts: ['api.example.org'] }) })
+    await page.route('**/api/auth/status', route => route.fulfill({ json: sessionFor({ id: 'u1', name: 'Una', role: 'user' }, { chats: true, chat: true }) }))
+    await page.goto('/app/chats/c1')
+    await page.getByTestId('chat-tools-button').click()
+    await page.getByTestId('chat-network-panel-toggle').click()
+    await expect(page.getByTestId('chat-network-allowed-host')).toHaveText(['api.example.org'])
+    await expect(page.getByTestId('chat-network-custom-admin')).toHaveText('An administrator manages this list.')
+    await expect(page.getByTestId('chat-network-edit-domains')).toHaveCount(0)
+  })
+
+  test('with no domains added, the panel says Custom reaches the package registries only', async ({ page }) => {
+    await stubChat(page, { egress: view() })
+    await page.goto('/app/chats/c1')
+    await page.getByTestId('chat-tools-button').click()
+    await expect(page.getByTestId('chat-network-allowed-note')).toHaveCount(0)
+    await page.getByTestId('chat-network-panel-toggle').click()
+    await expect(page.getByTestId('chat-network-allowed')).toContainText('Custom reaches the package registries only.')
+    await expect(page.getByTestId('chat-network-allowed-host')).toHaveCount(0)
+  })
+
+  test('with the network off the panel says the domains apply once it is on', async ({ page }) => {
     await stubChat(page, { egress: view({ allowed_hosts: ['api.example.org'] }) })
     await page.goto('/app/chats/c1')
     await page.getByTestId('chat-tools-button').click()
     await expect(page.getByTestId('chat-network-allowed-note')).toHaveCount(0)
     await page.getByTestId('chat-network-panel-toggle').click()
-    await expect(page.getByTestId('chat-network-allowed')).toContainText('They apply when the network is on.')
+    await expect(page.getByTestId('chat-network-allowed')).toContainText('They are allowed without asking, unless you switch the network to Off for this chat.')
   })
 
   test('where commands run on this machine, the row says they use its network', async ({ page }) => {
@@ -182,7 +220,7 @@ test.describe('Network of the commands', () => {
     await expect(page.getByTestId('chat-network-limit-admin')).toContainText('An administrator can turn it on in the settings of Devbox.')
     const link = page.getByTestId('chat-network-limit-admin-link')
     await expect(link).toHaveText('Open the settings of Devbox')
-    await expect(link).toHaveAttribute('href', '/app/addons?detail=devbox&view=settings')
+    await expect(link).toHaveAttribute('href', '/app/addons/devbox?tab=settings')
   })
 
   test('a blocked host asks on a card that comes back after a reload and can be answered', async ({ page }) => {
@@ -191,7 +229,7 @@ test.describe('Network of the commands', () => {
     await page.goto('/app/chats/c1')
     const consent = page.getByTestId('chat-network-consent')
     await expect(consent.getByTestId('chat-network-consent-host')).toHaveText('pypi.org:443', { timeout: 15_000 })
-    await expect(consent).toContainText('This chat: Off. Limit set by your administrator: Package registries.')
+    await expect(consent).toContainText('This chat: Off. Limit set by your administrator: Custom.')
     await shot(page, 'network-card')
     await page.reload()
     await expect(consent.getByTestId('chat-network-consent-host')).toHaveText('pypi.org:443', { timeout: 15_000 })
@@ -244,6 +282,176 @@ test.describe('Network of the commands', () => {
 // A second add-on, with another ID and title than the shipped Sandbox, that
 // declares capabilities.network. The host draws the same row and card from its
 // declaration: its title in the text and its titles for the presets.
+// A new chat has no id yet. The network preset is picked in the Tools menu,
+// kept on the page and saved with the chat once it is created. The server
+// cannot say that the policy is enforced before a sandbox is bound (applies is
+// false), so the row follows the sandbox profiles and the add-on's control.
+async function stubDraft(page, { draftView = view({ applies: false, applies_reason: 'none' }), profiles = true, savedPresets = {} } = {}) {
+  await mockAddons(page, { apps: RUNNERS, installed: RUNNERS.map(a => installedAddon({ id: a.id, title: a.title })) })
+  const state = { calls: [], puts: [], drafts: 0 }
+  const chats = new Map(Object.entries(savedPresets))
+  const list = profiles ? [{ id: 'base', title: 'Base', description: 'The usual tools.', tools: ['jq'], allowed: true, state: { phase: 'ready', percent: 0, error: '' } }] : []
+  await page.route('**/api/chats/sandbox-profiles', route => route.fulfill({ json: { addon: profiles ? 'sandbox' : '', default: 'base', profiles: list } }))
+  await page.route('**/api/chats/draft/addons*', route => route.fulfill({ json: sandbox }))
+  await page.route('**/api/chats/draft/egress*', route => { state.drafts += 1; return route.fulfill({ json: draftView }) })
+  await page.route('**/api/chats/c*/events', route => route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: '' }).catch(() => {}))
+  await page.route(/\/api\/chats\/c\d+\/messages(\?.*)?$/, route => {
+    if (route.request().method() === 'POST') { state.calls.push('send'); return route.fulfill({ json: { started: true } }) }
+    return route.fulfill({ json: { messages: [] } })
+  })
+  await page.route('**/api/chats/c*/addons', route => route.fulfill({ json: sandbox }))
+  await page.route('**/api/chats/c*/sandbox-profile', route => route.fulfill({ json: { applies: true, profiles: list, profile: 'base', default: 'base' } }))
+  await page.route('**/api/chats/c*/egress', route => {
+    const id = new URL(route.request().url()).pathname.split('/').at(-2)
+    if (route.request().method() === 'PUT') {
+      const { preset } = route.request().postDataJSON()
+      state.calls.push(`network:${preset}`)
+      state.puts.push(preset)
+      chats.set(id, preset)
+    }
+    const preset = chats.get(id) ?? draftView.preset
+    return route.fulfill({ json: view({ preset, effective: preset, ceiling: draftView.ceiling }) })
+  })
+  await page.route(/\/api\/chats\/c\d+$/, route => route.fulfill({ json: { ...DETAIL, id: new URL(route.request().url()).pathname.split('/').at(-1) } }))
+  await page.route(/\/api\/chats(\?.*)?$/, route => {
+    if (route.request().method() === 'POST') {
+      const id = `c${chats.size + 1}`
+      chats.set(id, draftView.preset)
+      state.calls.push('create')
+      return route.fulfill({ json: { ...DETAIL, id } })
+    }
+    const conversations = Array.from(chats.keys(), id => ({ ...DETAIL, id }))
+    return route.fulfill({ json: { conversations, persistent: true, files: true, files_reason: '' } })
+  })
+  return state
+}
+
+test.describe('Network of a new chat', () => {
+  test.beforeEach(async ({ page }) => { await mockChat(page) })
+
+  const allPublic = view({ applies: false, applies_reason: 'none', preset: 'all', effective: 'all', ceiling: 'all' })
+  const selected = (page, preset) => expect(page.getByTestId(`chat-network-${preset}`)).toHaveAttribute('aria-checked', 'true')
+
+  async function startAtAllPublic(page, id) {
+    await page.goto('/app')
+    await page.getByTestId('chat-tools-button').click()
+    await selected(page, 'all')
+    await page.getByTestId('home-input').fill(`Start ${id}`)
+    await page.getByTestId('home-input').press('Enter')
+    await expect(page).toHaveURL(new RegExp(`/app/chats/${id}$`))
+    await page.getByTestId('chat-tools-button').click()
+    await selected(page, 'all')
+  }
+
+  test('new chats start at All public sites and can turn the network off', async ({ page }) => {
+    const state = await stubDraft(page, { draftView: allPublic })
+    await startAtAllPublic(page, 'c1')
+    await page.getByTestId('chat-network-off').click()
+    await selected(page, 'off')
+    await expect.poll(() => state.puts).toEqual(['off'])
+  })
+
+  test('new chats keep independent network choices when an earlier chat is off', async ({ page }) => {
+    const state = await stubDraft(page, { draftView: allPublic, savedPresets: { c1: 'off' } })
+    await startAtAllPublic(page, 'c2')
+    await page.getByRole('button', { name: 'Expand sidebar' }).click()
+    await page.locator('a[href="/app/chats/c1"][data-testid="sidebar-chat"]').click()
+    await page.getByTestId('chat-tools-button').click()
+    await selected(page, 'off')
+    await page.getByTestId('chat-network-all').click()
+    await selected(page, 'all')
+    await expect.poll(() => state.puts).toEqual(['all'])
+  })
+
+  test('the presets can be picked before the first message, up to the limit', async ({ page }) => {
+    const state = await stubDraft(page)
+    await page.goto('/app')
+    await page.getByTestId('chat-tools-button').click()
+    const row = page.getByTestId('chat-network')
+    await expect(row).toContainText('Network')
+    await expect(page.getByTestId('chat-network-off')).toHaveAttribute('aria-checked', 'true')
+    await expect(page.getByTestId('chat-network-all')).toBeDisabled()
+    await expect(row).toContainText('Your administrator allows at most: Custom.')
+    await expect(page.getByTestId('chat-network-draft')).toHaveText('The chat starts with this setting. The administrator sets the most a chat can reach, and that limit applies.')
+    await expect(page.getByTestId('chat-network-limit-note')).toHaveCount(0)
+    await expect(page.getByTestId('chat-network-panel-toggle')).toHaveText('Custom domains')
+    await page.getByTestId('chat-network-registries').click()
+    await expect(page.getByTestId('chat-network-registries')).toHaveAttribute('aria-checked', 'true')
+    await expect(row).toContainText('Custom')
+    expect(state.calls).toEqual([])
+    await shot(page, 'network-draft')
+  })
+
+  test('the pick is saved right after the chat is created, before the message goes', async ({ page }) => {
+    const state = await stubDraft(page)
+    await page.goto('/app')
+    await page.getByTestId('chat-tools-button').click()
+    await page.getByTestId('chat-network-registries').click()
+    await page.getByTestId('home-input').fill('install the package')
+    await page.getByTestId('home-input').press('Enter')
+    await expect.poll(() => state.calls).toEqual(['create', 'network:registries', 'send'])
+  })
+
+  test('the empty chat page saves the pick too', async ({ page }) => {
+    const state = await stubDraft(page)
+    await page.goto('/app')
+    await page.evaluate(() => {
+      window.history.pushState({ usr: { agentId: '' }, key: 'draft', idx: 1 }, '', '/app/chats')
+      window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }))
+    })
+    await expect(page.getByTestId('chat-input')).toBeVisible()
+    await page.getByTestId('chat-tools-button').click()
+    await page.getByTestId('chat-network-registries').click()
+    await page.getByTestId('chat-input').fill('install the package')
+    await page.getByTestId('chat-input').press('Enter')
+    await expect.poll(() => state.calls).toEqual(['create', 'network:registries', 'send'])
+  })
+
+  test('keeping the start preset saves nothing', async ({ page }) => {
+    const state = await stubDraft(page)
+    await page.goto('/app')
+    await page.getByTestId('chat-tools-button').click()
+    await page.getByTestId('chat-network-registries').click()
+    await page.getByTestId('chat-network-off').click()
+    await page.getByTestId('home-input').fill('hello')
+    await page.getByTestId('home-input').press('Enter')
+    await expect.poll(() => state.calls).toEqual(['create', 'send'])
+  })
+
+  test('is not offered without a sandbox with profiles', async ({ page }) => {
+    await stubDraft(page, { profiles: false })
+    await page.goto('/app')
+    await page.getByTestId('chat-tools-button').click()
+    await expect(page.getByTestId('chat-network')).toHaveCount(0)
+    await expect(page.getByTestId('chat-network-unenforced')).toHaveCount(0)
+  })
+
+  test('is not offered when the add-on does not draw the network controls', async ({ page }) => {
+    await stubDraft(page, { draftView: view({ applies: false, applies_reason: 'none', addon: undefined, network: undefined }) })
+    await page.goto('/app')
+    await page.getByTestId('chat-tools-button').click()
+    await expect(page.getByTestId('chat-network')).toHaveCount(0)
+    await expect(page.getByTestId('chat-network-unenforced')).toHaveCount(0)
+  })
+
+  test('is not offered, and shows no host line, for commands on this machine', async ({ page }) => {
+    await stubDraft(page, { draftView: view({ applies: false, applies_reason: 'host', addon: undefined, network: undefined }) })
+    await page.goto('/app')
+    await page.getByTestId('chat-tools-button').click()
+    await expect(page.getByTestId('chat-network')).toHaveCount(0)
+    await expect(page.getByTestId('chat-network-unenforced')).toHaveCount(0)
+  })
+
+  test('a limit of off leaves only Off, and says so', async ({ page }) => {
+    await stubDraft(page, { draftView: view({ applies: false, applies_reason: 'none', ceiling: 'off' }) })
+    await page.goto('/app')
+    await page.getByTestId('chat-tools-button').click()
+    await expect(page.getByTestId('chat-network-registries')).toBeDisabled()
+    await expect(page.getByTestId('chat-network-all')).toBeDisabled()
+    await expect(page.getByTestId('chat-network')).toContainText('Off: the administrator has not allowed network access.')
+  })
+})
+
 test.describe('The network of a second add-on that declares it', () => {
   test.beforeEach(async ({ page }) => { await mockChat(page) })
   const declared = { title: 'Runbox', presets: [{ id: 'off', title: 'Closed' }, { id: 'all', title: 'Open web' }] }
@@ -256,7 +464,7 @@ test.describe('The network of a second add-on that declares it', () => {
     await page.getByTestId('chat-tools-button').click()
     await expect(page.getByTestId('chat-network-off')).toHaveText('Closed')
     await expect(page.getByTestId('chat-network-all')).toHaveText('Open web')
-    await expect(page.getByTestId('chat-network-registries')).toHaveText('Package registries')
+    await expect(page.getByTestId('chat-network-registries')).toHaveText('Custom')
     await expect(page.getByTestId('chat-network')).toContainText('Commands reach no network.')
     await expect(page.getByTestId('chat-network')).not.toContainText('Sandbox')
   })
@@ -288,7 +496,7 @@ test.describe('A card the administrator\'s limit cannot admit', () => {
     await expect(blocked).toContainText('Network access is off for commands on this server.', { timeout: 15_000 })
     await expect(blocked.getByTestId('chat-network-consent-host')).toHaveText('example.com:443')
     await expect(blocked.getByTestId('chat-network-blocked-admin')).toContainText('An administrator can turn it on in the settings of Sandbox.')
-    await expect(blocked.getByTestId('chat-network-blocked-admin-link')).toHaveAttribute('href', '/app/addons?detail=sandbox&view=settings')
+    await expect(blocked.getByTestId('chat-network-blocked-admin-link')).toHaveAttribute('href', '/app/addons/sandbox?tab=settings')
     await expect(page.getByTestId('chat-network-consent')).toHaveCount(0)
     await expect(page.getByTestId('chat-network-consent-once')).toHaveCount(0)
     await shot(page, 'network-card-ceiling-off-dark')
@@ -299,7 +507,7 @@ test.describe('A card the administrator\'s limit cannot admit', () => {
     }
     await page.getByTestId('chat-tools-button').click()
     await expect(page.getByTestId('chat-network')).toContainText('Off: the administrator has not allowed network access.')
-    await expect(page.getByTestId('chat-network-limit-admin-link')).toHaveAttribute('href', '/app/addons?detail=sandbox&view=settings')
+    await expect(page.getByTestId('chat-network-limit-admin-link')).toHaveAttribute('href', '/app/addons/sandbox?tab=settings')
     await expect(page.getByTestId('chat-network-all')).toBeDisabled()
   })
 
@@ -346,8 +554,17 @@ test.describe('The network of the commands on the add-on page', () => {
   test('the old address of the network block opens the Settings tab of the add-on that draws it', async ({ page }) => {
     await stubNetworkAdmin(page)
     await page.goto('/app/settings?group=tools#settings-egress')
-    await expect(page).toHaveURL(/\/app\/addons\?detail=sandbox&view=settings$/)
+    await expect(page).toHaveURL(/\/app\/addons\/sandbox\?tab=settings$/)
     await expect(page.getByTestId('host-control-network-policy')).toBeVisible({ timeout: 15_000 })
+  })
+
+  test('the Edit domains address opens the Settings tab at the network control, with the domain list in it', async ({ page }) => {
+    await stubNetworkAdmin(page)
+    await page.goto('/app/addons?detail=sandbox&view=settings&section=network')
+    await expect(page.getByTestId('host-control-network-policy')).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByTestId('host-control-network-policy')).toHaveAttribute('id', 'host-control-network-policy')
+    await expect(page.locator('[data-field="chats_egress_allowed_hosts"]')).toBeVisible()
+    await expect(page).toHaveURL(/section=network$/)
   })
 
   test('the Settings page keeps the built-in tools and a pointer, and none of the network settings', async ({ page }) => {
@@ -362,9 +579,9 @@ test.describe('The network of the commands on the add-on page', () => {
     const rows = page.getByTestId('settings-network-addon')
     await expect(rows).toHaveCount(2)
     await expect(rows.first()).toContainText('Sandbox keeps the network settings of the commands it runs on its own page.')
-    await expect(rows.nth(1).getByTestId('settings-network-addon-link')).toHaveAttribute('href', '/app/addons?detail=devbox&view=settings')
+    await expect(rows.nth(1).getByTestId('settings-network-addon-link')).toHaveAttribute('href', '/app/addons/devbox?tab=settings')
     // The bash row points to the add-on that serves it and draws its row.
-    await expect(page.getByTestId('settings-tools-bash-addon-link')).toHaveAttribute('href', '/app/addons?detail=sandbox&view=settings')
+    await expect(page.getByTestId('settings-tools-bash-addon-link')).toHaveAttribute('href', '/app/addons/sandbox?tab=settings')
     // A search finds no network setting here either.
     await page.getByRole('searchbox').first().fill('Always allowed hosts')
     await expect(page.getByTestId('settings-results-title')).toHaveText('No settings found')
@@ -467,5 +684,36 @@ test.describe('The network of the commands on the add-on page', () => {
     await expect(editor.getByTestId('settings-hosts-item')).toHaveCount(3)
     await page.getByRole('button', { name: 'Apply' }).click()
     await expect.poll(() => settings.log.hostSettings).toEqual([{ chats_egress_allowed_hosts: 'api.example.org, git.example.org:8443, xn--bcher-kva.example' }])
+  })
+
+  test('the Always allowed hosts list takes IP addresses and ranges, and still refuses private and metadata addresses', async ({ page }) => {
+    const settings = await stubNetworkAdmin(page, {
+      settings: { chats_egress_allow_private: false, chats_egress_ceiling: 'all', chats_egress_allowed_hosts: '' },
+      egress: { allowed_hosts: [] },
+    })
+    await page.goto('/app/addons?detail=sandbox&view=settings')
+    const editor = page.getByTestId('settings-hosts')
+    const input = editor.getByTestId('settings-hosts-input')
+
+    await input.fill('10.0.0.5:8080')
+    await input.press('Enter')
+    await expect(editor.getByTestId('settings-hosts-error')).toContainText('private network switch')
+    await input.fill('169.254.169.254')
+    await input.press('Enter')
+    await expect(editor.getByTestId('settings-hosts-error')).toContainText('can never be allowed')
+    await input.fill('203.0.113.0/40')
+    await input.press('Enter')
+    await expect(editor.getByTestId('settings-hosts-error')).toContainText('prefix length')
+    await expect(editor.getByTestId('settings-hosts-item')).toHaveCount(0)
+
+    await input.fill('93.184.216.34, 93.184.216.35:8443, [2606:2800:220:1::1]:8443, 2606:2800:220:1::2, 93.184.217.77/24')
+    await editor.getByTestId('settings-hosts-add').click()
+    await expect(editor.getByTestId('settings-hosts-item')).toHaveText([
+      '93.184.216.34', '93.184.216.35:8443', '[2606:2800:220:1::1]:8443', '[2606:2800:220:1::2]', '93.184.217.0/24',
+    ])
+    await page.getByRole('button', { name: 'Apply' }).click()
+    await expect.poll(() => settings.log.hostSettings).toEqual([
+      { chats_egress_allowed_hosts: '93.184.216.34, 93.184.216.35:8443, [2606:2800:220:1::1]:8443, [2606:2800:220:1::2], 93.184.217.0/24' },
+    ])
   })
 })

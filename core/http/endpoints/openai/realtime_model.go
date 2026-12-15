@@ -441,20 +441,23 @@ func (m *wrappedModel) renderPredictPrompt(input schema.OpenAIRequest, turnCfg *
 			for _, t := range tools {
 				if t.Function != nil {
 					var params map[string]any
+					order := t.Function.ParameterOrder
 
 					switch p := t.Function.Parameters.(type) {
 					case map[string]any:
 						params = p
 					case string:
+						order = json.RawMessage(p)
 						if err := json.Unmarshal([]byte(p), &params); err != nil {
 							xlog.Warn("Failed to parse parameters JSON string", "error", err, "function", t.Function.Name)
 						}
 					}
 
 					funcs = append(funcs, functions.Function{
-						Name:        t.Function.Name,
-						Description: t.Function.Description,
-						Parameters:  params,
+						Name:           t.Function.Name,
+						Description:    t.Function.Description,
+						Parameters:     params,
+						ParameterOrder: order,
 					})
 				}
 			}
@@ -527,7 +530,7 @@ func (m *wrappedModel) renderPredictPrompt(input schema.OpenAIRequest, turnCfg *
 
 		// Generate grammar from function definitions
 		jsStruct := turnCfg.FunctionsConfig.ToJSONStructure(functions.Functions(funcs))
-		g, err := jsStruct.Grammar(turnCfg.FunctionsConfig.GrammarOptions()...)
+		g, err := turnCfg.SchemaGrammar(jsStruct)
 		if err == nil {
 			turnCfg.Grammar = g
 			xlog.Debug("Generated grammar for function calling", "grammar", g)
@@ -550,10 +553,12 @@ func realtimeToolsJSON(tools []types.ToolUnion, toolChoice *types.ToolChoiceUnio
 		for _, t := range tools {
 			if t.Function != nil {
 				var params map[string]any
+				order := t.Function.ParameterOrder
 				switch p := t.Function.Parameters.(type) {
 				case map[string]any:
 					params = p
 				case string:
+					order = json.RawMessage(p)
 					if err := json.Unmarshal([]byte(p), &params); err != nil {
 						xlog.Warn("Failed to parse parameters JSON string", "error", err, "function", t.Function.Name)
 					}
@@ -570,9 +575,10 @@ func realtimeToolsJSON(tools []types.ToolUnion, toolChoice *types.ToolChoiceUnio
 				chatTools = append(chatTools, functions.Tool{
 					Type: "function",
 					Function: functions.Function{
-						Name:        t.Function.Name,
-						Description: t.Function.Description,
-						Parameters:  params,
+						Name:           t.Function.Name,
+						Description:    t.Function.Description,
+						Parameters:     params,
+						ParameterOrder: order,
 					},
 				})
 			}
@@ -664,7 +670,20 @@ func (m *wrappedModel) TTSStream(ctx context.Context, text, voice, language stri
 	})
 }
 
-func resolveRealtimeVoice(ctx context.Context, configuredVoice string, ttsConfig *config.ModelConfig, profiles *voiceprofile.Store) (string, map[string]string, func(), error) {
+// resolveClientRealtimeVoice resolves a voice that a client chose in
+// session.update. The TTS backends that clone from a reference clip take a
+// voice value as a file name, so a user who is not an administrator may not
+// pass a path. A voice of the model configuration is the operator's choice and
+// goes through resolveRealtimeVoice directly. Administrators and servers
+// without accounts are unchanged.
+func resolveClientRealtimeVoice(ctx context.Context, voice string, ttsConfig *config.ModelConfig, profiles *voiceprofile.Store, viewer voiceprofile.Viewer) (string, map[string]string, func(), error) {
+	if !voiceprofile.IsReference(voice) && !viewer.Admin && voiceprofile.UnsafeVoice(voice) {
+		return "", nil, nil, fmt.Errorf("voice must be a voice profile or a voice of the model, not a path")
+	}
+	return resolveRealtimeVoice(ctx, voice, ttsConfig, profiles, viewer)
+}
+
+func resolveRealtimeVoice(ctx context.Context, configuredVoice string, ttsConfig *config.ModelConfig, profiles *voiceprofile.Store, viewer voiceprofile.Viewer) (string, map[string]string, func(), error) {
 	if !voiceprofile.IsReference(configuredVoice) {
 		return configuredVoice, nil, func() {}, nil
 	}
@@ -678,7 +697,7 @@ func resolveRealtimeVoice(ctx context.Context, configuredVoice string, ttsConfig
 	if profiles == nil {
 		return "", nil, nil, fmt.Errorf("voice profile store is unavailable")
 	}
-	profile, referencePath, release, err := profiles.LeaseAudio(ctx, profileID)
+	profile, referencePath, release, err := profiles.LeaseAudioFor(ctx, viewer, profileID)
 	if err != nil {
 		if errors.Is(err, voiceprofile.ErrNotFound) {
 			return "", nil, nil, fmt.Errorf("voice profile not found: %w", err)
@@ -918,7 +937,7 @@ func (m *wrappedModel) FillToolArguments(ctx context.Context, messages schema.Me
 	if err != nil {
 		return "", nil, err
 	}
-	prompt, err := classifier.SlotFillPrompt(classifierProbe(messages), chosen.ID, slots[0].Name)
+	prompt, err := classifier.SlotFillPrompt(ctx, classifierProbe(messages), chosen.ID, slots[0].Name)
 	if err != nil {
 		return "", nil, err
 	}

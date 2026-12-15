@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ADMIN, MEMBER, app, installedAddon, release, sessionFor, mockAddons } from './addons-fixtures.js'
+import { ADMIN, MEMBER, app, installedAddon, release, sessionFor, mockAddons, stubInstallQueue } from './addons-fixtures.js'
 import { buildAddonBundles, installStudioAddons, packagedApp } from './studio-addon.js'
 import { mockSettings } from './settings-fixtures.js'
 import { FACE_MODEL, clipFile, faces, match, mockIdentity, people, photoFile } from './identity-fixtures.js'
@@ -151,7 +151,7 @@ test.describe('Add-on navigation', () => {
     await expect(page.getByRole('menuitem', { name: 'Remove from sidebar' })).toBeVisible()
   })
 
-  test('selecting a card opens the preview pane with what the add-on is, adds and offers', async ({ page }) => {
+  test('selecting a card opens its page with what the add-on is, adds and offers', async ({ page }) => {
     await setup(page, { pins: [], studio: false, user: ADMIN, apps: [app({ id: 'indexer', title: 'Indexer', description: 'Indexes your files.', enabled: false, state: 'stopped', hasUI: false, mainPage: undefined, tools: ['query', 'export'], toolCount: 2, version: '0.4.0', admin: { canStart: true, canStop: false, managementUrl: '/app/addons?manage=indexer' } })], installed: [installedAddon({ id: 'indexer', title: 'Indexer', sourceId: 'main', enabled: false, state: 'stopped', version: '0.4.0' })] })
     await page.setViewportSize({ width: 1360, height: 860 })
     await page.goto('/app/addons')
@@ -159,7 +159,7 @@ test.describe('Add-on navigation', () => {
     await page.getByRole('button', { name: /^Indexer, Off/ }).click()
     const pane = page.getByTestId('addon-detail')
     await expect(pane).toBeVisible()
-    await expect(page).toHaveURL(/detail=indexer/)
+    await expect(page).toHaveURL(/\/app\/addons\/indexer$/)
     await expect(pane.getByRole('heading', { name: 'Indexer' })).toBeVisible()
     // The header chip; the operator facts below repeat it under Health.
     await expect(pane.getByRole('img', { name: 'State: Off' }).first()).toBeVisible()
@@ -170,24 +170,25 @@ test.describe('Add-on navigation', () => {
     await expect(pane.getByTestId('preview-facts')).toContainText('0.4.0')
     await expect(pane.getByTestId('preview-source')).toHaveText('main')
     await expect(pane.getByRole('button', { name: 'Turn on' })).toBeVisible()
-    await expect(pane.getByRole('button', { name: 'Remove' })).toBeVisible()
     // No screenshot slot unless the add-on provides images.
     await expect(pane.getByTestId('addon-shots')).toHaveCount(0)
-    await pane.getByRole('button', { name: 'Close' }).click()
+    await pane.getByTestId('addon-detail-tab-updates').click()
+    await expect(pane.getByRole('button', { name: 'Remove' })).toBeVisible()
+    await pane.locator('.ao-crumbs').getByRole('link', { name: 'Add-ons' }).click()
     await expect(page.getByTestId('addon-detail')).toHaveCount(0)
   })
 
-  test('the preview pane shows screenshot slots only for an add-on that ships images', async ({ page }) => {
+  test('the page shows screenshot slots only for an add-on that ships images', async ({ page }) => {
     await setup(page, { pins: [], studio: false, apps: [app({ id: 'notes', title: 'Notes', screenshots: ['/api/addons/apps/notes/icon?generation=3'] })] })
     await page.goto('/app/addons?detail=notes')
     await expect(page.getByTestId('addon-detail').getByTestId('addon-shots').getByRole('listitem')).toHaveCount(1)
   })
 
   // An add-on that declares a settings.sections contribution: its settings
-  // live on the Settings tab of its details, and the Settings page links there.
-  const withSettings = (over = {}) => app({ id: 'sandbox', name: 'sandbox', title: 'Sandbox', description: 'Run commands.', mainPage: '/app/addons/sandbox/sandbox', ui: { slots: [{ id: 'settings', slot: 'settings.sections', component: 'SandboxSettings' }] }, ...over })
+  // live on the Settings tab of its page, and the Settings page links there.
+  const withSettings = (over = {}) => app({ id: 'sandbox', name: 'sandbox', title: 'Sandbox', description: 'Run commands.', mainPage: '/app/addons/sandbox/sandbox', ui: { requestedControls: ['network-policy'], slots: [{ id: 'settings', slot: 'settings.sections', component: 'SandboxSettings' }] }, ...over })
 
-  test('an administrator gets a Settings tab in the details of an add-on with settings, with the host controls it has', async ({ page }) => {
+  test('an administrator gets a Settings tab on the page of an add-on with settings, with the host controls it has', async ({ page }) => {
     const controlled = withSettings({ shadows: ['bash'], ui: { entry: `/api/addons/sandbox/assets/${'a'.repeat(64)}/ui.js`, sdk: { min: 2, max: 2 }, controls: ['network-policy'] } })
     await setup(page, { pins: [], studio: false, user: ADMIN, apps: [controlled, app({ id: 'notes', title: 'Notes' })], installed: [installedAddon({ id: 'sandbox', title: 'Sandbox' }), installedAddon()], hostSettings: { chats_egress_ceiling: 'registries' } })
     await page.route('**/api/settings', route => route.fulfill({ json: { chats_egress_ceiling: 'registries', chats_egress_audit_days: 14 } }))
@@ -196,22 +197,35 @@ test.describe('Add-on navigation', () => {
     const pane = page.getByTestId('addon-detail')
     await expect(pane.getByTestId('addon-detail-tab-overview')).toHaveAttribute('aria-selected', 'true')
     await pane.getByTestId('addon-detail-tab-settings').click()
-    await expect(page).toHaveURL(/detail=sandbox&view=settings$/)
+    await expect(page).toHaveURL(/\/app\/addons\/sandbox\?tab=settings$/)
     await expect(pane.getByTestId('addon-detail-tab-settings')).toHaveAttribute('aria-selected', 'true')
     const block = pane.getByTestId('host-control-network-policy')
-    await expect(block).toBeVisible()
+    await expect(block.getByText('With public internet access, commands can send data to public sites as well as download from them.')).toBeVisible()
+    await expect(pane.getByTestId('network-policy-readonly')).toHaveCount(0)
     await expect(block.locator('[data-field="chats_egress_ceiling"] select')).toHaveValue('registries')
     // The audit retention stays on the Settings page: it is not owner policy.
     await expect(block.locator('[data-field="chats_egress_audit_days"]')).toHaveCount(0)
     await expect(pane.getByTestId('addon-server-settings')).toHaveCount(0)
-    // Arrow keys move between the two tabs.
+    // Arrow keys move between the tabs.
     await pane.getByTestId('addon-detail-tab-settings').press('ArrowLeft')
-    await expect(pane.getByTestId('addon-detail-tab-overview')).toHaveAttribute('aria-selected', 'true')
+    await expect(pane.getByTestId('addon-detail-tab-permissions')).toHaveAttribute('aria-selected', 'true')
     // An add-on without settings has no tab.
     await page.goto('/app/addons?detail=notes&view=settings')
     await expect(page.getByTestId('addon-detail')).toBeVisible()
     await expect(page.getByTestId('addon-detail-tab-settings')).toHaveCount(0)
     await expect(page.getByTestId('preview-facts')).toBeVisible()
+  })
+
+  test('Sandbox settings explain the network restriction without offering an editor', async ({ page }) => {
+    await setup(page, { pins: [], studio: false, user: ADMIN, apps: [withSettings()], installed: [installedAddon({ id: 'sandbox', title: 'Sandbox' })] })
+    await page.goto('/app/addons?detail=sandbox&view=settings')
+    const pane = page.getByTestId('addon-settings')
+    const notice = pane.getByTestId('network-policy-readonly')
+    await expect(notice).toBeVisible()
+    await expect(notice).toContainText('Host policy does not allow network access for isolated commands')
+    await expect(notice).toContainText('A chat cannot override this restriction')
+    await expect(pane.getByTestId('host-control-network-policy')).toHaveCount(0)
+    await expect(pane.locator('[data-field="chats_egress_ceiling"]')).toHaveCount(0)
   })
 
   test('a member gets no Settings tab, even from its address', async ({ page }) => {
@@ -222,7 +236,7 @@ test.describe('Add-on navigation', () => {
     await expect(page.getByTestId('addon-settings')).toHaveCount(0)
   })
 
-  test('the Settings page lists the add-ons with settings in an Add-ons group, and only when there is one', async ({ page }) => {
+  test('the Settings page lists the add-ons with settings in an Add-ons group', async ({ page }) => {
     await setup(page, { pins: [], studio: false, user: ADMIN, apps: [withSettings(), app({ id: 'notes', title: 'Notes' })] })
     await mockSettings(page)
     await page.goto('/app/settings')
@@ -233,13 +247,13 @@ test.describe('Add-on navigation', () => {
     const rows = page.getByTestId('settings-addon')
     await expect(rows).toHaveCount(1)
     await expect(rows.first()).toHaveAttribute('data-app', 'sandbox')
-    await expect(rows.first().getByTestId('settings-addon-link')).toHaveAttribute('href', /\/app\/addons\?detail=sandbox&view=settings$/)
+    await expect(rows.first().getByTestId('settings-addon-link')).toHaveAttribute('href', /\/app\/addons\/sandbox\?tab=settings$/)
     // The old anchor of the section opens the Settings tab.
     await page.goto('/app/settings#ad-section-sandbox-settings')
-    await expect(page).toHaveURL(/\/app\/addons\?detail=sandbox&view=settings$/)
+    await expect(page).toHaveURL(/\/app\/addons\/sandbox\?tab=settings$/)
   })
 
-  test('the Settings page has no Add-ons group when no add-on has settings', async ({ page }) => {
+  test('the Add-ons group has no add-on list and no count when no add-on has settings', async ({ page }) => {
     await setup(page, { pins: [], studio: false, user: ADMIN, apps: [app({ id: 'notes', title: 'Notes' })] })
     await mockSettings(page)
     const listed = page.waitForResponse(r => /\/api\/addons\/apps$/.test(new URL(r.url()).pathname))
@@ -247,7 +261,12 @@ test.describe('Add-on navigation', () => {
     await listed
     await expect(page.getByTestId('settings-page')).toBeVisible()
     await expect(page.locator('.st-group').first()).toBeVisible()
-    await expect(page.locator('.st-group[data-group="addons"]')).toHaveCount(0)
+    const group = page.locator('.st-group[data-group="addons"]')
+    await expect(group).toBeVisible()
+    await expect(group.locator('.st-group__count')).toHaveCount(0)
+    await group.click()
+    await expect(page.getByTestId('settings-addon')).toHaveCount(0)
+    await expect(page.locator('[data-field="auto_upgrade_addons"]')).toBeVisible()
   })
 
   test('a member sees the pane without Remove and without the source', async ({ page }) => {
@@ -292,14 +311,19 @@ test.describe('Add-on navigation', () => {
     await expect(page.getByTestId('addons-first-run')).toHaveCount(0)
   })
 
-  test('Install and turn on asks once, installs, then turns the add-on on', async ({ page }) => {
+  test('Install asks once and queues the add-on without turning it on', async ({ page }) => {
     const state = await setup(page, { user: ADMIN, studio: false, pins: [], releases: [release('notes', { name: 'Notes' })] })
+    const sent = await stubInstallQueue(page, state.mocked())
     await page.goto('/app/addons')
     await page.getByRole('button', { name: 'Install Notes' }).click()
     const dialog = page.getByRole('alertdialog').or(page.getByRole('dialog'))
-    await expect(dialog).toContainText('Install and turn on Notes?')
-    await dialog.getByRole('button', { name: 'Install and turn on' }).click()
-    await expect.poll(() => state.dispatchLog().filter(d => ['install', 'enable'].includes(d.action)).map(d => d.action)).toEqual(['install', 'enable'])
+    await expect(dialog).toContainText('Install Notes?')
+    await dialog.getByRole('button', { name: 'Add to queue' }).click()
+    await expect.poll(() => sent.length).toBe(1)
+    expect(sent[0].confirm).toBe('queue')
+    expect(sent[0].body.items.map(i => i.addonId)).toEqual(['notes'])
+    // Enabling stays a separate click: nothing turned it on.
+    expect(state.dispatchLog().filter(d => ['install', 'enable'].includes(d.action))).toEqual([])
   })
 
   test('a search with no result says no add-on matches, not that none are installed', async ({ page }) => {
@@ -333,7 +357,7 @@ test.describe('Add-on navigation', () => {
     await page.goto('/app/addons')
     await page.getByTestId('addon-tile').filter({ hasText: 'Notes' }).getByRole('button', { name: /^Notes,/ }).click()
     await expect(page.getByTestId('addon-detail')).toBeVisible()
-    expect(page.url()).toContain('/app/addons?detail=notes')
+    expect(page.url()).toContain('/app/addons/notes')
   })
 
   test('a pinned tile can be moved later and the new order is saved', async ({ page }) => {
@@ -372,7 +396,7 @@ test.describe('Add-on navigation', () => {
   test('a built-in tile draws its icon centred in the icon box', async ({ page }) => {
     await setup(page, { builtin: [{ id: 'guide', kind: 'page', titleKey: 'items.chat', icon: 'palette', mainPath: '/app/chat' }], studio: false })
     await page.goto('/app/addons')
-    const box = page.locator('.ad-icon').first()
+    const box = page.locator('.ao-icon').first()
     await expect(box.locator('svg[data-icon="palette"]')).toBeVisible()
     const offsets = await box.evaluate(el => {
       const outer = el.getBoundingClientRect()
@@ -382,7 +406,7 @@ test.describe('Add-on navigation', () => {
     expect(Math.abs(offsets.dx)).toBeLessThan(1)
     expect(Math.abs(offsets.dy)).toBeLessThan(1)
     expect(offsets.width).toBeGreaterThan(16)
-    expect(offsets.box).toBe(36)
+    expect(offsets.box).toBe(40)
   })
 
   test('member without the add-ons feature and with no built-in tile goes home, and Studio and Talk are not built in', async ({ page }) => {
@@ -457,8 +481,8 @@ test.describe('Add-on navigation', () => {
     await page.goto('/app/addons')
     const tile = page.locator('[data-testid="addon-tile"][data-app="notes"]')
     await expect(tile).toHaveAttribute('data-state', 'stopped')
-    await tile.locator('.ad-tile__open').click()
-    await expect(page).toHaveURL(/\/app\/addons\?detail=notes$/)
+    await tile.locator('.ao-tile__open').click()
+    await expect(page).toHaveURL(/\/app\/addons\/notes$/)
     await expect(page.getByTestId('addon-detail')).toBeVisible()
   })
 
@@ -628,7 +652,7 @@ test.describe('Add-on navigation: the Voice recognition page', () => {
     await expect(state).toHaveAttribute('data-state', 'failed')
     await expect(state.getByRole('heading', { name: 'Fine-tuning failed to start' })).toBeVisible()
     await expect(state).toContainText('stopped responding')
-    await expect(state.getByRole('link', { name: 'Details' })).toHaveAttribute('href', '/app/addons?detail=fine-tuning')
+    await expect(state.getByRole('link', { name: 'Details' })).toHaveAttribute('href', '/app/addons/fine-tuning')
   })
 
   test('the page names a headless add-on by a capitalised id, not the bare identifier', async ({ page }) => {
@@ -715,7 +739,7 @@ test.describe('Add-on navigation: the Voice recognition page', () => {
     await expectOneVoiceTitle(page, 'Voices')
   })
 
-  test('a viewer who is not an administrator gets no Library tab', async ({ page }) => {
+  test('a viewer without the speech feature gets no Library tab', async ({ page }) => {
     await setup(page, { apps: [voiceApp()] })
     await page.route('**/api/auth/status', route => route.fulfill({ json: sessionFor(MEMBER, { addons: true, voice_recognition: true }) }))
     await serveVoice(page)
@@ -726,7 +750,7 @@ test.describe('Add-on navigation: the Voice recognition page', () => {
     await expect(tabs.getByRole('tab', { name: /^Text to speech$/ })).toBeVisible()
     await expect(tabs.getByRole('tab', { name: /^Library/ })).toHaveCount(0)
     await page.goto('/app/addons/voice/voice/library')
-    await expect(page.getByTestId('voice-admin-only')).toBeVisible()
+    await expect(page.getByTestId('voice-no-speech')).toBeVisible()
     await expect(page.getByTestId('voice-library')).toHaveCount(0)
   })
 

@@ -219,17 +219,59 @@ func LoadOptionGalleryFiles(galleries ...Gallery) ConfigLoaderOption {
 		}
 		for _, configured := range galleries {
 			for _, raw := range append([]string{configured.URL}, configured.Mirrors...) {
-				parsed, err := url.Parse(raw)
-				if err != nil || parsed.Scheme != "file" || parsed.Path == "" {
+				path, ok := fileURLPath(raw)
+				if !ok {
 					continue
 				}
-				absolute, err := filepath.Abs(filepath.FromSlash(parsed.Path))
+				absolute, err := filepath.Abs(filepath.FromSlash(path))
 				if err == nil {
 					o.galleryFiles[absolute] = struct{}{}
 				}
 			}
 		}
 	}
+}
+
+// fileURLPath converts a file:// URL into the local slash path it designates
+// and reports whether raw is a file URL naming a local path. On Windows the
+// drive letter can sit in the authority ("file://C:/models/m.yaml", and
+// "file://C:\models\m.yaml" once separators are normalized) or right after the
+// root slash ("file:///C:/models/m.yaml"); both are folded back into the path
+// so the result matches what filepath.Abs reports for the same file on
+// Windows. A "localhost" authority is dropped, and any other authority is
+// preserved as a UNC prefix "//host".
+func fileURLPath(raw string) (string, bool) {
+	parsed, err := url.Parse(strings.ReplaceAll(raw, "\\", "/"))
+	if err != nil || parsed.Scheme != "file" || parsed.Opaque != "" {
+		return "", false
+	}
+	host := parsed.Host
+	if strings.EqualFold(host, "localhost") {
+		// RFC 8089: "file://localhost/x" names the same file as "file:///x".
+		host = ""
+	}
+	path := parsed.Path
+	switch {
+	case isDriveVolume(host):
+		path = host + path
+	case len(path) > 2 && path[0] == '/' && path[2] == ':':
+		path = path[1:]
+	case host != "":
+		path = "//" + host + path
+	}
+	if path == "" {
+		return "", false
+	}
+	return path, true
+}
+
+// isDriveVolume reports whether s looks like a Windows drive prefix such as "c:".
+func isDriveVolume(s string) bool {
+	return len(s) == 2 && s[1] == ':' && isDriveLetter(s[0])
+}
+
+func isDriveLetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 type ConfigLoaderOption func(*LoadOptions)
@@ -421,6 +463,15 @@ func (bcl *ModelConfigLoader) GetModelConfig(m string) (ModelConfig, bool) {
 	return v, exists
 }
 
+// HasModelConfig reports whether the loader holds a config named name, as
+// listed by GetModelConfigsByFilter, without copying any config.
+func (bcl *ModelConfigLoader) HasModelConfig(name string) bool {
+	bcl.Lock()
+	defer bcl.Unlock()
+	c, ok := bcl.configs[name]
+	return ok && c.Name == name
+}
+
 func (bcl *ModelConfigLoader) GetAllModelsConfigs() []ModelConfig {
 	bcl.Lock()
 	defer bcl.Unlock()
@@ -592,6 +643,65 @@ func (bcl *ModelConfigLoader) ResolveAlias(cfg *ModelConfig) (*ModelConfig, bool
 	return &target, true, nil
 }
 
+// ResolveAliasForRequest is ResolveAlias for a concrete request. When the
+// request carries image input, the alias declares a vision_alias and the
+// alias target cannot accept images, the vision_alias model serves the
+// request instead, with the alias's profile overlay applied on top.
+func (bcl *ModelConfigLoader) ResolveAliasForRequest(cfg *ModelConfig, hasImages bool) (*ModelConfig, bool, error) {
+	resolved, wasAlias, err := bcl.ResolveAlias(cfg)
+	if err != nil || !wasAlias || !hasImages || cfg.VisionAlias == "" || resolved.VisionSupported() {
+		return resolved, wasAlias, err
+	}
+	target, exists := bcl.GetModelConfig(cfg.VisionAlias)
+	if !exists {
+		return nil, true, fmt.Errorf("alias %q: vision_alias points to unknown model %q", cfg.Name, cfg.VisionAlias)
+	}
+	if target.IsAlias() {
+		return nil, true, fmt.Errorf("alias %q: vision_alias %q is itself an alias (chains are not allowed)", cfg.Name, cfg.VisionAlias)
+	}
+	target.applyProfileOverlay(cfg)
+	return &target, true, nil
+}
+
+// TrimLatestTag removes a ":latest" suffix. Ollama-compatible listings add it
+// to untagged names, and the request path looks the model up without it.
+func TrimLatestTag(name string) string {
+	return strings.TrimSuffix(name, ":latest")
+}
+
+// ServedModelName is the name of the model that serves a request for name:
+// TrimLatestTag, then ResolveAliasName. A nil loader only trims the tag.
+func (bcl *ModelConfigLoader) ServedModelName(name string) string {
+	name = TrimLatestTag(name)
+	if bcl == nil {
+		return name
+	}
+	served, _ := bcl.ResolveAliasName(name)
+	return served
+}
+
+// ServingModelNames returns every model that can serve a request for name:
+// ServedModelName or, when that is a failover chain, the chain's targets in
+// chain order with aliases resolved. Which target a request gets is decided
+// at run time, so per-model state of a chain request can be under any of them.
+// The result is never empty.
+func (bcl *ModelConfigLoader) ServingModelNames(name string) []string {
+	served := bcl.ServedModelName(name)
+	if bcl == nil {
+		return []string{served}
+	}
+	cfg, exists := bcl.GetModelConfig(served)
+	if !exists || !cfg.IsFailover() || len(cfg.Failover.Targets) == 0 {
+		return []string{served}
+	}
+	names := make([]string, 0, len(cfg.Failover.Targets))
+	for _, t := range cfg.Failover.Targets {
+		target, _ := bcl.ResolveAliasName(t.Model)
+		names = append(names, target)
+	}
+	return names
+}
+
 // ResolveAliasName maps a model name to the name of the model that actually
 // serves it: an alias resolves to its target, anything else resolves to
 // itself. The second return reports whether name was an alias.
@@ -628,6 +738,19 @@ func (bcl *ModelConfigLoader) ValidateAliasTarget(cfg *ModelConfig) error {
 	}
 	if target.IsDisabled() {
 		return fmt.Errorf("alias target %q is disabled", cfg.Alias)
+	}
+	if cfg.VisionAlias == "" {
+		return nil
+	}
+	vision, exists := bcl.GetModelConfig(cfg.VisionAlias)
+	if !exists {
+		return fmt.Errorf("vision_alias %q does not exist", cfg.VisionAlias)
+	}
+	if vision.IsAlias() {
+		return fmt.Errorf("vision_alias %q is itself an alias (chains are not allowed)", cfg.VisionAlias)
+	}
+	if vision.IsDisabled() {
+		return fmt.Errorf("vision_alias %q is disabled", cfg.VisionAlias)
 	}
 	return nil
 }
@@ -1088,6 +1211,18 @@ func (bcl *ModelConfigLoader) loadModelConfigsFromPath(path string, strict bool,
 			xlog.Warn("alias points to unknown model", "alias", name, "target", c.Alias)
 		case target.IsAlias():
 			xlog.Warn("alias points to another alias (chains are not allowed)", "alias", name, "target", c.Alias)
+		}
+		if c.VisionAlias == "" {
+			continue
+		}
+		vision, ok := bcl.configs[c.VisionAlias]
+		switch {
+		case !ok:
+			xlog.Warn("vision_alias points to unknown model", "alias", name, "vision_alias", c.VisionAlias)
+		case vision.IsAlias():
+			xlog.Warn("vision_alias points to another alias (chains are not allowed)", "alias", name, "vision_alias", c.VisionAlias)
+		case !vision.VisionSupported():
+			xlog.Warn("vision_alias model does not declare image input", "alias", name, "vision_alias", c.VisionAlias)
 		}
 	}
 

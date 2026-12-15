@@ -90,9 +90,13 @@ test('a pending change shows its kind, target, source, expiry and a line diff, a
   await expect(diff.locator('[data-op="add"]')).toHaveCount(2)
   await expect(diff.locator('[data-op="add"]').first()).toHaveText(/Added:\s*- home: Milan/)
   // The card sits below the text of its message.
-  const text = await page.locator('[data-testid="chat-message"][data-role="assistant"] .cx-prose, [data-testid="chat-message"][data-role="assistant"] .prose').first().boundingBox()
-  const box = await card(page).boundingBox()
-  expect(box.y).toBeGreaterThanOrEqual(text.y + text.height - 1)
+  // Both boxes are read in one step: the chat scrolls to its end as it fills,
+  // and two reads apart can see two scroll positions.
+  await expect.poll(() => page.evaluate(() => {
+    const text = document.querySelector('[data-testid="chat-message"][data-role="assistant"] .cx-prose, [data-testid="chat-message"][data-role="assistant"] .prose').getBoundingClientRect()
+    const box = document.querySelector('[data-testid="change-proposal"]').getBoundingClientRect()
+    return box.y - (text.y + text.height)
+  })).toBeGreaterThanOrEqual(-1)
   expect(s.calls).toEqual(['GET'])
   await shoot(page, 'pending')
 })
@@ -124,7 +128,7 @@ test('a note the host saved at once says so, offers Undo, and never showed a con
   await expect(card(page)).not.toContainText('Applied:')
   await expect(card(page)).toContainText('You live in Milan, not Rome')
   await expect(card(page).getByRole('button', { name: 'Confirm', exact: true })).toHaveCount(0)
-  await expect(card(page).getByRole('button', { name: 'Dismiss' })).toHaveCount(0)
+  await expect(card(page).getByRole('button', { name: 'Not now' })).toHaveCount(0)
   await shoot(page, 'saved-at-once')
 
   await card(page).getByRole('button', { name: 'Undo' }).click()
@@ -157,9 +161,9 @@ test('Escape and Cancel leave the editor and keep the proposal waiting', async (
   expect(s.calls).toEqual(['GET'])
 })
 
-test('Dismiss leaves a quiet line and writes nothing', async ({ page }) => {
+test('Not now leaves a quiet line and writes nothing', async ({ page }) => {
   const s = await open(page)
-  await card(page).getByRole('button', { name: 'Dismiss' }).click()
+  await card(page).getByRole('button', { name: 'Not now' }).click()
   await expect(card(page)).toHaveAttribute('data-state', 'dismissed')
   await expect(card(page)).toContainText('Dismissed:')
   expect(s.calls).toContain('POST dismiss')
@@ -172,7 +176,7 @@ test('the buttons work from the keyboard', async ({ page }) => {
   await page.keyboard.press('Tab')
   await expect(card(page).getByRole('button', { name: 'Edit then confirm' })).toBeFocused()
   await page.keyboard.press('Tab')
-  await expect(card(page).getByRole('button', { name: 'Dismiss' })).toBeFocused()
+  await expect(card(page).getByRole('button', { name: 'Not now' })).toBeFocused()
   await page.keyboard.press('Shift+Tab')
   await page.keyboard.press('Shift+Tab')
   await page.keyboard.press('Enter')

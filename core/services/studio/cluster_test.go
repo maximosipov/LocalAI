@@ -144,14 +144,11 @@ var _ = Describe("cluster", func() {
 		info := turn(f.b, alice, id)
 		Expect(info.Running).To(BeFalse(), "turn after reap = %+v", info)
 		Expect(info.Last).To(Equal(store.TurnInterrupted), "turn after reap = %+v", info)
-		var sawEnd bool
-		timeout := time.After(5 * time.Second)
-		for !sawEnd {
-			select {
-			case e := <-events:
-				sawEnd = e.Kind == session.KindTurnEnd
-			case <-timeout:
-				Fail("watchers were not told that the turn ended")
+		eventsSeen := eventsUntil(events, session.KindTurnEnd)
+		Expect(eventsSeen).To(ContainElement(HaveField("Kind", session.KindError)))
+		for _, e := range eventsSeen {
+			if e.Kind == session.KindError || e.Kind == session.KindTurnEnd {
+				Expect(e.RunID).To(Equal("ghost"))
 			}
 		}
 		r := sent(f.b, alice, id, "again")
@@ -185,6 +182,11 @@ type racyStore struct {
 func (r *racyStore) AddPending(ctx context.Context, principal, chatID, text string) (store.Pending, error) {
 	r.once.Do(func() { r.release(ctx, principal, chatID) })
 	return r.Store.AddPending(ctx, principal, chatID, text)
+}
+
+func (r *racyStore) AddPendingFrom(ctx context.Context, principal, chatID, text string, sender *session.Sender) (store.Pending, error) {
+	r.once.Do(func() { r.release(ctx, principal, chatID) })
+	return r.Store.AddPendingFrom(ctx, principal, chatID, text, sender)
 }
 
 // A message that is queued just after the turn ended elsewhere must not wait

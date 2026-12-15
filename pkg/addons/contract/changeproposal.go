@@ -29,11 +29,23 @@ const (
 	ChangeSkill     ChangeKind = "skill"
 	ChangePage      ChangeKind = "page"
 	ChangeDashboard ChangeKind = "dashboard"
+	// ChangeKnowledge adds a text to a collection of the person's Knowledge.
+	// It is never applied unasked.
+	ChangeKnowledge ChangeKind = "knowledge"
+	// ChangeVoiceProfile saves a voice-cloning profile from a recording. Only
+	// the voice_profile tool of the chats proposes it, never a model through
+	// propose_change, and the person confirms that the speaker agreed.
+	ChangeVoiceProfile ChangeKind = "voice_profile"
+	// ChangePlugin is an action of the plugins tool of an assistant chat that
+	// changes the server: an install, a switch, a removal or a new
+	// marketplace. Only that tool proposes it, never a model through
+	// propose_change, and the action runs when the person confirms.
+	ChangePlugin ChangeKind = "plugin"
 )
 
 // ChangeKinds lists every kind in a stable order.
 func ChangeKinds() []ChangeKind {
-	return []ChangeKind{ChangeMemory, ChangeProfile, ChangeSkill, ChangePage, ChangeDashboard}
+	return []ChangeKind{ChangeMemory, ChangeProfile, ChangeSkill, ChangePage, ChangeDashboard, ChangeKnowledge, ChangeVoiceProfile, ChangePlugin}
 }
 
 // ValidChangeKind reports whether s names a kind.
@@ -43,17 +55,19 @@ func ValidChangeKind(s string) bool { return slices.Contains(ChangeKinds(), Chan
 type ChangeScope string
 
 // The scopes. user: the person, in every chat. agent: one saved agent.
-// channel: one connector conversation.
+// channel: one connector conversation. project: the project a chat belongs
+// to; the host picks it from the chat, never from the model.
 const (
 	ScopeUser    ChangeScope = "user"
 	ScopeAgent   ChangeScope = "agent"
 	ScopeChannel ChangeScope = "channel"
+	ScopeProject ChangeScope = "project"
 )
 
 // ValidChangeScope reports whether s names a scope.
 func ValidChangeScope(s string) bool {
 	switch ChangeScope(s) {
-	case ScopeUser, ScopeAgent, ScopeChannel:
+	case ScopeUser, ScopeAgent, ScopeChannel, ScopeProject:
 		return true
 	}
 	return false
@@ -76,6 +90,13 @@ const (
 // Settled reports whether the proposal has an answer.
 func (s ProposalStatus) Settled() bool { return s != ProposalPending }
 
+// The codes of ChangeProposal.Warning.
+const (
+	// WarningSecret: the text looks like it holds a secret, such as a private
+	// key, an access token or a password.
+	WarningSecret = "secret"
+)
+
 // ChangeSource says where a proposal came from, without naming a platform.
 // Kind is the origin of the chat as the host names it ("" for a chat a person
 // watches, "connector" for a messaging app). ID names the binding of a
@@ -86,6 +107,10 @@ type ChangeSource struct {
 	ID     string `json:"id,omitempty"`
 	Chat   string `json:"chat,omitempty"`
 	Thread string `json:"thread,omitempty"`
+	// Sender is the platform ID of the sender whose message made a connector
+	// chat propose this change. The host keeps it so that, in a shared chat,
+	// only that sender can answer the proposal there.
+	Sender string `json:"sender,omitempty"`
 }
 
 // ChangeProposal is one proposed change. Content is the full new text of the
@@ -93,18 +118,35 @@ type ChangeSource struct {
 // or empty when the target did not exist; a proposal is refused if the target
 // has another hash when the owner confirms.
 type ChangeProposal struct {
-	V        int            `json:"v"`
-	ID       string         `json:"id"`
-	Owner    string         `json:"owner,omitempty"`
-	Agent    string         `json:"agent,omitempty"`
-	Kind     ChangeKind     `json:"kind"`
-	Scope    ChangeScope    `json:"scope"`
-	Target   string         `json:"target"`
-	Summary  string         `json:"summary,omitempty"`
-	Content  string         `json:"content,omitempty"`
-	BaseHash string         `json:"base_hash,omitempty"`
-	Source   ChangeSource   `json:"source,omitzero"`
-	Status   ProposalStatus `json:"status"`
+	V     int    `json:"v"`
+	ID    string `json:"id"`
+	Owner string `json:"owner,omitempty"`
+	// Proposer is the person who made the proposal when it is not the Owner:
+	// someone a project is shared with, who proposes a note for it. Owner is
+	// still the person whose home the change writes and the only one who can
+	// confirm. A host that stores the record keeps the account here; a host
+	// that sends it to the Owner shows a display name instead, never an
+	// account. Empty for a proposal the Owner's own chat made.
+	Proposer string       `json:"proposer,omitempty"`
+	Agent    string       `json:"agent,omitempty"`
+	Kind     ChangeKind   `json:"kind"`
+	Scope    ChangeScope  `json:"scope"`
+	Target   string       `json:"target"`
+	Summary  string       `json:"summary,omitempty"`
+	Content  string       `json:"content,omitempty"`
+	BaseHash string       `json:"base_hash,omitempty"`
+	Source   ChangeSource `json:"source,omitzero"`
+	// ProjectNode is the identity of the shared project folder a proposal with
+	// a Proposer is for. The host checks again, when the Owner confirms, that
+	// the Proposer still has write access to that folder. Zero otherwise.
+	ProjectNode int64          `json:"project_node,omitempty"`
+	Status      ProposalStatus `json:"status"`
+	// Warning is set by the host when the text of a proposal looks risky, as a
+	// stable code (see the Warning constants). The owner still sees the text,
+	// with a warning, and can confirm it in the web interface; a messaging chat
+	// cannot confirm it. The host works it out when it reads the proposal and
+	// does not keep it.
+	Warning string `json:"warning,omitempty"`
 	// Auto is true when the host applied the change at once because the person
 	// chose so (the memory save setting), not after a confirmation. The change
 	// set is the same and can be undone the same way.
@@ -124,7 +166,12 @@ const (
 	// ChangeExpiry is how long a proposal waits for an answer.
 	ChangeExpiry = 24 * time.Hour
 	// MaxPendingChanges is the most proposals of one person waiting at once.
+	// For a person who proposes to another (a Proposer) it is the most that
+	// person has waiting; the queue of the Owner is not charged.
 	MaxPendingChanges = 10
+	// MaxPendingPerProject is the most proposals of other people that wait for
+	// the Owner for one shared project.
+	MaxPendingPerProject = 10
 	// MaxChangesPerHour is the most proposals one agent (or one plain chat
 	// user) makes in an hour.
 	MaxChangesPerHour = 5
@@ -133,6 +180,10 @@ const (
 	// MaxPageChangeBytes is the largest content of a page proposal: all the
 	// files of the page together.
 	MaxPageChangeBytes = 256 << 10
+	// MaxKnowledgeBytes is the largest text of a knowledge proposal. The host
+	// cuts it into passages and embeds each one, so the bound is also a bound
+	// on compute.
+	MaxKnowledgeBytes = 64 << 10
 	// MaxProfileBytes is the largest agent profile.
 	MaxProfileBytes = 4 << 10
 )

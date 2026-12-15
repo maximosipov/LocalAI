@@ -14,13 +14,16 @@ import (
 	"github.com/mudler/LocalAI/core/services/addons/packages"
 	addonruntime "github.com/mudler/LocalAI/core/services/addons/runtime"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
+	"github.com/mudler/xlog"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -316,5 +319,263 @@ var _ = Describe("Runtime startup of many add-ons", func() {
 		// Serial start takes count*boot (8s). Four at a time takes two waves.
 		Expect(took).To(BeNumerically("<", 5*time.Second), "started %d add-ons in %s", count, took)
 		GinkgoWriter.Printf("started %d add-ons of %s boot each in %s\n", count, boot, took)
+	})
+})
+
+var _ = Describe("Upgrade whose candidate does not start", func() {
+	It("logs the start error as the cause and keeps the previous generation running", func() {
+		var logged bytes.Buffer
+		xlog.SetLogger(xlog.NewLoggerWithHandler(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelWarn}), xlog.LogLevelWarn))
+		DeferCleanup(func() { xlog.SetLogger(xlog.NewLogger(xlog.LogLevel("info"), "text")) })
+		cfg, c, installer := fixture()
+		dir := GinkgoT().TempDir()
+		out, e := exec.Command("go", "build", "-o", filepath.Join(dir, "fixture"), "../../../tests/addons/fixture/cmd").CombinedOutput()
+		Expect(e).NotTo(HaveOccurred(), string(out))
+		b, e := os.ReadFile("../../../tests/addons/fixtures/contracts/service.json")
+		Expect(e).NotTo(HaveOccurred())
+		manifest, e := contract.ParseManifest(b)
+		Expect(e).NotTo(HaveOccurred())
+		manifest.Executable = "fixture"
+		receipt := packages.PackageReceipt{Directory: dir, Manifest: manifest}
+		b, e = json.Marshal(receipt)
+		Expect(e).NotTo(HaveOccurred())
+		Expect(os.WriteFile(filepath.Join(dir, "receipt.json"), b, 0400)).To(Succeed())
+		m, e := NewManager(ctx, cfg, c, installer, admin)
+		Expect(e).NotTo(HaveOccurred())
+		DeferCleanup(m.Close)
+		m.journal.Addons["sample"] = Status{AddonID: "sample", Installed: true, DesiredEnabled: true, Generation: 1, Generations: []Generation{{Number: 1, Receipt: receipt}}}
+		s, e := addonruntime.NewSupervisor(addonruntime.Config{StateRoot: filepath.Join(cfg.Root, "runtime"), Limits: contract.DefaultLimits(), ReadyTimeout: 2 * time.Second, StableHealth: time.Second})
+		Expect(e).NotTo(HaveOccurred())
+		Expect(m.AttachRuntime(ctx, s)).To(Succeed())
+		old, e := m.Runtime(ctx, "sample")
+		Expect(e).NotTo(HaveOccurred())
+		Expect(old.Generation).To(Equal(uint64(1)))
+
+		// Version 2 is a genuine package whose executable exits at once and
+		// never completes the handshake.
+		manifest.Version = "2.0.0"
+		manifestBytes, e := json.Marshal(manifest)
+		Expect(e).NotTo(HaveOccurred())
+		var archive bytes.Buffer
+		tw := tar.NewWriter(&archive)
+		for name, data := range map[string][]byte{"manifest.json": manifestBytes, "fixture": []byte("#!/bin/sh\necho candidate-boom >&2\nexit 3\n")} {
+			Expect(tw.WriteHeader(&tar.Header{Name: name, Mode: 0755, Size: int64(len(data))})).To(Succeed())
+			_, e = tw.Write(data)
+			Expect(e).NotTo(HaveOccurred())
+		}
+		Expect(tw.Close()).To(Succeed())
+		artifact := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(archive.Bytes()) }))
+		DeferCleanup(artifact.Close)
+		release := catalog.Release{ID: "sample", Name: "Sample", Version: "2.0.0", Artifact: artifact.URL + "/package.tar", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(archive.Bytes())), OS: manifest.OS, Arch: manifest.Arch}
+		library := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = catalog.WriteIndex(w, []catalog.Release{release})
+		}))
+		DeferCleanup(library.Close)
+		Expect(c.Sources.Save(ctx, actor, catalog.Source{ID: "test", Removed: true})).To(Succeed())
+		Expect(c.Sources.Save(ctx, actor, catalog.Source{ID: "upgrade", Name: "Upgrade", URL: library.URL, Enabled: true, AllowLoopbackHTTP: true})).To(Succeed())
+		_, e = c.Sources.Refresh(ctx, "upgrade")
+		Expect(e).NotTo(HaveOccurred())
+
+		status, e := m.Submit(ctx, actor, LifecycleCommand{OperationID: "upgrade-bad-candidate", AddonID: "sample", Action: "upgrade", SourceID: "upgrade", Version: "2.0.0"})
+		Expect(e).To(MatchError(ErrOperationFailed))
+		Expect(status.FailureCode).To(Equal("upgrade_failed"))
+		// The error text of the client stays generic.
+		Expect(e.Error()).NotTo(ContainSubstring("candidate"))
+
+		line := logged.String()
+		Expect(line).To(ContainSubstring("Addon operation failed"))
+		Expect(line).To(ContainSubstring("the new generation did not start; the previous generation was kept: addon runtime unavailable or invalid protocol"))
+		Expect(line).NotTo(ContainSubstring("no cause recorded"))
+		// The cause says how the process ended and what it wrote last.
+		Expect(line).To(ContainSubstring("process_exited_before_handshake"))
+		Expect(line).To(ContainSubstring("exited 3"))
+		Expect(line).To(ContainSubstring(`last output: \"candidate-boom\"`))
+
+		// The previous generation is the journaled one and the running one.
+		Expect(m.journal.Addons["sample"].Generation).To(Equal(uint64(1)))
+		now, e := m.Runtime(ctx, "sample")
+		Expect(e).NotTo(HaveOccurred())
+		Expect(now.Generation).To(Equal(uint64(1)))
+	})
+})
+
+var _ = Describe("The text of a cause in the owner log", func() {
+	It("is one bounded line without credentials", func() {
+		text := boundCause("start: dial https://user:hunter2@example.test/x failed\nAPI_TOKEN=abc123 password: s3cret " + strings.Repeat("x", 1000))
+		Expect(text).NotTo(ContainSubstring("hunter2"))
+		Expect(text).NotTo(ContainSubstring("abc123"))
+		Expect(text).NotTo(ContainSubstring("s3cret"))
+		Expect(text).NotTo(ContainSubstring("\n"))
+		Expect(len([]rune(text))).To(BeNumerically("<=", maxCauseText+3))
+	})
+})
+
+var _ = Describe("The cause of a candidate that did not start", func() {
+	It("carries the launch stage and reason in the log, bounded and without credentials", func() {
+		cause := startCause(&addonruntime.LaunchFailure{Stage: addonruntime.StageProcessExited, Reason: "exited 3; last output: \"dial https://user:hunter2@example.test/x API_TOKEN=abc123\" " + strings.Repeat("y", 1000)})
+		text := cause.Error()
+		Expect(text).To(ContainSubstring("the new generation did not start; the previous generation was kept: addon runtime unavailable or invalid protocol: process_exited_before_handshake: exited 3"))
+		Expect(text).NotTo(ContainSubstring("hunter2"))
+		Expect(text).NotTo(ContainSubstring("abc123"))
+		Expect(len([]rune(text))).To(BeNumerically("<", 600))
+	})
+})
+
+var _ = Describe("Upgrade of a running add-on whose manifest has an empty list", func() {
+	It("starts the new generation", func() {
+		// The manifest of a shipped add-on with "sorts": [], made runnable
+		// here: the fixture binary stands in for its executable.
+		shipped, e := os.ReadFile("../../../addons/pirateface-search/manifest.json")
+		Expect(e).NotTo(HaveOccurred())
+		manifestFor := func(version string) []byte {
+			var raw map[string]any
+			Expect(json.Unmarshal(shipped, &raw)).To(Succeed())
+			raw["id"], raw["version"], raw["executable"] = "sample", version, "fixture"
+			raw["os"], raw["arch"] = goruntime.GOOS, goruntime.GOARCH
+			b, e := json.Marshal(raw)
+			Expect(e).NotTo(HaveOccurred())
+			Expect(string(b)).To(ContainSubstring(`"sorts":[]`))
+			return b
+		}
+		cfg, c, installer := fixture()
+		installer.Host = contract.HostCompatibility{Host: contract.HostVersion, API: contract.HostAPIVersion, Protocol: contract.HostProtocolVersion, SDK: contract.HostSDKVersion, DataFormat: contract.HostDataFormatVersion, FeatureLevel: contract.HostFeatureLevel, OS: goruntime.GOOS, Arch: goruntime.GOARCH}
+		dir := GinkgoT().TempDir()
+		binary, e := os.ReadFile(func() string {
+			p := filepath.Join(GinkgoT().TempDir(), "fixture")
+			out, e := exec.Command("go", "build", "-o", p, "../../../tests/addons/fixture/cmd").CombinedOutput()
+			Expect(e).NotTo(HaveOccurred(), string(out))
+			return p
+		}())
+		Expect(e).NotTo(HaveOccurred())
+		Expect(os.WriteFile(filepath.Join(dir, "fixture"), binary, 0500)).To(Succeed())
+		manifest, e := contract.ParseManifest(manifestFor("1.0.0"))
+		Expect(e).NotTo(HaveOccurred())
+		// Generation 1 is journaled as a restarted owner loads it: decoded
+		// from JSON, so it matches its receipt.json either way. Only the
+		// upgrade takes the receipt that Commit returns.
+		b, e := json.Marshal(packages.PackageReceipt{Directory: dir, Manifest: manifest})
+		Expect(e).NotTo(HaveOccurred())
+		Expect(os.WriteFile(filepath.Join(dir, "receipt.json"), b, 0400)).To(Succeed())
+		var receipt packages.PackageReceipt
+		Expect(json.Unmarshal(b, &receipt)).To(Succeed())
+		m, e := NewManager(ctx, cfg, c, installer, admin)
+		Expect(e).NotTo(HaveOccurred())
+		DeferCleanup(m.Close)
+		m.journal.Addons["sample"] = Status{AddonID: "sample", Installed: true, DesiredEnabled: true, Generation: 1, Generations: []Generation{{Number: 1, Receipt: receipt}}}
+		s, e := addonruntime.NewSupervisor(addonruntime.Config{StateRoot: filepath.Join(cfg.Root, "runtime"), Limits: contract.DefaultLimits(), ReadyTimeout: 2 * time.Second, StableHealth: time.Second})
+		Expect(e).NotTo(HaveOccurred())
+		DeferCleanup(func() { Expect(s.Close(ctx)).To(Succeed()) })
+		Expect(m.AttachRuntime(ctx, s)).To(Succeed())
+		old, e := m.Runtime(ctx, "sample")
+		Expect(e).NotTo(HaveOccurred())
+		Expect(old.Generation).To(Equal(uint64(1)))
+
+		var archive bytes.Buffer
+		tw := tar.NewWriter(&archive)
+		for name, data := range map[string][]byte{"manifest.json": manifestFor("2.0.0"), "fixture": binary} {
+			Expect(tw.WriteHeader(&tar.Header{Name: name, Mode: 0755, Size: int64(len(data))})).To(Succeed())
+			_, e = tw.Write(data)
+			Expect(e).NotTo(HaveOccurred())
+		}
+		Expect(tw.Close()).To(Succeed())
+		artifact := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(archive.Bytes()) }))
+		DeferCleanup(artifact.Close)
+		release := catalog.Release{ID: "sample", Name: "Sample", Version: "2.0.0", Artifact: artifact.URL + "/package.tar", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(archive.Bytes())), OS: manifest.OS, Arch: manifest.Arch}
+		library := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = catalog.WriteIndex(w, []catalog.Release{release})
+		}))
+		DeferCleanup(library.Close)
+		Expect(c.Sources.Save(ctx, actor, catalog.Source{ID: "test", Removed: true})).To(Succeed())
+		Expect(c.Sources.Save(ctx, actor, catalog.Source{ID: "upgrade", Name: "Upgrade", URL: library.URL, Enabled: true, AllowLoopbackHTTP: true})).To(Succeed())
+		_, e = c.Sources.Refresh(ctx, "upgrade")
+		Expect(e).NotTo(HaveOccurred())
+
+		_, e = m.Submit(ctx, actor, LifecycleCommand{OperationID: "upgrade-empty-list", AddonID: "sample", Action: "upgrade", SourceID: "upgrade", Version: "2.0.0"})
+		Expect(e).NotTo(HaveOccurred())
+		Expect(m.journal.Addons["sample"].Generation).To(Equal(uint64(2)))
+		now, e := m.Runtime(ctx, "sample")
+		Expect(e).NotTo(HaveOccurred())
+		Expect(now.Generation).To(Equal(uint64(2)))
+		Expect(now.PID).NotTo(Equal(old.PID))
+	})
+})
+
+var _ = Describe("Restart after an upgrade whose candidate does not start", func() {
+	It("removes the package of the failed candidate and keeps the running add-on", func() {
+		cfg, c, installer := fixture()
+		dir := filepath.Join(cfg.Root, "packages", "package-stage-1")
+		Expect(os.MkdirAll(dir, 0700)).To(Succeed())
+		out, e := exec.Command("go", "build", "-o", filepath.Join(dir, "fixture"), "../../../tests/addons/fixture/cmd").CombinedOutput()
+		Expect(e).NotTo(HaveOccurred(), string(out))
+		b, e := os.ReadFile("../../../tests/addons/fixtures/contracts/service.json")
+		Expect(e).NotTo(HaveOccurred())
+		manifest, e := contract.ParseManifest(b)
+		Expect(e).NotTo(HaveOccurred())
+		manifest.Executable = "fixture"
+		b, e = json.Marshal(packages.PackageReceipt{Directory: dir, Manifest: manifest})
+		Expect(e).NotTo(HaveOccurred())
+		Expect(os.WriteFile(filepath.Join(dir, "receipt.json"), b, 0400)).To(Succeed())
+		var receipt packages.PackageReceipt
+		Expect(json.Unmarshal(b, &receipt)).To(Succeed())
+		m, e := NewManager(ctx, cfg, c, installer, admin)
+		Expect(e).NotTo(HaveOccurred())
+		DeferCleanup(m.Close)
+		m.journal.Addons["sample"] = Status{AddonID: "sample", Installed: true, DesiredEnabled: true, Generation: 1, Generations: []Generation{{Number: 1, Receipt: receipt}}}
+		runtimeConfig := addonruntime.Config{StateRoot: filepath.Join(cfg.Root, "runtime"), Limits: contract.DefaultLimits(), ReadyTimeout: 2 * time.Second, StableHealth: time.Second}
+		s, e := addonruntime.NewSupervisor(runtimeConfig)
+		Expect(e).NotTo(HaveOccurred())
+		Expect(m.AttachRuntime(ctx, s)).To(Succeed())
+
+		manifest.Version = "2.0.0"
+		manifestBytes, e := json.Marshal(manifest)
+		Expect(e).NotTo(HaveOccurred())
+		var archive bytes.Buffer
+		tw := tar.NewWriter(&archive)
+		for name, data := range map[string][]byte{"manifest.json": manifestBytes, "fixture": []byte("#!/bin/sh\nexit 3\n")} {
+			Expect(tw.WriteHeader(&tar.Header{Name: name, Mode: 0755, Size: int64(len(data))})).To(Succeed())
+			_, e = tw.Write(data)
+			Expect(e).NotTo(HaveOccurred())
+		}
+		Expect(tw.Close()).To(Succeed())
+		artifact := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(archive.Bytes()) }))
+		DeferCleanup(artifact.Close)
+		release := catalog.Release{ID: "sample", Name: "Sample", Version: "2.0.0", Artifact: artifact.URL + "/package.tar", Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(archive.Bytes())), OS: manifest.OS, Arch: manifest.Arch}
+		library := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = catalog.WriteIndex(w, []catalog.Release{release})
+		}))
+		DeferCleanup(library.Close)
+		Expect(c.Sources.Save(ctx, actor, catalog.Source{ID: "test", Removed: true})).To(Succeed())
+		Expect(c.Sources.Save(ctx, actor, catalog.Source{ID: "upgrade", Name: "Upgrade", URL: library.URL, Enabled: true, AllowLoopbackHTTP: true})).To(Succeed())
+		_, e = c.Sources.Refresh(ctx, "upgrade")
+		Expect(e).NotTo(HaveOccurred())
+
+		_, e = m.Submit(ctx, actor, LifecycleCommand{OperationID: "upgrade-bad-candidate", AddonID: "sample", Action: "upgrade", SourceID: "upgrade", Version: "2.0.0"})
+		Expect(e).To(MatchError(ErrOperationFailed))
+		candidates := func() []string {
+			entries, e := os.ReadDir(filepath.Join(cfg.Root, "packages"))
+			Expect(e).NotTo(HaveOccurred())
+			var out []string
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), "package-") && entry.Name() != "package-stage-1" {
+					out = append(out, entry.Name())
+				}
+			}
+			return out
+		}
+		Expect(candidates()).To(HaveLen(1))
+		Expect(m.Close()).To(Succeed())
+
+		m, e = NewManager(ctx, cfg, c, installer, admin)
+		Expect(e).NotTo(HaveOccurred())
+		DeferCleanup(m.Close)
+		Expect(m.Reconcile(ctx)).To(Succeed())
+		Expect(candidates()).To(BeEmpty())
+		s, e = addonruntime.NewSupervisor(runtimeConfig)
+		Expect(e).NotTo(HaveOccurred())
+		Expect(m.AttachRuntime(ctx, s)).To(Succeed())
+		now, e := m.Runtime(ctx, "sample")
+		Expect(e).NotTo(HaveOccurred())
+		Expect(now.Generation).To(Equal(uint64(1)))
+		Expect(filepath.Join(dir, "fixture")).To(BeAnExistingFile())
 	})
 })

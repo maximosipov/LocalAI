@@ -1,5 +1,12 @@
 package workerctl
 
+import "time"
+
+// ModelStopTimeout is how long a frontend waits for the reply to a model.stop
+// request. A worker that waits for something before it replies keeps the
+// wait well under it, so the reply arrives before the frontend gives up.
+const ModelStopTimeout = 10 * time.Second
+
 type ModelStopRequest struct {
 	ModelName       string `json:"model_name"`
 	ProcessKey      string `json:"process_key"`
@@ -49,6 +56,48 @@ type ModelDeleteReply struct {
 	Error   string `json:"error,omitempty"`
 }
 
+// The actions of a model.prefetch control request.
+const (
+	// PrefetchStage downloads each file to <place>.next on the worker and
+	// verifies its sha256. The copy in place is not touched.
+	PrefetchStage = "stage"
+	// PrefetchCommit moves each staged file into its place. A file with no
+	// staged copy has its copy in place removed, so the next load of the
+	// model sends the frontend's file.
+	PrefetchCommit = "commit"
+	// PrefetchDiscard removes the staged files and, with Evict, the copies in
+	// place too.
+	PrefetchDiscard = "discard"
+)
+
+// ModelPrefetchFile is one file of a model.prefetch request. Filename is the
+// path relative to the frontend models directory, with "/" separators. The
+// worker keeps it under the model's directory, where a load stages it.
+type ModelPrefetchFile struct {
+	Filename string `json:"filename"`
+	URI      string `json:"uri,omitempty"`
+	SHA256   string `json:"sha256,omitempty"`
+}
+
+// ModelPrefetchRequest asks a worker to download, place or drop the files of
+// a model upgrade. It carries the resolved files, not a gallery entry, so a
+// worker needs no gallery access. ModelName is the name the router stages the
+// model under (its tracking key).
+type ModelPrefetchRequest struct {
+	Action    string              `json:"action"`
+	ModelName string              `json:"model_name"`
+	Files     []ModelPrefetchFile `json:"files"`
+	Evict     bool                `json:"evict,omitempty"`
+}
+
+// ModelPrefetchReply is the answer to a model.prefetch request. Placed lists
+// the files the worker now holds in place (commit) or staged (stage).
+type ModelPrefetchReply struct {
+	Success bool     `json:"success"`
+	Error   string   `json:"error,omitempty"`
+	Placed  []string `json:"placed,omitempty"`
+}
+
 // ModelsRunningRequest is the payload for a models.running control request.
 type ModelsRunningRequest struct{}
 
@@ -92,4 +141,28 @@ type OperationReply struct {
 	Renewed   []string `json:"renewed,omitempty"`
 	Completed []string `json:"completed,omitempty"`
 	Unknown   []string `json:"unknown,omitempty"`
+	// Progress is what the worker observed of each renewed operation, by
+	// operation id. A worker older than the field sends none.
+	Progress map[string]OperationProgress `json:"progress,omitempty"`
+}
+
+// OperationProgress is what the worker can see of a load in flight without the
+// controller's help.
+type OperationProgress struct {
+	// ReadBytes is how many bytes the backend process read from storage
+	// (read_bytes of /proc/<pid>/io on Linux). Zero when the worker cannot
+	// read it. Informational only: on a network filesystem reads arrive in
+	// bursts the worker does not see, so it never extends a deadline.
+	ReadBytes int64 `json:"read_bytes,omitempty"`
+	// WeightsRead is a hint that the backend read from storage and then
+	// stopped reading for a while: its weights are probably in memory and it
+	// is initializing. Informational only.
+	WeightsRead bool `json:"weights_read,omitempty"`
+	// LoadProgress is the fraction of the load done (0 to 1) as the backend
+	// reports it through the LoadProgress RPC, or nil when the backend
+	// reports none (no load started yet, or a backend without the RPC).
+	// Progress that advances extends the deadline of the load phase.
+	LoadProgress *float64 `json:"load_progress,omitempty"`
+	// LoadStage is what the backend says it is loading, for display only.
+	LoadStage string `json:"load_stage,omitempty"`
 }

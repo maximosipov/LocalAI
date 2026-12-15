@@ -2,7 +2,8 @@
 name: 'UI Unit Tests'
 
 # The checks that need only Node: eslint (errors), the inline-style ratchet,
-# the host UI unit tests, the UI unit tests of every add-on and the locale
+# the UI kit ratchet, the colour ratchet, the host UI unit tests, the UI unit tests of every add-on
+# and the locale
 # completeness ratchet. They take seconds, so they run on every change to the
 # UI or to an add-on UI package, ahead of the browser suites.
 on:
@@ -14,12 +15,15 @@ on:
       - 'Makefile'
       - '.github/workflows/tests-ui-unit.yml'
   push:
+    paths-ignore:
+      - 'backend/python/*/requirements*.txt'
+      - 'addons/sandbox/images/guest/python-requirements.txt'
     branches:
       - master
 
 concurrency:
-  group: ci-tests-ui-unit-${{ github.event.pull_request.number || github.sha }}-${{ github.repository }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-tests-ui-unit-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.sha }}-${{ github.repository }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
 
 permissions:
   contents: read

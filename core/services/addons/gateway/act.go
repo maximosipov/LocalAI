@@ -28,6 +28,9 @@ func (g *Gateway) Act(ctx context.Context, actor contract.Actor, request contrac
 	if g.Forward != nil {
 		return g.Forward.Act(ctx, actor, request)
 	}
+	if e := g.allowAddon(ctx, actor, request.AddonID); e != nil {
+		return contract.Result{}, e
+	}
 	result, err := g.actLocal(ctx, actor, request)
 	return result, mutationOutcome(request, Refused(err))
 }
@@ -85,7 +88,7 @@ func (g *Gateway) actLocal(ctx context.Context, a contract.Actor, r contract.Req
 		}
 		// The authority outlives the longest call and no longer.
 		out, e = runtime.Act(ctx, contract.Envelope{Request: r, Authority: contract.Authority{
-			Actor: a, Scope: "act", ExpiresAt: time.Now().Add(contract.ActTimeout + time.Minute)}})
+			Actor: a, Scope: "act", ExpiresAt: time.Now().Add(contract.ActAuthorityLife)}})
 		if errors.Is(e, addonruntime.ErrNotSent) {
 			return ErrNotSent
 		}

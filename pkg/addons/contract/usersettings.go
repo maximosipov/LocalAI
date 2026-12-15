@@ -7,9 +7,14 @@ import (
 	"slices"
 )
 
-// Limits of the per-user settings an add-on declares.
+// Limits of the per-user settings an add-on declares. An add-on declares at
+// most MaxUserSettings settings besides its approval settings. The approval
+// settings have no cap of their own: an add-on that lets a person relax each
+// write tool needs one per tool, each one belongs to an approvalOverridable
+// tool, and the cap on tools bounds them.
 const (
-	// MaxUserSettings is the most settings one add-on declares.
+	// MaxUserSettings is the most settings one add-on declares that are not
+	// the approval setting of one of its tools.
 	MaxUserSettings = 8
 	// MaxUserSettingValues is the most values one setting allows.
 	MaxUserSettingValues = 8
@@ -123,9 +128,6 @@ func validateUserSettings(list []UserSetting) error {
 	if len(list) == 0 {
 		return nil
 	}
-	if len(list) > MaxUserSettings {
-		return fmt.Errorf("too many user settings: at most %d", MaxUserSettings)
-	}
 	seen, roles := map[string]bool{}, map[string]bool{}
 	for _, s := range list {
 		if err := s.validate(); err != nil {
@@ -140,6 +142,46 @@ func validateUserSettings(list []UserSetting) error {
 				return fmt.Errorf("user setting %q: the role %q is taken by another setting of this add-on", s.Key, s.Role)
 			}
 			roles[s.Role] = true
+		}
+	}
+	return nil
+}
+
+// validateApprovalSettings checks that every tool which the person may relax
+// has its setting, with the values and the default the host expects: the
+// default must be to ask, so a manifest cannot start with the confirmation off.
+func validateApprovalSettings(defs []ToolDefinition, list []UserSetting, credentialed bool) error {
+	approval := map[string]bool{}
+	for _, d := range defs {
+		if d.ApprovalOverridable {
+			approval[ApprovalSettingKey(d.Name)] = true
+		}
+	}
+	others := 0
+	for _, s := range list {
+		if !approval[s.Key] {
+			others++
+		}
+	}
+	if others > MaxUserSettings {
+		return fmt.Errorf("too many user settings: at most %d besides the approval settings of the tools", MaxUserSettings)
+	}
+	for _, d := range defs {
+		if !d.ApprovalOverridable {
+			continue
+		}
+		if !credentialed {
+			// Only a call under a connection of the person has an owner whose
+			// setting the host can read for it.
+			return fmt.Errorf("tool %s: approvalOverridable is for an add-on that declares a credential", d.Name)
+		}
+		key := ApprovalSettingKey(d.Name)
+		s, ok := UserSettingOf(list, key)
+		if !ok {
+			return fmt.Errorf("tool %s: approvalOverridable needs the user setting %q", d.Name, key)
+		}
+		if s.Default != ApprovalAsk || len(s.Values) != 2 || !s.Allows(ApprovalAsk) || !s.Allows(ApprovalSkip) || s.Role != "" {
+			return fmt.Errorf("tool %s: the user setting %q takes the values %q and %q, the default %q and no role", d.Name, key, ApprovalAsk, ApprovalSkip, ApprovalAsk)
 		}
 	}
 	return nil

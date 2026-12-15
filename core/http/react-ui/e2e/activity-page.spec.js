@@ -158,11 +158,25 @@ test('a cancelled install can be started again from the record', async ({ page }
   await expect.poll(() => calls).toEqual(['/api/models/install/whisper-large-v3'])
 })
 
+test('shows a GGUF scan warning on a running install and in the record', async ({ page }) => {
+  const line = 'GGUF scan: m.gguf is SUSPICIOUS (overlay_unexplained: trailing data). The file was kept.'
+  await stub(page, {
+    operations: [{ ...download('gemma-3-27b-it'), warnings: [line] }],
+    history: [{
+      id: 'gemma-3-27b-it', name: 'gemma-3-27b-it', jobID: 'job-g', isBackend: false, taskType: 'installation',
+      outcome: 'completed', warnings: [line], startedAt: '2026-07-28T13:40:00Z', finishedAt: '2026-07-28T13:41:00Z',
+    }],
+  })
+  await page.goto('/app/activity')
+  await expect(page.getByTestId('operation-warning')).toContainText('SUSPICIOUS')
+  await expect(page.getByTestId('activity-row-warning')).toContainText('The file was kept')
+})
+
 test('the empty state names the next step', async ({ page }) => {
   await stub(page)
   await page.goto('/app/activity')
-  await expect(page.locator('.activity-empty')).toContainText('No operations since startup')
-  await expect(page.locator('.activity-empty').getByRole('link', { name: 'Browse models' })).toHaveAttribute('href', '/app/models')
+  await expect(page.locator('.ui-empty')).toContainText('No operations since startup')
+  await expect(page.locator('.ui-empty').getByRole('link', { name: 'Browse models' })).toHaveAttribute('href', '/app/models')
 })
 
 test('fits a phone, with the actions under the name', async ({ page }) => {
@@ -422,12 +436,12 @@ test('a filter matching nothing does not claim the instance is empty', async ({ 
   await page.goto('/app/activity')
   await expect(page.locator('.activity-row')).toHaveCount(3)
 
-  await page.locator('.activity-chip', { hasText: 'Backends' }).click()
+  await page.locator('.ui-seg__item', { hasText: 'Backends' }).click()
 
-  await expect(page.locator('.activity-empty--filtered')).toBeVisible()
-  await expect(page.locator('.activity-empty')).not.toContainText('No operations since startup')
+  await expect(page.locator('.ui-empty--no-results')).toBeVisible()
+  await expect(page.locator('.ui-empty')).not.toContainText('No operations since startup')
   // And the way back out is on screen.
-  await page.locator('.activity-empty--filtered button').click()
+  await page.locator('.ui-empty--no-results button').click()
   await expect(page.locator('.activity-row')).toHaveCount(3)
 })
 
@@ -567,7 +581,7 @@ test('filters the record down to backends', async ({ page }) => {
   await page.goto('/app/activity')
   await expect(page.locator('.activity-row')).toHaveCount(2)
 
-  await page.locator('.activity-chip', { hasText: 'Backends' }).click()
+  await page.locator('.ui-seg__item', { hasText: 'Backends' }).click()
 
   await expect(page.locator('.activity-row')).toHaveCount(1)
   await expect(page.locator('.activity-row')).toContainText('bark-cpp')
@@ -579,5 +593,30 @@ test('shows the empty state when nothing has run', async ({ page }) => {
   await page.goto('/app/activity')
 
   await expect(page.locator('.page-title')).toBeVisible()
-  await expect(page.locator('.activity-empty')).toBeVisible()
+  await expect(page.locator('.ui-empty')).toBeVisible()
+})
+
+test('says which file of a model with several files is downloading, without the server path', async ({ page }) => {
+  await stub(page, {
+    operations: [{
+      id: 'my-import',
+      name: 'my-import',
+      jobID: 'job-import',
+      progress: 40,
+      taskType: 'installation',
+      isBackend: false,
+      isQueued: false,
+      isDeletion: false,
+      cancellable: true,
+      message: 'processing file: /models/my-import/b.gguf.partial. Total: 1.0 GiB. Current: 10 MiB',
+      fileName: 'b.gguf',
+      fileIndex: 2,
+      fileCount: 3,
+    }],
+  })
+  await page.goto('/app/activity')
+
+  const card = page.locator('.operation-card').filter({ hasText: 'my-import' })
+  await expect(card.getByTestId('operation-file')).toHaveText('File 2 of 3: b.gguf')
+  await expect(card).not.toContainText('/models/')
 })

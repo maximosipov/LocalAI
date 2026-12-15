@@ -21,7 +21,8 @@ type ConnectorTools interface {
 	// List returns the user's connectors, without their secrets.
 	List(ctx context.Context, user string) ([]mcpconns.Connector, error)
 	// Resolve returns the tools of the connectors with these IDs, or of every
-	// enabled connector of the user with all. A connector that cannot be used
+	// enabled connector of the user that is not for agents only with all. A
+	// connector that cannot be used
 	// (switched off, deleted, another user's, unreachable) is a phrase for a
 	// note to the model, never an error.
 	Resolve(ctx context.Context, user string, refs []string, all bool) (tools []mcpconns.Tool, missing []string)
@@ -32,6 +33,9 @@ type ModelMCPServer struct {
 	Name string
 	// Auto says that a chat with no agent uses it by itself.
 	Auto bool
+	// Digest changes when the model's MCP configuration changes. Empty when
+	// it is not known.
+	Digest string
 }
 
 // ErrBadMCPSwitch means a switch names something that is not an MCP server or a
@@ -94,6 +98,8 @@ type ConnectorSwitch struct {
 	ID, Name    string
 	Off, Usable bool
 	Reason      string
+	// PluginInstall is the plugin install that owns the connector, or "".
+	PluginInstall string
 }
 
 // ToolsPanel is what a chat can use besides its built-in tools, each with the
@@ -110,11 +116,18 @@ type ToolsPanel struct {
 	// Fallbacks are the built-in tools an installed add-on replaces but no
 	// add-on serves in this chat now.
 	Fallbacks []ToolFallback
+	// Memory says whether memory works in this chat and, when it does not,
+	// which level turned it off and where to turn it on.
+	Memory MemoryReason
+	// ToolCap is set when the add-on tool cap left tools out, and nil when
+	// nothing is cut. Switching add-ons off for one chat does not bring them
+	// back: the cap applies before the chat's switches.
+	ToolCap *ToolCap
 }
 
 // Tools lists what a chat can use, with its switches.
 func (s *Service) Tools(ctx context.Context, user, conv string) (ToolsPanel, error) {
-	rec, err := s.d.Store.GetChat(ctx, principal(user), conv)
+	rec, err := s.getChatEffective(ctx, principal(user), conv)
 	if err != nil {
 		return ToolsPanel{}, err
 	}
@@ -135,14 +148,14 @@ func (s *Service) toolsFor(ctx context.Context, user string, rec session.ChatRec
 			return ToolsPanel{}, err
 		}
 	}
-	p := ToolsPanel{Off: append([]string{}, rec.McpOff...), Builtins: s.builtinGroups(ctx, rec, shadowing)}
+	p := ToolsPanel{Off: append([]string{}, rec.McpOff...), Builtins: s.builtinGroups(ctx, rec, shadowing), Memory: s.ChatMemory(ctx, rec)}
 	if s.d.AddonTools != nil && (sc == nil || !sc.deleted) {
 		p.Fallbacks, err = s.toolFallbacks(ctx, rec, shadowing, s.shadowersFor(ctx, principal(user)))
 		if err != nil {
 			return ToolsPanel{}, err
 		}
 	}
-	if p.Addons, err = s.addonsFor(ctx, user, rec); err != nil {
+	if p.Addons, p.ToolCap, err = s.addonsFor(ctx, user, rec, sc); err != nil {
 		return p, err
 	}
 	off := set(rec.McpOff)
@@ -191,15 +204,27 @@ func (s *Service) toolsFor(ctx context.Context, user string, rec session.ChatRec
 			byID[c.ID] = c
 		}
 		add := func(c mcpconns.Connector) {
-			sw := ConnectorSwitch{ID: c.ID, Name: c.Name, Off: off[mcpconns.Prefix+c.ID], Usable: c.Enabled}
+			sw := ConnectorSwitch{ID: c.ID, Name: c.Name, Off: off[mcpconns.Prefix+c.ID], Usable: c.Enabled, PluginInstall: c.PluginInstallID}
 			if !c.Enabled {
 				sw.Reason = "switched off on the Connectors page"
 			}
 			p.Connectors = append(p.Connectors, sw)
 		}
+		// A plugin's connector shows while its plugin contributes to the
+		// chat: on for the user, not switched off here, granted by the agent.
+		plugged := s.pluginConnectorInstalls(ctx, principal(user), rec, sc, false)
+		for _, c := range mine {
+			if c.PluginInstallID != "" && plugged[c.PluginInstallID] {
+				add(c)
+			}
+		}
 		if sc == nil {
 			for _, c := range mine {
-				add(c)
+				// A connector for agents only is never a tool of a chat
+				// with no agent, so it is not offered as a switch there.
+				if c.PluginInstallID == "" && !c.AgentsOnly {
+					add(c)
+				}
 			}
 		} else {
 			for _, id := range grantedIDs {
@@ -219,8 +244,9 @@ func (s *Service) toolsFor(ctx context.Context, user string, rec session.ChatRec
 }
 
 // connectorTools turns the tools of the user's connectors into chat tools.
-// A chat with no agent gets every enabled connector that is not switched off; a
-// chat with an agent gets the ones in refs (already less the switched-off).
+// A chat with no agent gets every enabled connector that is not switched off and
+// not for agents only; a chat with an agent gets the ones in refs (already less
+// the switched-off), whether or not they are for agents only.
 func (s *Service) connectorTools(ctx context.Context, a workspace.Actor, rec session.ChatRecord, sc *scope, refs []string, off map[string]bool, have []session.Tool) ([]session.Tool, []string) {
 	if s.d.Connectors == nil {
 		if sc == nil {
@@ -228,14 +254,29 @@ func (s *Service) connectorTools(ctx context.Context, a workspace.Actor, rec ses
 		}
 		return nil, prefixed("MCP connector", refs)
 	}
-	if sc == nil {
+	// The connectors of the plugins that contribute to the chat come with
+	// the plugin: a chat with an agent gets them when the agent grants the
+	// plugin, without an entry in its MCP list.
+	plugged := s.pluginConnectorInstalls(ctx, a.Principal, rec, sc, true)
+	if sc == nil || len(plugged) > 0 {
 		mine, err := s.d.Connectors.List(ctx, a.Principal)
 		if err != nil {
 			s.log.Warn("studio: connectors unavailable", "chat", a.ChatID, "error", err)
-			return nil, nil
+			if sc == nil {
+				return nil, nil
+			}
 		}
 		for _, c := range mine {
-			if c.Enabled && !off[mcpconns.Prefix+c.ID] {
+			if !c.Enabled || off[mcpconns.Prefix+c.ID] {
+				continue
+			}
+			if c.PluginInstallID != "" {
+				if plugged[c.PluginInstallID] {
+					refs = append(refs, c.ID)
+				}
+				continue
+			}
+			if sc == nil && !c.AgentsOnly {
 				refs = append(refs, c.ID)
 			}
 		}
@@ -281,7 +322,8 @@ func (s *Service) connectorTools(ctx context.Context, a workspace.Actor, rec ses
 			run = withApp(mcpconns.Prefix+d.ConnectorID, d.Name, ui, d.RunApp)
 		}
 		tools = append(tools, session.Tool{
-			Name: name, Description: d.Description, Schema: d.Schema,
+			Name: name, Description: d.Description, Schema: d.Schema, Source: mcpconns.Prefix + d.ConnectorID + "/" + d.Name,
+			SourceTitle: d.Connector,
 			Run: func(ctx context.Context, args json.RawMessage) (string, error) {
 				out, err := run(ctx, args)
 				if err != nil {

@@ -74,12 +74,14 @@ const (
 // It also loads the model
 func (ml *ModelLoader) grpcModel(backend string, o *Options) func(string, string, string) (*Model, error) {
 	return func(modelID, modelName, modelFile string) (*Model, error) {
-
 		xlog.Debug("Loading Model with gRPC", "modelID", modelID, "file", modelFile, "backend", backend)
 
 		// Distributed mode: delegate to the model router if set. No load
 		// event is emitted here: this branch runs per inference request and
-		// the actual load happens on the worker node.
+		// the actual load happens on the worker node. The options finalizer
+		// does not run here either: the router completes the options itself
+		// when it sends a load, so a request for a loaded model costs nothing
+		// extra and the options it stores hold no secret.
 		ml.mu.Lock()
 		router := ml.modelRouter
 		ml.mu.Unlock()
@@ -98,14 +100,22 @@ func (ml *ModelLoader) grpcModel(backend string, o *Options) func(string, string
 			return model, err
 		}
 
-		uri := ml.GetAllExternalBackends(o)[backend]
+		// Local cold loads outlive the initiating request so a client
+		// disconnecting mid-load does not cancel option finalization or the
+		// backend LoadModel RPC, kill the backend process, or arm the failure
+		// cooldown.
+		loadOpts, err := o.withoutCancel().finalized()
+		if err != nil {
+			return nil, err
+		}
+		uri := ml.GetAllExternalBackends(loadOpts)[backend]
 		start := time.Now()
 		started := BackendLoadEvent{ModelID: modelID, ModelName: modelName, Backend: backend, BackendURI: uri}
 		finish, admissionErr := ml.notifyLoadStarted(started)
 		if admissionErr != nil {
 			return nil, admissionErr
 		}
-		m, err := ml.spawnGRPCModel(backend, uri, o, modelID, modelName, modelFile)
+		m, err := ml.spawnGRPCModel(backend, uri, loadOpts, modelID, modelName, modelFile)
 		completed := BackendLoadEvent{
 			ModelID:    modelID,
 			ModelName:  modelName,
@@ -128,7 +138,9 @@ func (ml *ModelLoader) grpcModel(backend string, o *Options) func(string, string
 // concurrent loads before invoking the grpcModel closure. uri is the
 // resolved external-backend runtime (empty when the backend isn't
 // registered).
-func (ml *ModelLoader) spawnGRPCModel(backend, uri string, o *Options, modelID, modelName, modelFile string) (*Model, error) {
+func (ml *ModelLoader) spawnGRPCModel(backend, uri string, o *Options, modelID, modelName, modelFile string) (_ *Model, err error) {
+	defer func() { err = withInstalledVersionHint(backend, uri, err) }()
+
 	var client *Model
 
 	getFreeAddress := func() (string, error) {
@@ -213,27 +225,31 @@ func (ml *ModelLoader) spawnGRPCModel(backend, uri string, o *Options, modelID, 
 
 	xlog.Debug("GRPC: Loading model", "modelID", modelID, "backend", backend)
 
-	res, err := client.GRPC(o.parallelRequests, ml.wd).LoadModel(o.context, options)
+	res, err := client.GRPC(o.parallelRequests, ml.wd).LoadModel(detachedLoadContext(o.context), options)
 	if err != nil {
 		ml.stopLoadProcess(client, modelID)
-		return nil, fmt.Errorf("could not load model: %w", err)
+		return nil, outdatedBackend(backend, fmt.Errorf("could not load model: %w", err))
 	}
 	if !res.Success {
 		ml.stopLoadProcess(client, modelID)
-		return nil, fmt.Errorf("could not load model (no success): %s", res.Message)
+		return nil, outdatedBackend(backend, fmt.Errorf("could not load model (no success): %s", res.Message))
 	}
+	client.SetMemoryFit(MemoryFitFromLoadMetadata(res.Metadata))
+	client.SetEngineDefaults(EngineDefaultsFromLoadMetadata(res.Metadata))
 
 	// Register size for size-aware eviction using the caller-supplied estimate
 	// (computed via pkg/vram, which handles multi-file and non-GGUF models).
-	if ml.wd != nil && o.modelSizeBytes > 0 {
-		ml.wd.RegisterModelSize(modelID, o.modelSizeBytes)
+	if ml.wd != nil && o.modelSize != nil {
+		if size := o.modelSize(); size > 0 {
+			ml.wd.RegisterModelSize(modelID, size)
+		}
 	}
 
 	// StartProcess registers a spawned backend with the watchdog. A backend
 	// reached by address has no process, so register it here or LRU and group
 	// eviction never see it loaded.
-	if ml.wd != nil && client.Process() == nil {
-		ml.wd.AddAddressModelMap(uri, modelID)
+	if client.Process() == nil {
+		ml.trackAddressBackend(modelID, uri)
 	}
 
 	return client, nil
@@ -362,14 +378,34 @@ func (ml *ModelLoader) backendLoader(opts ...Option) (client grpc.Backend, err e
 	if modelFileName == "" {
 		modelFileName = o.model
 	}
-	model, err := ml.LoadModelWithFile(o.modelID, o.model, modelFileName, ml.grpcModel(backend, o))
+	model, err := ml.loadModelWithFileContext(o.context, o.modelID, o.model, modelFileName, ml.grpcModel(backend, o))
 	if err != nil {
-		// Defensive cleanup: the model usually wasn't registered yet (LoadModel
-		// failed before that), so StopGRPC reporting "model not found" is the
-		// expected case, not an error. The outer Failed-to-load log below
-		// carries the real reason.
-		if stopErr := ml.StopGRPC(only(o.modelID)); stopErr != nil {
-			xlog.Debug("cleanup stop after failed load", "error", stopErr, "model", o.modelID)
+		var waitCanceled *loadWaitCanceledError
+		if errors.As(err, &waitCanceled) {
+			// The caller stopped waiting because its own context ended; the
+			// detached cold load continues in the background (or never started
+			// if ctx was already canceled). Never tear down the model or log
+			// this as a backend load failure.
+			xlog.Debug("Client canceled while waiting for model load", "modelID", o.modelID, "error", waitCanceled.err, "backend", o.backendString)
+			return nil, waitCanceled.err
+		}
+		// Defensive cleanup applies only to local cold loads. In distributed
+		// mode Load() calls backendLoader on every request and SmartRouter
+		// owns failed-load cleanup on workers; calling StopGRPC here runs
+		// ShutdownModel -> UnloadRemoteModelContext and stops healthy replicas
+		// across all nodes (both when a local stub is present and when
+		// DistributedModelStore.Range reports cluster-resident replicas on a
+		// cold frontend). For an already-resident local model, a refused load
+		// must not tear down the running entry.
+		if coldLoad {
+			ml.mu.Lock()
+			distributed := ml.modelRouter != nil
+			ml.mu.Unlock()
+			if !distributed {
+				if stopErr := ml.StopGRPC(only(o.modelID)); stopErr != nil {
+					xlog.Debug("cleanup stop after failed load", "error", stopErr, "model", o.modelID)
+				}
+			}
 		}
 		// A model held by a failed distributed load, or still loading, is an
 		// answer to retry later, not a fault of this request.
@@ -453,6 +489,36 @@ func (ml *ModelLoader) enforceGroupExclusivity(modelID string) {
 	}, maxRetries, retryInterval, "group-exclusivity")
 }
 
+// waitForRoom is the load gate with model swap off. It never unloads a
+// model: it waits up to the LRU retry window for room to free up (an idle
+// unload, a stop) and then refuses with a retryable error, so the request
+// does not load over the limit.
+func (ml *ModelLoader) waitForRoom(modelID string) error {
+	if ml.wd == nil {
+		return nil
+	}
+	ml.mu.Lock()
+	maxRetries := ml.lruEvictionMaxRetries
+	retryInterval := ml.lruEvictionRetryInterval
+	ml.mu.Unlock()
+
+	for attempt := 0; ; attempt++ {
+		if !ml.wd.NeedsRoom(modelID, ml.GetLoadingCount()) {
+			return nil
+		}
+		if attempt >= maxRetries-1 {
+			break
+		}
+		time.Sleep(retryInterval)
+	}
+	retryAfter := retryInterval * time.Duration(max(maxRetries, 1))
+	if retryAfter < time.Second {
+		retryAfter = time.Second
+	}
+	xlog.Info("[ModelLoader] Model swap is off and no room is free; refusing the load", "model", modelID)
+	return &ModelSwapDisabledError{ModelID: modelID, RetryAfter: retryAfter}
+}
+
 // updateModelLastUsed updates the last used time for a model (for LRU tracking)
 func (ml *ModelLoader) updateModelLastUsed(m *Model) {
 	if ml.wd == nil || m == nil {
@@ -464,6 +530,10 @@ func (ml *ModelLoader) updateModelLastUsed(m *Model) {
 func (ml *ModelLoader) Load(opts ...Option) (grpc.Backend, error) {
 	o := NewOptions(opts...)
 	diagnostics.Mark(o.context, diagnostics.PhaseModelInit)
+
+	// Every request reaches its model through Load, local or distributed,
+	// cached or cold, so this is the one place that sees all uses.
+	ml.touchModelUsage(o.modelID)
 
 	ml.mu.Lock()
 	distributed := ml.modelRouter != nil
@@ -488,9 +558,7 @@ func (ml *ModelLoader) Load(opts ...Option) (grpc.Backend, error) {
 		}
 		if m := ml.CheckIsLoaded(o.modelID); m != nil && m.Process() == nil {
 			client = newConnectionEvictingClient(client, o.modelID, func() {
-				if err := ml.ShutdownModel(o.modelID); err != nil {
-					xlog.Warn("Failed to shut down remote model after connection error", "model", o.modelID, "error", err)
-				}
+				ml.evictRemoteStub(o.modelID)
 			})
 		}
 		return client, nil
@@ -514,14 +582,24 @@ func (ml *ModelLoader) Load(opts ...Option) (grpc.Backend, error) {
 		return client, nil
 	}
 
+	// Avoid evicting healthy resident models or starting a cold load when the
+	// caller's request context has already ended.
+	if o.context != nil && o.context.Err() != nil {
+		return nil, o.context.Err()
+	}
+
 	// Evict any loaded model that shares a concurrency group with the
 	// requested one before applying the global LRU cap — group eviction may
 	// already make room, and otherwise LRU might evict an unrelated model
 	// only for the group check to immediately evict another.
-	ml.enforceGroupExclusivity(o.modelID)
+	if ml.ModelSwapEnabled() {
+		ml.enforceGroupExclusivity(o.modelID)
 
-	// Enforce LRU limit before loading a new model
-	ml.enforceLRULimit()
+		// Enforce LRU limit before loading a new model
+		ml.enforceLRULimit()
+	} else if err := ml.waitForRoom(o.modelID); err != nil {
+		return nil, err
+	}
 
 	// if a backend is defined, return the loader directly
 	if o.backendString != "" {
@@ -582,6 +660,9 @@ func (ml *ModelLoader) Load(opts ...Option) (grpc.Backend, error) {
 			}
 			return model, nil
 		} else if modelerr != nil {
+			if o.context != nil && o.context.Err() != nil && errors.Is(modelerr, o.context.Err()) {
+				return nil, modelerr
+			}
 			err = errors.Join(err, fmt.Errorf("[%s]: %w", key, modelerr))
 			xlog.Info("Fails", "backend", key, "error", modelerr.Error())
 		} else if model == nil {

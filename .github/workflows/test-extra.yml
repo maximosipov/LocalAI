@@ -9,11 +9,24 @@ name: 'Tests extras backends'
 
 on:
   pull_request:
+    # No backend test reads these paths, so a pull request confined to them
+    # has nothing to test.
+    paths-ignore:
+      - 'core/http/react-ui/e2e/*.spec.js'
+      - 'addons/sandbox/images/guest/python-requirements.txt'
+      - 'docs/**'
+      - 'website/**'
+      - 'examples/**'
+      - '**/*.md'
   push:
+    paths-ignore:
+      - 'core/http/react-ui/e2e/*.spec.js'
+      - 'addons/sandbox/images/guest/python-requirements.txt'
     branches:
       - master
     tags:
       - '*'
+      - '!dev-master'
 
 concurrency:
   group: ci-tests-extra-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.sha }}-${{ github.repository }}
@@ -36,6 +49,7 @@ jobs:
       voxcpm: ${{ steps.detect.outputs.voxcpm }}
       llama-cpp-quantization: ${{ steps.detect.outputs.llama-cpp-quantization }}
       llama-cpp: ${{ steps.detect.outputs.llama-cpp }}
+      test-llama-cpp-grpc: ${{ steps.detect.outputs.test-llama-cpp-grpc }}
       ik-llama-cpp: ${{ steps.detect.outputs.ik-llama-cpp }}
       turboquant: ${{ steps.detect.outputs.turboquant }}
       vllm: ${{ steps.detect.outputs.vllm }}
@@ -57,6 +71,8 @@ jobs:
       whisper: ${{ steps.detect.outputs.whisper }}
       parakeet-cpp: ${{ steps.detect.outputs.parakeet-cpp }}
       nemo-speech-cpp: ${{ steps.detect.outputs.nemo-speech-cpp }}
+      strata: ${{ steps.detect.outputs.strata }}
+      colibri: ${{ steps.detect.outputs.colibri }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -110,7 +126,7 @@ jobs:
           curl -LsSf https://astral.sh/uv/install.sh | sh
           sudo apt-get install -y ca-certificates cmake curl patch python3-pip
           sudo apt-get install -y libopencv-dev
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
 
       - name: Test transformers
         run: |
@@ -133,7 +149,7 @@ jobs:
           curl -LsSf https://astral.sh/uv/install.sh | sh
           sudo apt-get install -y ca-certificates cmake curl patch python3-pip
           sudo apt-get install -y libopencv-dev
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
 
       - name: Test rerankers
         run: |
@@ -157,7 +173,7 @@ jobs:
           sudo apt-get install -y libopencv-dev
           # Install UV
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
       - name: Test diffusers
         run: |
           make --jobs=5 --output-sync=target -C backend/python/diffusers
@@ -307,7 +323,7 @@ jobs:
           sudo apt-get install -y ca-certificates cmake curl patch espeak espeak-ng python3-pip
           # Install UV
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
       - name: Test coqui
         run: |
           make --jobs=5 --output-sync=target -C backend/python/coqui
@@ -328,7 +344,7 @@ jobs:
           sudo apt-get install -y ca-certificates cmake curl patch python3-pip
           # Install UV
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
       - name: Test moonshine
         run: |
           make --jobs=5 --output-sync=target -C backend/python/moonshine
@@ -349,7 +365,7 @@ jobs:
           sudo apt-get install -y ca-certificates cmake curl patch python3-pip
           # Install UV
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
       - name: Test pocket-tts
         run: |
           make --jobs=5 --output-sync=target -C backend/python/pocket-tts
@@ -370,7 +386,7 @@ jobs:
           sudo apt-get install -y ca-certificates cmake curl patch python3-pip
           # Install UV
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
       - name: Test qwen-tts
         run: |
           make --jobs=5 --output-sync=target -C backend/python/qwen-tts
@@ -413,7 +429,7 @@ jobs:
           sudo apt-get install -y ca-certificates cmake curl patch python3-pip
           # Install UV
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
       - name: Test qwen-asr
         run: |
           make --jobs=5 --output-sync=target -C backend/python/qwen-asr
@@ -434,7 +450,7 @@ jobs:
           sudo apt-get install -y ca-certificates cmake curl patch python3-pip
           # Install UV
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
       - name: Test nemo
         run: |
           make --jobs=5 --output-sync=target -C backend/python/nemo
@@ -455,7 +471,7 @@ jobs:
           sudo apt-get install -y ca-certificates cmake curl patch python3-pip
           # Install UV
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
       - name: Test voxcpm
         run: |
           make --jobs=5 --output-sync=target -C backend/python/voxcpm
@@ -476,7 +492,7 @@ jobs:
           sudo apt-get install -y build-essential cmake curl git python3-pip
           # Install UV
           curl -LsSf https://astral.sh/uv/install.sh | sh
-          pip install --user --no-cache-dir grpcio-tools==1.64.1
+          pip install --user --no-cache-dir --only-binary=:all: grpcio-tools
       - name: Build llama-quantize from llama.cpp
         run: |
           git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
@@ -491,7 +507,7 @@ jobs:
           make --jobs=5 --output-sync=target -C backend/python/llama-cpp-quantization test
   tests-llama-cpp-grpc:
     needs: detect-changes
-    if: needs.detect-changes.outputs.llama-cpp == 'true' || needs.detect-changes.outputs.run-all == 'true'
+    if: needs.detect-changes.outputs.test-llama-cpp-grpc == 'true' || needs.detect-changes.outputs.run-all == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -507,6 +523,30 @@ jobs:
         run: |
           make test-extra-backend-llama-cpp
           make test-extra-backend-llama-cpp-embeddings
+          make test-extra-backend-llama-cpp-rpc
+          make test-extra-backend-llama-cpp-grammar
+          make test-extra-backend-llama-cpp-paged
+          make test-extra-backend-llama-cpp-paged-hybrid
+          make test-extra-backend-llama-cpp-paged-vision
+  # The tool-call grammar of every chat template in the llama.cpp tree,
+  # translated to llguidance and replayed against GBNF (patches/0008, see
+  # backend/cpp/llama-cpp/PATCHES.md). CPU build of llama.cpp with llguidance,
+  # no gRPC, no image; fails a llama.cpp bump that breaks the translation.
+  tests-llama-cpp-llg-templates:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.llama-cpp == 'true' || needs.detect-changes.outputs.run-all == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Clone
+        uses: actions/checkout@v7
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake patch
+          rustup toolchain install stable --profile minimal
+      - name: Translate and replay the template grammars
+        run: bash backend/cpp/llama-cpp/llg-template-check.sh
   tests-llama-cpp-grpc-transcription:
     needs: detect-changes
     if: needs.detect-changes.outputs.llama-cpp == 'true' || needs.detect-changes.outputs.run-all == 'true'
@@ -882,6 +922,64 @@ jobs:
       - name: Test magpie-tts-cpp
         run: |
           make --jobs=5 --output-sync=target -C backend/go/magpie-tts-cpp test
+  # The strata backend against the shared gRPC e2e suite, with a STUB engine
+  # and a synthetic tokenizer pack. It needs no GPU and no model, and says
+  # nothing about the real engine; it covers the gRPC surface, the Python
+  # tokenizer helper, the chat template and the tool-call parser. The Strata
+  # Python modules are fetched at the pinned commit by `make engine-source`.
+  tests-strata-grpc:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.strata == 'true' || needs.detect-changes.outputs.run-all == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Clone
+        uses: actions/checkout@v7
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.4'
+      - name: Python dependencies of the tokenizer helper
+        run: python3 -m pip install --user regex jinja2
+      - name: Proto Dependencies
+        run: |
+          curl -L -s https://github.com/protocolbuffers/protobuf/releases/download/v26.1/protoc-26.1-linux-x86_64.zip -o protoc.zip && \
+          unzip -j -d /usr/local/bin protoc.zip bin/protoc && \
+          rm protoc.zip
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.2
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@1958fcbe2ca8bd93af633f11e97d44e567e945af
+          PATH="$PATH:$HOME/go/bin" make protogen-go
+      - name: Run the gRPC e2e suite against the stub engine
+        run: |
+          make test-extra-backend-strata
+  # The colibri backend's unit suite. The test binary stands in for `coli
+  # serve` (a stub HTTP gateway), so it needs no model, no Python and no
+  # colibri release: it covers the request translation, ChatDeltas, cancel,
+  # start-error reporting and crash recovery of the child process.
+  tests-colibri:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.colibri == 'true' || needs.detect-changes.outputs.run-all == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Clone
+        uses: actions/checkout@v7
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.4'
+      - name: Proto Dependencies
+        run: |
+          curl -L -s https://github.com/protocolbuffers/protobuf/releases/download/v26.1/protoc-26.1-linux-x86_64.zip -o protoc.zip && \
+          unzip -j -d /usr/local/bin protoc.zip bin/protoc && \
+          rm protoc.zip
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.2
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@1958fcbe2ca8bd93af633f11e97d44e567e945af
+          PATH="$PATH:$HOME/go/bin" make protogen-go
+      - name: Check the release pins
+        run: make -C backend/go/colibri check-pins
+      - name: Test colibri
+        run: make -C backend/go/colibri test
   # Per-backend unit suite for nemo-speech-cpp. This job exists for one reason
   # above all: abi_test.go asserts the size and field offsets of every Go mirror
   # struct against the C ABI it is dlopened into. Those assertions are the only

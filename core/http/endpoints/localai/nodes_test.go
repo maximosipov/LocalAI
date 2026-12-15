@@ -60,7 +60,7 @@ var _ = Describe("Node HTTP handlers", func() {
 	Describe("RegisterNodeEndpoint", func() {
 		It("binds, persists, and lists CPU telemetry", func() {
 			e := echo.New()
-			body := `{"name":"cpu-worker","address":"10.0.0.9:50051","cpu_logical_cores":12,"cpu_usage_percent":145,"cpu_load_1":2.5}`
+			body := `{"name":"cpu-worker","address":"10.0.0.9:50051","cpu_logical_cores":12,"cpu_usage_percent":145,"cpu_load_1":2.5,"default_threads":6,"distributed_memory_eviction":"never"}`
 			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
@@ -73,6 +73,8 @@ var _ = Describe("Node HTTP handlers", func() {
 			Expect(node.CPULogicalCores).To(Equal(uint64(12)))
 			Expect(node.CPUUsagePercent).To(Equal(float64(100)))
 			Expect(node.CPULoad1).To(Equal(2.5))
+			Expect(node.DefaultThreads).To(Equal(6))
+			Expect(node.WorkerLimits().DistributedMemoryEviction).To(HaveValue(Equal("never")))
 
 			listRecorder := httptest.NewRecorder()
 			listContext := e.NewContext(httptest.NewRequest(http.MethodGet, "/api/nodes", nil), listRecorder)
@@ -84,6 +86,8 @@ var _ = Describe("Node HTTP handlers", func() {
 				HaveKeyWithValue("cpu_logical_cores", float64(12)),
 				HaveKeyWithValue("cpu_usage_percent", float64(100)),
 				HaveKeyWithValue("cpu_load_1", 2.5),
+				// One value in force per node, and where it comes from.
+				HaveKeyWithValue("distributed_memory_eviction", map[string]any{"allowed": false, "source": "worker"}),
 			))
 		})
 
@@ -106,14 +110,14 @@ var _ = Describe("Node HTTP handlers", func() {
 			Expect(resp["status"]).To(Equal(nodes.StatusHealthy))
 		})
 
-		It("returns nats_jwt when account seed is configured", func() {
+		It("returns nats_jwt for the NATS route when account seed is configured", func() {
 			akp, err := nkeys.CreateAccount()
 			Expect(err).ToNot(HaveOccurred())
 			seed, err := akp.Seed()
 			Expect(err).ToNot(HaveOccurred())
 
 			e := echo.New()
-			body := `{"name":"worker-nats","address":"10.0.0.2:50051"}`
+			body := `{"name":"worker-nats","address":"10.0.0.2:50051","routes":["nats"]}`
 			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
@@ -168,9 +172,9 @@ var _ = Describe("Node HTTP handlers", func() {
 			Expect(errObj["message"]).To(ContainSubstring("exceeds 255 characters"))
 		})
 
-		It("returns 400 when address is missing for backend node type", func() {
+		It("returns 400 when address is missing for a backend worker on the NATS route", func() {
 			e := echo.New()
-			body := `{"name":"worker-no-addr"}`
+			body := `{"name":"worker-no-addr","routes":["nats"]}`
 			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
@@ -253,6 +257,8 @@ var _ = Describe("Node HTTP handlers", func() {
 			handler := RegisterNodeEndpoint(registry, "", true, nil, "", natsauth.Config{})
 			Expect(handler(e.NewContext(req1, rec1))).To(Succeed())
 			Expect(rec1.Code).To(Equal(http.StatusCreated))
+			var first map[string]any
+			Expect(json.Unmarshal(rec1.Body.Bytes(), &first)).To(Succeed())
 
 			node, err := registry.GetByName(ctx, "worker-merge")
 			Expect(err).ToNot(HaveOccurred())
@@ -266,6 +272,8 @@ var _ = Describe("Node HTTP handlers", func() {
 			body2 := `{"name":"worker-merge","address":"10.0.0.50:50051","labels":{"tier":"b","gpu":"a100"}}`
 			req2 := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body2))
 			req2.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			// The worker registers again with the own credential of its node.
+			req2.Header.Set("Authorization", "Bearer "+first["node_token"].(string))
 			rec2 := httptest.NewRecorder()
 			Expect(handler(e.NewContext(req2, rec2))).To(Succeed())
 			Expect(rec2.Code).To(Equal(http.StatusCreated))
@@ -376,6 +384,36 @@ var _ = Describe("Node HTTP handlers", func() {
 			Expect(cfg.MinPrefixMatch).To(BeNumerically("~", 0.4, 1e-9), "omitted min_prefix_match must be preserved")
 		})
 
+		It("stores the upgrade strategy and keeps it when a later update omits it", func() {
+			ctx := context.Background()
+
+			rec := postScheduling(`{"model_name":"strategy-model","upgrade_strategy":"canary"}`)
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			var got nodes.ModelSchedulingConfig
+			Expect(json.Unmarshal(rec.Body.Bytes(), &got)).To(Succeed())
+			Expect(got.UpgradeStrategy).To(Equal(nodes.UpgradeStrategyCanary))
+
+			rec = postScheduling(`{"model_name":"strategy-model","min_replicas":2}`)
+			Expect(rec.Code).To(Equal(http.StatusOK))
+
+			cfg, err := registry.GetModelScheduling(ctx, "strategy-model")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(cfg.MinReplicas).To(Equal(2))
+			Expect(cfg.UpgradeStrategy).To(Equal(nodes.UpgradeStrategyCanary), "an omitted upgrade_strategy must be preserved")
+
+			rec = postScheduling(`{"model_name":"strategy-model","upgrade_strategy":"stop_and_start"}`)
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			cfg, err = registry.GetModelScheduling(ctx, "strategy-model")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(cfg.EffectiveUpgradeStrategy()).To(Equal(nodes.UpgradeStrategyStopAndStart))
+		})
+
+		It("returns 400 for an unknown upgrade_strategy", func() {
+			rec := postScheduling(`{"model_name":"bad-strategy","upgrade_strategy":"blue_green"}`)
+			Expect(rec.Code).To(Equal(http.StatusBadRequest))
+			Expect(rec.Body.String()).To(ContainSubstring("upgrade_strategy"))
+		})
+
 		It("updates a prefix-cache field when it is explicitly provided", func() {
 			ctx := context.Background()
 
@@ -435,6 +473,50 @@ var _ = Describe("Node HTTP handlers", func() {
 			Expect(list).To(HaveLen(2))
 			names := []string{list[0].Name, list[1].Name}
 			Expect(names).To(ConsistOf("alpha", "beta"))
+		})
+
+		It("carries the live state of each route of a node, in the list and in the detail", func() {
+			ctx := context.Background()
+			node := &nodes.BackendNode{Name: "gamma", Address: "10.0.0.3:50051"}
+			Expect(registry.Register(ctx, node, true)).To(Succeed())
+			Expect(registry.SetRouteReport(ctx, node.ID, nodes.RouteReport{
+				Follow:      []string{nodes.RouteNATS, nodes.RouteTunnelID},
+				Attached:    []string{nodes.RouteTunnelID},
+				FollowError: "nats: connecting",
+				Tunnel:      nodes.TunnelRoute{Transport: nodes.TunnelWebSocket},
+			})).To(Succeed())
+			judge := nodes.RouteJudge{StaleThreshold: time.Hour}
+
+			e := echo.New()
+			rec := httptest.NewRecorder()
+			c := e.NewContext(httptest.NewRequest(http.MethodGet, "/", nil), rec)
+			Expect(ListNodesEndpoint(registry, WithRouteStates(judge))(c)).To(Succeed())
+			var list []nodes.NodeWithExtras
+			Expect(json.Unmarshal(rec.Body.Bytes(), &list)).To(Succeed())
+			Expect(list).To(HaveLen(1))
+			states := list[0].RouteState
+			Expect(states).To(HaveLen(3))
+			Expect(states[0].Route).To(Equal(nodes.RouteHeartbeat))
+			Expect(states[1].Route).To(Equal(nodes.RouteNATS))
+			Expect(states[1].State).To(Equal(nodes.RouteDown))
+			Expect(states[1].Reason).To(Equal("connecting"))
+			Expect(states[2].Transport).To(Equal(nodes.TunnelWebSocket))
+			Expect(states[2].State).To(Equal(nodes.RouteLive))
+
+			rec = httptest.NewRecorder()
+			c = e.NewContext(httptest.NewRequest(http.MethodGet, "/", nil), rec)
+			c.SetParamNames("id")
+			c.SetParamValues(node.ID)
+			Expect(GetNodeEndpoint(registry, WithRouteStates(judge))(c)).To(Succeed())
+			var one nodes.NodeWithExtras
+			Expect(json.Unmarshal(rec.Body.Bytes(), &one)).To(Succeed())
+			Expect(one.RouteState).To(HaveLen(3))
+
+			// Without the option the list says nothing about routes.
+			rec = httptest.NewRecorder()
+			c = e.NewContext(httptest.NewRequest(http.MethodGet, "/", nil), rec)
+			Expect(ListNodesEndpoint(registry)(c)).To(Succeed())
+			Expect(rec.Body.String()).ToNot(ContainSubstring("route_state"))
 		})
 	})
 
@@ -511,6 +593,114 @@ var _ = Describe("Node HTTP handlers", func() {
 		It("returns not found for missing nodes", func() {
 			Expect(request(DrainNodeEndpoint(registry, nil), "missing").Code).To(Equal(http.StatusNotFound))
 			Expect(request(ResumeNodeEndpoint(registry), "missing").Code).To(Equal(http.StatusNotFound))
+		})
+
+		drainWith := func(handler echo.HandlerFunc, id, query, body string) (*httptest.ResponseRecorder, DrainNodeResponse) {
+			e := echo.New()
+			var req *http.Request
+			if body != "" {
+				req = httptest.NewRequest(http.MethodPost, "/api/nodes/"+id+"/drain"+query, strings.NewReader(body))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			} else {
+				req = httptest.NewRequest(http.MethodPost, "/api/nodes/"+id+"/drain"+query, nil)
+			}
+			rec := httptest.NewRecorder()
+			c := e.NewContext(req, rec)
+			c.SetParamNames("id")
+			c.SetParamValues(id)
+			Expect(handler(c)).To(Succeed())
+			var out DrainNodeResponse
+			if rec.Code == http.StatusOK {
+				Expect(json.Unmarshal(rec.Body.Bytes(), &out)).To(Succeed())
+			}
+			return rec, out
+		}
+
+		It("keeps the replicas of a drained node and reports the drain", func() {
+			ctx := context.Background()
+			Expect(registry.Register(ctx, &nodes.BackendNode{ID: "keep", Name: "keep", Address: "10.0.0.12:50051"}, true)).To(Succeed())
+			Expect(registry.SetNodeModel(ctx, "keep", "m", 0, "loaded", "10.0.0.12:6000", 0)).To(Succeed())
+
+			rec, out := drainWith(DrainNodeEndpoint(registry, nil), "keep", "?timeout=15m", "")
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			Expect(out.Status).To(Equal(nodes.StatusDraining))
+			Expect(out.Immediate).To(BeFalse())
+			Expect(out.LeavingReplicas).To(Equal(1))
+			Expect(out.DrainDeadline).ToNot(BeNil())
+			Expect(*out.DrainDeadline).To(BeTemporally("~", time.Now().Add(15*time.Minute), 10*time.Second))
+
+			models, err := registry.GetNodeModels(ctx, "keep")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(models).To(HaveLen(1))
+
+			node, err := registry.GetWithExtras(ctx, "keep")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(node.LeavingReplicas).To(Equal(1))
+		})
+
+		It("removes the replicas at once with force=true", func() {
+			ctx := context.Background()
+			Expect(registry.Register(ctx, &nodes.BackendNode{ID: "forced", Name: "forced", Address: "10.0.0.13:50051"}, true)).To(Succeed())
+			Expect(registry.SetNodeModel(ctx, "forced", "m", 0, "loaded", "10.0.0.13:6000", 0)).To(Succeed())
+
+			rec, out := drainWith(DrainNodeEndpoint(registry, nil), "forced", "?force=true", "")
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			Expect(out.Immediate).To(BeTrue())
+			Expect(out.LeavingReplicas).To(BeZero())
+			models, err := registry.GetNodeModels(ctx, "forced")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(models).To(BeEmpty())
+		})
+
+		It("drains an unhealthy node at once instead of refusing it", func() {
+			ctx := context.Background()
+			Expect(registry.Register(ctx, &nodes.BackendNode{ID: "sick", Name: "sick", Address: "10.0.0.14:50051"}, true)).To(Succeed())
+			Expect(registry.SetNodeModel(ctx, "sick", "m", 0, "loaded", "10.0.0.14:6000", 0)).To(Succeed())
+			Expect(registry.MarkUnhealthy(ctx, "sick")).To(Succeed())
+
+			rec, out := drainWith(DrainNodeEndpoint(registry, nil), "sick", "", "")
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			Expect(out.Immediate).To(BeTrue())
+			models, err := registry.GetNodeModels(ctx, "sick")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(models).To(BeEmpty())
+		})
+
+		It("rejects a timeout it cannot parse", func() {
+			Expect(registry.Register(context.Background(), &nodes.BackendNode{ID: "badtimeout", Name: "badtimeout", Address: "10.0.0.15:50051"}, true)).To(Succeed())
+			rec, _ := drainWith(DrainNodeEndpoint(registry, nil), "badtimeout", "?timeout=soon", "")
+			Expect(rec.Code).To(Equal(http.StatusBadRequest))
+		})
+
+		It("releases the loads of a worker that shuts down and reports them ended", func() {
+			ctx := context.Background()
+			Expect(registry.Register(ctx, &nodes.BackendNode{ID: "stopping", Name: "stopping", Address: "10.0.0.16:50051"}, true)).To(Succeed())
+			job, claimed, err := registry.ClaimLoadJobOn(ctx, "big-model", "stopping", "frontend-a")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(claimed).To(BeTrue())
+
+			rec, _ := drainWith(SelfDrainNodeEndpoint(registry), "stopping", "", `{"shutdown":true,"loads_ended":true}`)
+			Expect(rec.Code).To(Equal(http.StatusOK))
+
+			got, err := registry.GetLoadJobByRef(ctx, job.Ref())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(got.State).To(Equal(nodes.LoadJobStateFailed))
+			Expect(got.OpConfirmed).To(BeTrue(), "the worker vouched that the load ended: no stop window")
+			Expect(got.StopDeadline).ToNot(BeNil())
+			Expect(*got.StopDeadline).To(BeTemporally("<", time.Now().Add(30*time.Second)))
+		})
+
+		It("keeps the stop window when a worker drains without vouching for its loads", func() {
+			ctx := context.Background()
+			Expect(registry.Register(ctx, &nodes.BackendNode{ID: "selfdrain", Name: "selfdrain", Address: "10.0.0.17:50051"}, true)).To(Succeed())
+			job, _, err := registry.ClaimLoadJobOn(ctx, "big-model", "selfdrain", "frontend-a")
+			Expect(err).ToNot(HaveOccurred())
+
+			rec, _ := drainWith(SelfDrainNodeEndpoint(registry), "selfdrain", "", "")
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			got, err := registry.GetLoadJobByRef(ctx, job.Ref())
+			Expect(err).ToNot(HaveOccurred())
+			Expect(got.OpConfirmed).To(BeFalse())
 		})
 	})
 

@@ -13,12 +13,16 @@ import (
 	"strconv"
 
 	"github.com/mudler/LocalAI/core/services/addons/apps"
+	"github.com/mudler/LocalAI/core/services/addons/packages"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
 )
 
 // appsCall marks a frontend's request for the apps list. Like an artifact
 // lookup it is a read, never a typed dispatch.
-type appsCall struct{}
+type appsCall struct {
+	// Shares asks for the blocked shares too.
+	Shares bool `json:"shares,omitempty"`
+}
 
 const appsListAction = "apps-list"
 
@@ -26,16 +30,33 @@ const appsListAction = "apps-list"
 // the actor's visibility and administrator view from its own state; the
 // frontend only carries the authenticated identity.
 func (g *Gateway) Apps(ctx context.Context, a contract.Actor) (apps.List, error) {
+	return g.appList(ctx, a, false)
+}
+
+// AppsWithShares is Apps with BlockedShares filled in, for the apps page. The
+// other callers of the list (tool discovery, pins, settings) use Apps, so they
+// neither pay for the shares nor fail with them.
+func (g *Gateway) AppsWithShares(ctx context.Context, a contract.Actor) (apps.List, error) {
+	return g.appList(ctx, a, true)
+}
+
+func (g *Gateway) appList(ctx context.Context, a contract.Actor, shares bool) (apps.List, error) {
 	if e := g.revalidate(ctx, a); e != nil {
 		return apps.List{}, e
 	}
 	if g.Forward != nil {
-		return g.Forward.apps(ctx, a)
+		// The owner's answer is the answer. When the owner cannot answer in
+		// time, every frontend gives the same typed error (OwnerTimeout is
+		// owner_busy, anything else owner_unavailable) and never an older list
+		// of its own: a per-frontend copy would make two frontends disagree
+		// about whether the owner answered. A page keeps the last list in the
+		// browser.
+		return g.Forward.apps(ctx, a, shares)
 	}
-	return g.appsLocal(ctx, a)
+	return g.appsLocal(ctx, a, shares)
 }
 
-func (g *Gateway) appsLocal(ctx context.Context, a contract.Actor) (apps.List, error) {
+func (g *Gateway) appsLocal(ctx context.Context, a contract.Actor, shares bool) (apps.List, error) {
 	if g.Manager == nil {
 		return apps.List{}, ErrUnavailable
 	}
@@ -43,17 +64,35 @@ func (g *Gateway) appsLocal(ctx context.Context, a contract.Actor) (apps.List, e
 	if e != nil {
 		return apps.List{}, e
 	}
-	return apps.List{Apps: list}, nil
+	result := apps.List{Apps: list, Setup: g.Manager.AppSetup(ctx, a, list)}
+	if g.AllowAppTools != nil {
+		result.ToolAccess = make(map[string]bool, len(list))
+		for _, app := range list {
+			allowed, err := g.AllowAppTools(ctx, a, app.ID)
+			if err != nil {
+				return apps.List{}, ErrUnavailable
+			}
+			if allowed {
+				result.ToolAccess[app.ID] = true
+			}
+		}
+	}
+	if shares && g.BlockedShares != nil {
+		if result.BlockedShares, e = g.BlockedShares(ctx, a); e != nil {
+			return apps.List{}, ClassifyCheck(e)
+		}
+	}
+	return result, nil
 }
 
 // apps forwards the list request to the owner.
-func (c *Carrier) apps(ctx context.Context, a contract.Actor) (apps.List, error) {
+func (c *Carrier) apps(ctx context.Context, a contract.Actor, shares bool) (apps.List, error) {
 	var raw [16]byte
 	if _, e := rand.Read(raw[:]); e != nil {
 		return apps.List{}, ErrUnavailable
 	}
 	request := contract.Request{OperationID: "l" + hex.EncodeToString(raw[:]), Action: appsListAction}
-	resp, e := c.send(ctx, a, wireRequest{Request: request, Apps: &appsCall{}})
+	resp, e := c.send(ctx, a, wireRequest{Request: request, Apps: &appsCall{Shares: shares}})
 	if e != nil {
 		return apps.List{}, e
 	}
@@ -65,21 +104,70 @@ func (c *Carrier) apps(ctx context.Context, a contract.Actor) (apps.List, error)
 	return wire.list(), nil
 }
 
-// appsWire is the apps list between two replicas. The resource mapping of an
-// app is not part of the public apps API, so it travels beside the list.
+// appsWire is the apps list between two replicas. The fields of an app that the
+// public apps API leaves out (the resource mapping, the jobs tool, the provider
+// slots and the model-search source) travel beside the list. A field missing
+// here is lost on a frontend, which then acts as if the add-on did not declare it.
 type appsWire struct {
+	ToolAccess map[string]bool `json:"toolAccess,omitempty"`
 	apps.List
 	Resources map[string]*contract.ResourceTools `json:"resources,omitempty"`
+	// Jobs is the jobs tool of each app that declares one (apps.App.JobsTool).
+	Jobs map[string]string `json:"jobs,omitempty"`
+	// Provides are the provider slots of each app that declares any.
+	Provides map[string][]contract.ProviderDeclaration `json:"provides,omitempty"`
+	// ModelSearch is the model-search source of each app that declares one.
+	ModelSearch map[string]*contract.ModelSearch `json:"modelSearch,omitempty"`
+	// ResourceSlots are the credential-slot words of each app that has them.
+	ResourceSlots map[string]resourceSlot `json:"resourceSlots,omitempty"`
+	// ResourceTexts are the translated resource nouns of each app that has them.
+	ResourceTexts map[string]map[string]contract.ResourceText `json:"resourceTexts,omitempty"`
+}
+
+// resourceSlot is apps.App.ResourceArgument and apps.App.ResourceLabel.
+type resourceSlot struct {
+	Argument string `json:"argument,omitempty"`
+	Label    string `json:"label,omitempty"`
 }
 
 func newAppsWire(list apps.List) appsWire {
-	w := appsWire{List: list}
+	w := appsWire{List: list, ToolAccess: list.ToolAccess}
 	for _, a := range list.Apps {
 		if a.Resources != nil {
 			if w.Resources == nil {
 				w.Resources = map[string]*contract.ResourceTools{}
 			}
 			w.Resources[a.ID] = a.Resources
+		}
+		if a.JobsTool != "" {
+			if w.Jobs == nil {
+				w.Jobs = map[string]string{}
+			}
+			w.Jobs[a.ID] = a.JobsTool
+		}
+		if len(a.Provides) > 0 {
+			if w.Provides == nil {
+				w.Provides = map[string][]contract.ProviderDeclaration{}
+			}
+			w.Provides[a.ID] = a.Provides
+		}
+		if a.ResourceArgument != "" || a.ResourceLabel != "" {
+			if w.ResourceSlots == nil {
+				w.ResourceSlots = map[string]resourceSlot{}
+			}
+			w.ResourceSlots[a.ID] = resourceSlot{Argument: a.ResourceArgument, Label: a.ResourceLabel}
+		}
+		if len(a.ResourceTexts) > 0 {
+			if w.ResourceTexts == nil {
+				w.ResourceTexts = map[string]map[string]contract.ResourceText{}
+			}
+			w.ResourceTexts[a.ID] = a.ResourceTexts
+		}
+		if a.ModelSearch != nil {
+			if w.ModelSearch == nil {
+				w.ModelSearch = map[string]*contract.ModelSearch{}
+			}
+			w.ModelSearch[a.ID] = a.ModelSearch
 		}
 	}
 	return w
@@ -88,7 +176,14 @@ func newAppsWire(list apps.List) appsWire {
 func (w appsWire) list() apps.List {
 	for i := range w.Apps {
 		w.Apps[i].Resources = w.Resources[w.Apps[i].ID]
+		w.Apps[i].JobsTool = w.Jobs[w.Apps[i].ID]
+		w.Apps[i].Provides = w.Provides[w.Apps[i].ID]
+		w.Apps[i].ModelSearch = w.ModelSearch[w.Apps[i].ID]
+		w.Apps[i].ResourceArgument = w.ResourceSlots[w.Apps[i].ID].Argument
+		w.Apps[i].ResourceLabel = w.ResourceSlots[w.Apps[i].ID].Label
+		w.Apps[i].ResourceTexts = w.ResourceTexts[w.Apps[i].ID]
 	}
+	w.List.ToolAccess = w.ToolAccess
 	return w.List
 }
 
@@ -103,8 +198,26 @@ func (g *Gateway) icon(ctx context.Context, a contract.Actor, r RelayRequest, w 
 	if e != nil {
 		return e
 	}
-	icon := receipt.Icon
-	root, e := os.OpenRoot(receipt.Directory)
+	return g.image(ctx, a, receipt.Directory, receipt.Icon, w)
+}
+
+// glyph serves the verified glyph of an app the actor may see, under the
+// same rules as its icon.
+func (g *Gateway) glyph(ctx context.Context, a contract.Actor, r RelayRequest, w http.ResponseWriter) error {
+	if g.Manager == nil {
+		return ErrUnavailable
+	}
+	receipt, e := g.Manager.AppGlyph(ctx, a, r.Request.AddonID, r.Request.Generation)
+	if e != nil {
+		return e
+	}
+	return g.image(ctx, a, receipt.Directory, receipt.Glyph, w)
+}
+
+// image writes a verified package image after it checks the bytes against
+// the digest of the receipt.
+func (g *Gateway) image(ctx context.Context, a contract.Actor, dir string, icon *packages.PackageIcon, w http.ResponseWriter) error {
+	root, e := os.OpenRoot(dir)
 	if e != nil {
 		return ErrUnavailable
 	}

@@ -45,15 +45,25 @@ type updateLibrary struct {
 	sources  *catalog.Sources
 	// transform lets lifecycle specs publish real typed executable packages.
 	transform func(map[string]any) map[string][]byte
+	// archiveDelay slows every package download, as a large package on a slow link does.
+	archiveDelay time.Duration
 }
 
 func (l *updateLibrary) publish(version, channel, content string, requires catalog.Requirements) catalog.Release {
+	GinkgoHelper()
+	return l.publishAs("sample", version, channel, content, requires)
+}
+
+// publishAs publishes a release of the add-on id, so a spec can hold several
+// add-ons in one library.
+func (l *updateLibrary) publishAs(id, version, channel, content string, requires catalog.Requirements) catalog.Release {
 	GinkgoHelper()
 	manifest, e := os.ReadFile("../../../tests/addons/fixtures/packages/manifest.json")
 	Expect(e).NotTo(HaveOccurred())
 	var m map[string]any
 	Expect(json.Unmarshal(manifest, &m)).To(Succeed())
 	m["version"] = version
+	m["id"] = id
 	files := map[string][]byte{"bin/sample": []byte(content)}
 	if l.transform != nil {
 		for name, data := range l.transform(m) {
@@ -77,16 +87,16 @@ func (l *updateLibrary) publish(version, channel, content string, requires catal
 		Expect(e).NotTo(HaveOccurred())
 	}
 	Expect(tw.Close()).To(Succeed())
-	name := fmt.Sprintf("/%s-%s-%x.tar", version, channel, sha256.Sum256([]byte(content)))
+	name := fmt.Sprintf("/%s-%s-%s-%x.tar", id, version, channel, sha256.Sum256([]byte(content)))
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.archives[name] = b.Bytes()
-	r := catalog.Release{ID: "sample", Name: "Sample", Version: version, Channel: channel, Artifact: l.server.URL + name,
+	r := catalog.Release{ID: id, Name: "Sample", Version: version, Channel: channel, Artifact: l.server.URL + name,
 		Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(b.Bytes())), OS: "linux", Arch: "amd64", Requires: requires}
 	// One entry per version and channel: a moving channel is replaced.
 	kept := l.releases[:0]
 	for _, o := range l.releases {
-		if o.Version != version || o.Channel != channel {
+		if o.ID != id || o.Version != version || o.Channel != channel {
 			kept = append(kept, o)
 		}
 	}
@@ -120,6 +130,7 @@ func newUpdateRig(withUpdates bool) *updateRig {
 			return
 		}
 		if data, ok := lib.archives[r.URL.Path]; ok {
+			time.Sleep(lib.archiveDelay)
 			_, _ = w.Write(data)
 			return
 		}
@@ -383,6 +394,19 @@ var _ = Describe("explicit upgrade from an authoritative update check", func() {
 		Expect(s.Generation).To(Equal(uint64(1)))
 	})
 
+	It("refuses a candidate that needs a newer feature level, and offers one the host has", func() {
+		r := newUpdateRig(true)
+		s := r.installChannel()
+		installed := s.Generations[0].Receipt
+		next := r.lib.publish("1.2.3-dev", "development", "build-2", catalog.Requirements{FeatureLevel: contract.HostFeatureLevel + 1})
+		st, e := r.m.CheckUpdates(ctx, actor, "sample")
+		Expect(e).NotTo(HaveOccurred())
+		Expect(st.State).To(Equal(updates.Incompatible))
+		Expect(st.Reasons).To(ConsistOf(updates.ReasonFeatureLevel))
+		_, e = r.m.Submit(ctx, actor, upgrade("lvl", installed.Digest, next.Digest))
+		Expect(e).To(MatchError(ErrIncompatible))
+	})
+
 	It("selects a newer immutable version and treats a rewritten version as an integrity error", func() {
 		r := newUpdateRig(true)
 		s := r.installVersion()
@@ -623,11 +647,17 @@ var _ = Describe("explicit upgrade from an authoritative update check", func() {
 // the tag names now.
 func pushDevelopment(artifact, version, content string) string {
 	GinkgoHelper()
+	return pushFixture(artifact, content, func(m map[string]any) { m["version"] = version })
+}
+
+// pushFixture is pushDevelopment with any change to the fixture manifest.
+func pushFixture(artifact, content string, edit func(map[string]any)) string {
+	GinkgoHelper()
 	manifest, e := os.ReadFile("../../../tests/addons/fixtures/packages/manifest.json")
 	Expect(e).NotTo(HaveOccurred())
 	var m map[string]any
 	Expect(json.Unmarshal(manifest, &m)).To(Succeed())
-	m["version"] = version
+	edit(m)
 	manifest, _ = json.Marshal(m)
 	var b bytes.Buffer
 	tw := tar.NewWriter(&b)

@@ -1,9 +1,12 @@
+//go:build !windows
+
 package main
 
 import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -23,7 +26,8 @@ import (
 
 func main() {
 	mockBackend := flag.String("mock-backend", "", "path to mock-backend binary")
-	port := flag.Int("port", 8089, "port to listen on")
+	port := flag.Int("port", 8089, "port to listen on (0 selects an available port)")
+	portFile := flag.String("port-file", "", "file to receive the bound TCP port")
 	host := flag.String("host", "127.0.0.1", "host/address to bind on (use 0.0.0.0 to expose on the network)")
 	// piiYAML lets a test inject a per-model `pii:` block into the
 	// auto-generated mock-model.yaml. Used by the middleware end-to-end
@@ -45,6 +49,7 @@ func main() {
 	addonExecutable := flag.String("addon-executable", "", "protocol fixture executable placed in every fixture package")
 	fixtureOut := flag.String("fixture-out", "", "file the seeded credentials are written to as JSON")
 	localOwner := flag.Bool("addons-local-owner", false, "run the add-ons fixture without authentication, in local-owner mode (no named users, no sharing)")
+	legacyKey := flag.String("fixture-legacy-key", "", "additional legacy API key for browser authentication tests")
 	fixtureEnable := flag.String("fixture-enable", "", "comma separated id@version packages to install and enable at startup")
 	// foundation runs this server as one instance of the foundation
 	// acceptance cluster (see tests/addons/foundation/cluster).
@@ -52,6 +57,7 @@ func main() {
 	foundationRole := flag.String("foundation-role", "", "instance of the foundation cluster: owner, front-a or front-b")
 	librarySources := flag.Bool("library-sources", false, "start like a normal install for the library sources: default galleries and default sources of every kind")
 	sharedPagesFixture := flag.Bool("shared-pages-fixture", false, "seed shared folders with pages for the shared pages specs (see shared_fixture.go)")
+	disableGallery := flag.Bool("disable-gallery", false, "start with the gallery endpoints off, as --disable-gallery-endpoint does")
 	flag.Parse()
 
 	if *mockBackend == "" {
@@ -180,6 +186,12 @@ func main() {
 		config.EnableTracing,
 		config.EnableBackendLogging,
 	}
+	if *legacyKey != "" {
+		appOptions = append(appOptions, config.WithApiKeys([]string{*legacyKey}))
+	}
+	if *disableGallery {
+		appOptions = append(appOptions, config.DisableGalleryEndpoint)
+	}
 	var fixture *addonsFixture
 	if *addonsFixtureDir != "" {
 		fixture, err = newAddonsFixture(*addonsFixtureDir, *addonExecutable, dataDir, *localOwner)
@@ -266,6 +278,20 @@ func main() {
 
 	// Start server
 	addr := fmt.Sprintf("%s:%d", *host, *port)
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		xlog.Error("server error", "error", err)
+		os.Exit(1)
+	}
+	// Echo serves the same socket whose port the fixture receives.
+	e.Listener = listener
+	if *portFile != "" {
+		portLine := fmt.Sprintf("%d\n", listener.Addr().(*net.TCPAddr).Port)
+		if err := os.WriteFile(*portFile, []byte(portLine), 0o600); err != nil {
+			xlog.Error("writing bound port", "error", err)
+			os.Exit(1)
+		}
+	}
 	go func() {
 		if err := e.Start(addr); err != nil && err != http.ErrServerClosed {
 			xlog.Error("server error", "error", err)
@@ -273,7 +299,7 @@ func main() {
 		}
 	}()
 
-	fmt.Printf("UI test server listening on http://%s\n", addr)
+	fmt.Printf("UI test server listening on http://%s\n", listener.Addr())
 
 	// Wait for signal
 	sigCh := make(chan os.Signal, 1)

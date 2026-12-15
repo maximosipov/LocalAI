@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mudler/LocalAI/addons/sandbox/internal/backends"
+	"github.com/mudler/LocalAI/addons/sandbox/internal/profiles"
 	"github.com/mudler/LocalAI/addons/sandbox/internal/tools"
 	"github.com/mudler/LocalAI/core/services/studio/sandbox"
 	"github.com/mudler/LocalAI/core/services/studio/sandbox/runner"
@@ -39,6 +40,20 @@ func env(tool, user, conv string, args map[string]any) contract.Envelope {
 		Authority: contract.Authority{Actor: contract.Actor{UserID: user, CredentialID: "chats", Mode: "named-user"}, Scope: "act", ExpiresAt: time.Now().Add(time.Minute)},
 	}
 }
+
+type fakeProfileSettings struct {
+	fakeSettings
+	states  []profiles.State
+	chats   map[string][2]string
+	current map[string]string
+}
+
+func (f *fakeProfileSettings) ProfileStates(context.Context) []profiles.State { return f.states }
+func (f *fakeProfileSettings) ChatSandbox(user, conv string) (string, string, bool) {
+	c, ok := f.chats[user+"/"+conv]
+	return c[0], c[1], ok
+}
+func (f *fakeProfileSettings) CurrentImage(p string) string { return f.current[p] }
 
 func TestTools(t *testing.T) {
 	RegisterFailHandler(Fail)
@@ -115,6 +130,55 @@ var _ = Describe("Sandbox tools", func() {
 		Expect(args["command"]).To(Equal("echo hello"))
 	})
 
+	It("passes what the host decided for the call, and keeps it out of the arguments", func() {
+		f := &fakeRunner{out: "ok"}
+		_, err := act(f, env("bash", "alice", "conv1", map[string]any{"command": "ffmpeg -version",
+			"execution": map[string]any{"profile": "media", "pin": true, "memoryMiB": 1024, "diskMiB": 2048}}))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(f.got).To(HaveLen(1))
+		Expect(f.got[0].Call).To(Equal(sandbox.CallOptions{Profile: "media", Pin: true, MemoryMiB: 1024, DiskMiB: 2048}))
+		Expect(string(f.got[0].Args)).NotTo(ContainSubstring("execution"))
+		Expect(string(f.got[0].Args)).To(ContainSubstring("ffmpeg"))
+	})
+
+	It("passes the work folder the host named to the runner", func() {
+		f := &fakeRunner{out: "ok"}
+		const work = "/workspace/home/Chats/2026-10-18 Café · Q1/work"
+		_, err := act(f, env("bash", "alice", "conv1", map[string]any{"command": "pwd", "execution": map[string]any{"workDir": work}}))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(f.got[0].Call).To(Equal(sandbox.CallOptions{WorkDir: work}))
+		Expect(string(f.got[0].Args)).NotTo(ContainSubstring("workDir"))
+	})
+
+	It("runs with no options when the host sent none, and refuses options it cannot read", func() {
+		f := &fakeRunner{}
+		_, err := act(f, env("bash", "alice", "conv1", map[string]any{"command": "x"}))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(f.got[0].Call).To(Equal(sandbox.CallOptions{}))
+		_, err = act(f, env("bash", "alice", "conv1", map[string]any{"command": "x", "execution": "media"}))
+		Expect(err).To(HaveOccurred())
+		Expect(f.got).To(HaveLen(1), "a call with unreadable options ran")
+	})
+
+	It("tells in the status the image of each profile and whether the chat can restart on a newer one", func() {
+		set := &fakeProfileSettings{
+			fakeSettings: fakeSettings{st: backends.Status{Active: "kvm"}},
+			states:       []profiles.State{{ID: "base", Phase: profiles.PhaseReady}, {ID: "media", Phase: profiles.PhasePulling, Percent: 40}},
+			chats:        map[string][2]string{"alice/c1": {"media", "reg/media@sha256:old"}},
+			current:      map[string]string{"media": "reg/media@sha256:new"},
+		}
+		rt := tools.New(&fakeRunner{}, set, fakeAdmin{})
+		out := read(rt, "status", "alice", map[string]any{"conversation": "c1"}, "opstatus0001")
+		ps, _ := out["profiles"].([]any)
+		Expect(ps).To(HaveLen(2))
+		Expect(ps[1].(map[string]any)["percent"]).To(BeEquivalentTo(40))
+		Expect(out["chat"]).To(Equal(map[string]any{"profile": "media", "newerImage": true}))
+		other := read(rt, "status", "bob", map[string]any{"conversation": "c1"}, "opstatus0002")
+		Expect(other).NotTo(HaveKey("chat"), "the sandbox of another user's chat is not shown")
+		none := read(rt, "status", "alice", map[string]any{}, "opstatus0003")
+		Expect(none).NotTo(HaveKey("chat"))
+	})
+
 	It("refuses a call without a conversation and runs nothing", func() {
 		f := &fakeRunner{}
 		_, err := act(f, env("bash", "alice", "", map[string]any{"command": "x"}))
@@ -160,7 +224,7 @@ var _ = Describe("Sandbox tools", func() {
 	// chat's own file tools. Its bash replaces the chat's built-in bash.
 	It("offers bash and the settings tools only, and bash shadows the built-in", func() {
 		Expect(tools.Tools).To(Equal([]string{"bash"}))
-		Expect(tools.Declared()).To(Equal([]string{"bash", "execution-status", "status", "set-backend", "confirm-host"}))
+		Expect(tools.Declared()).To(Equal([]string{"bash", "execution-status", "status", "set-backend", "confirm-host", "job", "prepare-profile", "tool-progress"}))
 		for _, d := range tools.Definitions() {
 			if d.Name == "bash" {
 				Expect(d.Shadows).To(Equal("bash"))
@@ -194,36 +258,6 @@ var _ = Describe("Sandbox tools", func() {
 		for _, d := range tools.Definitions() {
 			Expect(len(d.Description)).To(BeNumerically("<=", contract.MaxToolDescriptionLen), "%s", d.Name)
 		}
-		Expect(sandbox.GuestToolsNote).To(ContainSubstring(sandbox.GuestTools))
-	})
-
-	// The guest user cannot install packages, so the image, its build check and
-	// the documentation must all name the programs the note promises.
-	It("installs and checks in the guest image what the note names", func() {
-		dockerfile, err := os.ReadFile("../../images/guest/Dockerfile")
-		Expect(err).NotTo(HaveOccurred())
-		check, err := os.ReadFile("../../images/guest/check-tools.sh")
-		Expect(err).NotTo(HaveOccurred())
-		// The apt list of the final stage: from its last "apt-get install" to the cleanup.
-		text := string(dockerfile)
-		from := strings.LastIndex(text, "apt-get install")
-		Expect(from).To(BeNumerically(">", 0))
-		list := text[from:]
-		list = list[:strings.Index(list, "rm -rf")]
-		have := strings.Fields(strings.NewReplacer("\\", " ", ";", " ").Replace(list))
-		for _, pkg := range []string{"jq", "zip", "unzip", "file", "sqlite3", "ripgrep", "tree", "poppler-utils", "git", "curl"} {
-			Expect(have).To(ContainElement(pkg))
-		}
-		for _, no := range []string{"nodejs", "npm", "imagemagick", "ffmpeg", "tesseract-ocr"} {
-			Expect(have).NotTo(ContainElement(no))
-		}
-		for _, cmd := range []string{"jq --version", "zip -v", "unzip -v", "file --version", "sqlite3 --version", "rg --version", "tree --version", "pdftotext -v"} {
-			Expect(string(check)).To(ContainSubstring(cmd))
-		}
-		Expect(text).To(ContainSubstring("check-tools.sh"))
-		doc, err := os.ReadFile("../../../../docs/content/features/addons.md")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(doc)).To(ContainSubstring(sandbox.GuestTools))
 	})
 
 	It("tells the model where helper files go in a bash description that fits the manifest", func() {
@@ -234,7 +268,7 @@ var _ = Describe("Sandbox tools", func() {
 			}
 		}
 		Expect(bash).NotTo(BeNil())
-		Expect(bash.Description).To(ContainSubstring(workfiles.ToolHint))
+		Expect(bash.Description).To(ContainSubstring(workfiles.ShellHintShort))
 		Expect(len(bash.Description)).To(BeNumerically("<=", contract.MaxToolDescriptionLen))
 	})
 
@@ -259,8 +293,14 @@ var _ = Describe("Sandbox tools", func() {
 		Expect(m.Capabilities.Actions).To(BeTrue())
 		// The host draws the network of the commands and the bash row on the
 		// add-on's own page, with the default grant of egress.check.
-		Expect(m.Capabilities.UI.Controls).To(Equal([]string{contract.ControlNetworkPolicy, contract.ControlToolProviders}))
+		Expect(m.Capabilities.UI.Controls).To(Equal([]string{contract.ControlNetworkPolicy, contract.ControlToolProviders, contract.ControlSandboxProfiles}))
 		Expect(contract.EntitledControls(m, []string{"workspace.", "egress."})).To(Equal(m.Capabilities.UI.Controls))
+		// Selection preparation needs feature level 13, the UI glyph 14,
+		// data.cache (the folders a backup leaves out) 20, and profiles an
+		// administrator adds 22.
+		Expect(m.Capabilities.ExecutionProvider).To(Equal(tools.ExecutionProvider()))
+		Expect(m.RequiredFeatureLevel()).To(Equal(contract.CustomProfilesFeatureLevel))
+		Expect(tools.Execution().CustomProfiles).To(BeTrue())
 		want := tools.Definitions()
 		Expect(m.Capabilities.ToolDefinitions).To(HaveLen(len(want)))
 		for i, d := range m.Capabilities.ToolDefinitions {
@@ -272,6 +312,7 @@ var _ = Describe("Sandbox tools", func() {
 			Expect(d.Description).To(Equal(want[i].Description), "definition %s differs from the runtime", d.Name)
 			Expect(d.UIOnly).To(Equal(want[i].UIOnly), "definition %s differs from the runtime", d.Name)
 			Expect(d.Shadows).To(Equal(want[i].Shadows), "definition %s differs from the runtime", d.Name)
+			Expect(d.Preparation).To(Equal(want[i].Preparation))
 			Expect(d.Execution).To(Equal(want[i].Execution), "definition %s differs from the runtime", d.Name)
 			Expect(a).To(Equal(b), "definition %s differs from the runtime", d.Name)
 			Expect(contract.ValidateToolSchema(d.InputSchema, d.Kind)).To(Succeed(), "schema of %s", d.Name)
@@ -280,7 +321,10 @@ var _ = Describe("Sandbox tools", func() {
 			switch d.Name {
 			case "status":
 				Expect(d.Kind).To(Equal(contract.ToolKindRead), "status must be a read tool")
-			case "execution-status", "set-backend", "confirm-host":
+			case "job":
+				Expect(d.Kind).To(Equal(contract.ToolKindAction), "job runs code as the user")
+				Expect(d.UIOnly).To(BeTrue(), "no model calls the job tool")
+			case "execution-status", "set-backend", "confirm-host", contract.ToolProgressTool:
 				Expect(d.Kind).To(Equal(contract.ToolKindRead), "%s must be a read tool for the settings page only", d.Name)
 				Expect(d.UIOnly).To(BeTrue(), "%s must be a read tool for the settings page only", d.Name)
 			default:
@@ -302,6 +346,47 @@ var _ = Describe("Sandbox tools", func() {
 		Expect(admin["admin"]).To(Equal(true))
 		none := tools.New(&fakeRunner{}, &fakeSettings{st: backends.Status{Setting: backends.Auto}}, fakeAdmin{})
 		Expect(read(none, "status", "alice", map[string]any{}, "x1")["canRun"]).To(Equal(false), "no backend")
+	})
+
+	// The pull error of a custom profile names its image.
+	It("shows the error of a custom profile image only to an administrator who asks with the host flag", func() {
+		const secret = "the image pull failed: reg.example/tools@sha256:0000 not found"
+		set := &fakeProfileSettings{
+			fakeSettings: fakeSettings{st: backends.Status{Active: "kvm"}},
+			states: []profiles.State{
+				{ID: "media", Phase: profiles.PhaseFailed, Error: "release pull failed"},
+				{ID: "tools", Phase: profiles.PhaseFailed, Error: secret, Rev: "0123"},
+				{ID: "other", Phase: profiles.PhaseReady, Rev: "4567"},
+			},
+		}
+		rt := tools.New(&fakeRunner{}, set, fakeAdmin{"opadmin": true})
+		errorsOf := func(op string, args ...any) []any {
+			in := map[string]any{}
+			if len(args) == 2 {
+				in[args[0].(string)] = args[1]
+			}
+			var out []any
+			for _, p := range read(rt, "status", "alice", in, op)["profiles"].([]any) {
+				out = append(out, p.(map[string]any)["error"])
+			}
+			return out
+		}
+		hidden := []any{"release pull failed", "its image could not be prepared", nil}
+		Expect(errorsOf("opuser")).To(Equal(hidden))
+		Expect(errorsOf("opuser", "hostImageErrors", true)).To(Equal(hidden))
+		// A model in an administrator's chat sends no flag.
+		Expect(errorsOf("opadmin")).To(Equal(hidden))
+		Expect(errorsOf("opadmin", "conversation", "")).To(Equal(hidden))
+		// Only the exact key and value: other spellings are not what the host sends.
+		Expect(errorsOf("opadmin", "HostImageErrors", true)).To(Equal(hidden))
+		Expect(errorsOf("opadmin", "hostImageErrors", "true")).To(Equal(hidden))
+		Expect(errorsOf("opadmin", "hostImageErrors", true)).To(Equal([]any{"release pull failed", secret, nil}))
+		// The adapter refuses an argument a schema does not declare, which is
+		// what keeps a model from sending it.
+		for _, d := range definitions() {
+			Expect(string(d.InputSchema)).NotTo(ContainSubstring("hostImageErrors"), d.Name)
+		}
+		Expect(set.states[1].Error).To(Equal(secret), "the states of the add-on were changed")
 	})
 
 	It("lets only an admin change the backend, and the change resets the sandboxes", func() {
@@ -356,11 +441,17 @@ var _ = Describe("Sandbox tools", func() {
 		for _, d := range tools.Definitions() {
 			if d.UIOnly {
 				ui[d.Name] = true
+				if d.Name == tools.ToolJob || d.Name == tools.ToolPrepareProfile {
+					// Only the host dispatches these actions.
+					Expect(d.Kind).To(Equal(contract.ToolKindAction))
+					continue
+				}
 				Expect(contract.IsResourceless(d)).To(BeTrue(), "%s names a resource", d.Name)
 			}
 		}
 		Expect(ui[tools.ToolSetBackend]).To(BeTrue(), "page-only tools = %v", ui)
 		Expect(ui[tools.ToolConfirmHost]).To(BeTrue(), "page-only tools = %v", ui)
+		Expect(ui[tools.ToolPrepareProfile]).To(BeTrue())
 		Expect(ui[tools.ToolStatus]).To(BeFalse(), "page-only tools = %v", ui)
 	})
 
@@ -377,3 +468,12 @@ var _ = Describe("Sandbox tools", func() {
 		Expect(rt.Close(context.Background())).To(Succeed())
 	})
 })
+
+// definitions are the tools of the shipped manifest.
+func definitions() []contract.ToolDefinition {
+	raw, err := os.ReadFile("../../manifest.json")
+	Expect(err).NotTo(HaveOccurred())
+	m, err := contract.ParseManifest(raw)
+	Expect(err).NotTo(HaveOccurred())
+	return m.Capabilities.ToolDefinitions
+}

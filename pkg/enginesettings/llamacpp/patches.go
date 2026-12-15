@@ -1,0 +1,228 @@
+package llamacpp
+
+import es "github.com/mudler/LocalAI/pkg/enginesettings"
+
+// PatchSwitch is a runtime switch of one of LocalAI's llama.cpp patches. The
+// patched llama.cpp reads the environment variable once per process; the
+// backend (grpc-server.cpp, patch_switches.h) sets it from the model option
+// before it loads the model, unless the variable is already set. So a model
+// can turn a patch off to compare it with upstream llama.cpp.
+//
+// Adding a switch: one entry here, one in patch_switches.h, the option and the
+// variable in the row of the patch in PATCHES.md, the hint translations of the
+// model editor, and one row in the switches table of
+// docs/content/models/engine-settings.md.
+type PatchSwitch struct {
+	// Option is the model option, for example "localai_metal_moe_fewrow".
+	Option string
+	// Env is the variable the patch reads.
+	Env string
+	// Patch is the file name in backend/cpp/llama-cpp/patches.
+	Patch string
+	// Default is what the patch does when the variable is unset.
+	Default PatchDefault
+	// Hardware is the hardware the patch changes, as the vendor and the
+	// software stack, then the generations when it is not all of them. Elsewhere
+	// the switch does nothing.
+	Hardware string
+	// Doc says in one line what the patch does and what it measured.
+	Doc string
+}
+
+// PatchDefault is what a patch does when its model option and its variable
+// are unset.
+type PatchDefault string
+
+const (
+	// PatchOn runs the patch. The option "false" turns it off.
+	PatchOn PatchDefault = "on"
+	// PatchOff runs the upstream code. The option "true" turns the patch on.
+	PatchOff PatchDefault = "off"
+	// PatchAuto runs the patch only where it measured faster, and the
+	// upstream code elsewhere. The option "true" runs it everywhere it
+	// supports, and "false" runs the upstream code everywhere.
+	PatchAuto PatchDefault = "auto"
+)
+
+// PatchSwitches lists the runtime switches of LocalAI's llama.cpp patches.
+var PatchSwitches = []PatchSwitch{
+	{
+		Option: "localai_mmq_stream_k_order", Env: "LLAMA_LOCALAI_MMQ_STREAM_K_ORDER",
+		Patch: "0010-cuda-mmq-stream-k-column-order.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA",
+		Doc: "Prompt processing: when a quantized matmul has more tiles than GPU blocks, the column tiles are walked outermost, so blocks that read the same weight rows share them in L2. Backport of an open llama.cpp pull request. Auto runs it only on GB10, where prompt processing was 2% to 13% faster at micro-batch 256 and 512. On runs it on every NVIDIA GPU, where published runs on discrete cards show losses. Off runs the upstream code. Results differ slightly between the two orders.",
+	},
+	{
+		Option: "localai_fa_ncols2", Env: "LLAMA_LOCALAI_FA_NCOLS2",
+		Patch: "0012-cuda-fa-mma-ncols2-head-padding.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA",
+		Doc: "Prompt processing from 32 tokens up for models whose attention head groups pad badly (5 or 6 query heads per KV head, for example): flash attention picks the tile width with the least padding. Backport of an open llama.cpp pull request. Auto runs it only on GB10, where Qwen3-14B prompt processing was 11% to 13% faster. On runs it on every NVIDIA GPU, where its author reports some batch sizes and masks at about half speed on a discrete card. Off runs the upstream code.",
+	},
+	{
+		Option: "localai_pdl_stage", Env: "LLAMA_LOCALAI_PDL_STAGE",
+		Patch: "0014-cuda-mmvq-pdl-weight-staging.patch", Default: PatchOn, Hardware: "NVIDIA CUDA, Hopper and newer",
+		Doc: "The quantized mat-vec kernel prefetches its weights into L2 before it waits for the previous kernel. " +
+			"Decode 3% to 14% faster on GB10 and about 6% on Thor, with identical results.",
+	},
+	{
+		Option: "localai_mmq_few_start", Env: "LLAMA_LOCALAI_MMQ_FEW_START",
+		Patch: "0015-cuda-mmq-few-start.patch", Default: PatchOn, Hardware: "NVIDIA GB10 and Thor",
+		Doc: "With 2 to 8 tokens in a step (decoding sequences or a verify window), quantized matmuls move from the mat-vec kernel to the few-row MMQ kernel at the column count that measured fastest on each GPU. " +
+			"GB10: Qwen3-8B and Llama-3.1-8B Q4_K_M decoded 4% faster with 2 streams. Thor: 12% faster with 2 streams and 28% with 3.",
+	},
+	{
+		Option: "localai_moe_group_small", Env: "LLAMA_LOCALAI_MOE_GROUP_SMALL",
+		Patch: "0016-cuda-mmvq-moe-group-small.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA",
+		Doc: "MoE models with 2 to 8 tokens in a step: each expert is read once for all the tokens routed to it. " +
+			"Auto runs it only for MXFP4 and Q5_0 experts on GB10, where gpt-oss-20b decoded 6.5% to 12.3% faster with 4 to 8 streams. " +
+			"On runs it for every supported type on every GPU, which was slower on Thor. Off runs the upstream code.",
+	},
+	{
+		Option: "localai_drop_page_cache", Env: "LLAMA_LOCALAI_DROP_PAGE_CACHE",
+		Patch: "0020-drop-page-cache-after-load.patch", Default: PatchOn, Hardware: "Linux, GPU that shares memory with the CPU",
+		Doc: "On a GPU that shares memory with the CPU, a model that is read from its file leaves a second copy of the weights in the page cache. " +
+			"This drops that copy while the model loads, so the weights take their memory once and a bigger model or context fits. " +
+			"Speed does not change. Loading the same model again reads the file from disk.",
+	},
+	{
+		Option: "localai_fast_sample", Env: "LLAMA_LOCALAI_FAST_SAMPLE",
+		Patch: "0021-fast-sample-top-k.patch", Default: PatchOn, Hardware: "Every backend",
+		Doc: "Sampling takes the largest logits straight from the output row instead of building and sorting a candidate list over the whole vocabulary. " +
+			"The sampled tokens are the same. Decode 2.7% to 3.8% faster on GB10 with Qwen3-8B at 1 and 8 streams; on Thor the change is within noise.",
+	},
+	{
+		Option: "localai_graph_arenas", Env: "LLAMA_LOCALAI_GRAPH_ARENAS",
+		Patch: "0022-graph-arenas-per-topology.patch", Default: PatchOn, Hardware: "Every backend",
+		Doc: "Decode and speculative verify steps keep the graph of each batch shape instead of rebuilding it whenever the number of streams or drafted tokens changes. " +
+			"Backport of an open llama.cpp pull request. With a draft model, decode 5% to 8% faster on GB10 with Qwen3-8B; plain and MTP decode unchanged or faster.",
+	},
+	{
+		Option: "localai_split_gate", Env: "LLAMA_LOCALAI_SPLIT_GATE",
+		Patch: "0024-cuda-mmvq-split-gate-weights.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA and AMD ROCm (not RDNA)",
+		Doc: "Decode of models with short rows (small models): the mat-vec kernel reads the gate weights in a loop of their own. Backport of an open llama.cpp pull request, with identical results. Auto runs it only on Jetson Thor, where Qwen2.5 1.5B and 3B decoded 3% to 4% faster. On runs it on every GPU that has this kernel: on GB10 it changed nothing, and its author reports 11% to 21% on an RTX 3060, which LocalAI did not measure. Off runs the upstream code.",
+	},
+	{
+		Option: "localai_small_k_inclusive", Env: "LLAMA_LOCALAI_SMALL_K_INCLUSIVE",
+		Patch: "0025-cuda-mmvq-small-k-inclusive.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA and AMD ROCm (not RDNA)",
+		Doc: "Decode of models whose rows are exactly at the short-row limit (2048 values for Q4_K, for example): they also take the short-row mat-vec kernel. From an earlier revision of an open llama.cpp pull request, with identical results. Auto runs it only on Jetson Thor, where Qwen2.5-3B Q4_K_M decoded 18% faster and OLMoE 7% faster, or 22% and 18% together with the gate weight loop. On runs it on every GPU that has this kernel: on GB10 it was 1% to 3% slower. Off runs the upstream code.",
+	},
+	{
+		Option: "localai_mmvq_geom", Env: "LLAMA_LOCALAI_MMVQ_GEOM",
+		Patch: "0026-cuda-mmvq-thor-geometry.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA",
+		Doc: "Launch geometry of the mat-vec kernel for single-token decode matmuls of mixture-of-experts models with Q5_K, Q6_K and Q8_0 weights: a block of 1 or 2 warps on 4 rows instead of 4 warps on one row, for one token of an expert matmul and for 1 to 3 columns of the other matmuls. Auto runs it only on Jetson Thor, where decode of a 35B-A3B model with 3B active parameters was 5% to 8% faster, a window of 2 or 3 tokens 7% to 9% faster in llama-bench, and decode with MTP up to 1% faster. It has not been measured on GB10. On runs it on every NVIDIA GPU. Off (0) runs the upstream geometry. The sum of a row is added in another order, so plain decode can differ from the upstream result in the last bits; MTP output was identical.",
+	},
+	{
+		Option: "localai_li_small_tile", Env: "LLAMA_LOCALAI_LI_SMALL_TILE",
+		Patch: "0096-cuda-lightning-indexer-small-tile.patch", Default: PatchAuto, Hardware: "NVIDIA CUDA and AMD ROCm",
+		Doc: "Decode of several sequences and speculative verify of models with a 4-head block selection indexer (Qwen4): for 2 to 7 tokens the indexer reads the keys once for several tokens instead of once per token. From an open llama.cpp pull request. Auto runs it only on DGX Spark (GB10) and Jetson Thor. On Thor, a 35B-A3B model with 3B active parameters decoding 4 or 6 sequences was 3% to 5% faster at a 32K context and 11% faster with 4 sequences at 100K; one stream with MTP gained up to 2%. On GB10, 6 sequences were 5% faster at 32K and 34% faster at 100K, and 4 sequences 18% faster at 100K. On runs it on every GPU. Off runs the upstream code. Prompt processing does not change.",
+	},
+	{
+		Option: "localai_rdna35_q6k_mmq", Env: "LLAMA_LOCALAI_RDNA35_Q6K_MMQ",
+		Patch: "0040-hip-rdna35-q6k-mmq.patch", Default: PatchOn, Hardware: "AMD ROCm, RDNA3.5",
+		Doc: "Q6_K weights with 257 to 512 prompt tokens use the quantized matmul kernel instead of a dequantize and a hipBLAS matmul. " +
+			"Prompt processing 8.7% to 10.1% faster for a Q6_K 8B model on Strix Halo.",
+	},
+	{
+		Option: "localai_rdna35_fa_wmma_nogqa", Env: "LLAMA_LOCALAI_RDNA35_FA_WMMA_NOGQA",
+		Patch: "0041-hip-rdna35-fa-wmma-nogqa.patch", Default: PatchOn, Hardware: "AMD ROCm, RDNA3.5",
+		Doc: "Models without grouped-query attention, such as OLMoE, run prompt attention on the WMMA flash attention kernel. " +
+			"Prompt processing 2% to 6% faster for OLMoE on Strix Halo.",
+	},
+	{
+		Option: "localai_metal_moe_fewrow", Env: "LLAMA_LOCALAI_METAL_MOE_FEWROW",
+		Patch: "0070-metal-moe-fewrow.patch", Default: PatchOn, Hardware: "Apple Metal",
+		Doc: "MoE models with Q8_0 experts: 8 to 31 tokens routed to the same expert share one read of its weights. " +
+			"OLMoE decoded 1.5 to 1.7x faster at 8 to 16 sequences.",
+	},
+	{
+		Option: "localai_metal_fa_gqa", Env: "LLAMA_LOCALAI_METAL_FA_GQA",
+		Patch: "0071-metal-fa-gqa-rows.patch", Default: PatchOn, Hardware: "Apple Metal",
+		Doc: "Decode attention reads each K/V element once for all query heads of a GQA group, from a KV of 4096 tokens. " +
+			"Up to 1.10x faster at a 32K context.",
+	},
+	{
+		Option: "localai_moe_stream", Env: "LLAMA_LOCALAI_MOE_STREAM",
+		Patch: "0082-moe-stream-prefill.patch", Default: PatchOn, Hardware: "Any GPU, for mixture-of-experts models that run partly from disk",
+		Doc: "When a MoE model does not fit in memory, its experts stay in the model file and the MoE cache holds the ones in use; " +
+			"prompts read each expert once per 4096 tokens with several threads instead of one page fault at a time. " +
+			"On GB10 prompts ran 1.6x to 1.7x faster than experts on the CPU from the mapping and 2.5x to 5x faster than off, with the same output and half the peak RAM. Off streams the whole mapping as before.",
+	},
+	{
+		Option: "localai_moe_prefetch", Env: "LLAMA_LOCALAI_MOE_PREFETCH",
+		Patch: "0084-moe-stream-prompt-prefetch.patch", Default: PatchAuto, Hardware: "Any GPU, for mixture-of-experts models that run partly from disk",
+		Doc: "While a layer of a streamed MoE model reads a prompt, the experts of the next layer that it used most are read from the disk, " +
+			"as many as the disk reads in that time, into 384 MiB of host memory taken from the device tier. " +
+			"On GB10, Jetson Thor and a 16 GB Apple M4, prompts read from the disk or under the memory fit ran 1.09x to 1.20x faster, " +
+			"and 0.99x to 1.06x with the model in the page cache, with the same output and decode within 2%. " +
+			"Auto reads ahead when the timing pays; true reads ahead always; false reads on demand.",
+	},
+	{
+		Option: "localai_moe_cache_preload", Env: "LLAMA_LOCALAI_MOE_CACHE_PRELOAD",
+		Patch: "0091-moe-cache-preload.patch", Default: PatchOn, Hardware: "Any GPU, for mixture-of-experts models with a MoE cache",
+		Doc: "When a model uses a MoE cache, one prompt-size batch at load counts the experts each layer uses and copies the most used ones into the cache on the " +
+			"device, so the first prompts do not read them from the model file. On GB10, with a 47 GB MoE model streamed under a 31 GiB budget, the first short prompt answered in 0.72 s instead of 2.15 s and the first 6K-token prompt in 6.6 s instead of 7.8 s, for 3 s more load time, with the same output; later prompts and decode did not change. Off leaves the cache empty at load.",
+	},
+	{
+		Option: "localai_mmq_fused_iq", Env: "LLAMA_LOCALAI_MMQ_FUSED_IQ",
+		Patch: "0092-cuda-mmq-fused-gate-up-iq.patch", Default: PatchOn, Hardware: "NVIDIA CUDA, Turing and newer",
+		Doc: "Prompt processing of mixture-of-experts models with IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S experts: the gate and up matmuls and the GLU of a layer run as one kernel, " +
+			"which upstream llama.cpp does for Q4_K, Q5_K, Q6_K, Q8_0, IQ4_XS and NVFP4 only. The activations are quantized and the experts sorted once instead of twice, and the GLU kernel is gone. " +
+			"On GB10, Qwen3.8 Flash-Next IQ3_XXS read prompts of 3.9K and 5.8K tokens 2.5% to 2.8% faster at a ubatch of 2048 and 4.0% to 4.8% faster at 4096; decode and prompts of a model streamed from disk did not change. " +
+			"Each value is summed in one block, as in the upstream fused kernel, so the last digits can differ from the unfused path (the same size as changing the ubatch). Off runs the upstream path.",
+	},
+	{
+		Option: "localai_fa_q4_0_rows", Env: "LLAMA_LOCALAI_FA_Q4_0_ROWS",
+		Patch: "0094-cuda-fa-q4-0-sparse-rows.patch", Default: PatchOn, Hardware: "NVIDIA CUDA",
+		Doc: "Decode of models that read only some cells of a long context (the sparse attention layers of Qwen4) with a q4_0 K/V cache: only the cells they need are converted to f16 and the sparse MMA kernel runs, where the dense kernel read every cell. Backport of an open llama.cpp pull request. On GB10, Qwen3.8 Flash-Next IQ3_XXS decoded 10% faster at a 32K context and 21% faster at 64K; short contexts did not change. It is a different kernel from the dense one, so a long greedy answer can diverge after a few dozen words. Off runs the upstream path.",
+	},
+	{
+		Option: "localai_ngram_auto", Env: "LLAMA_LOCALAI_NGRAM_AUTO",
+		Patch: "0093-spec-ngram-auto.patch", Default: PatchOn, Hardware: "Every backend, for models with no draft model and no MTP",
+		Doc: "With no draft model and no MTP, the server drafts from the text itself: it copies what followed the last time the current words appeared, and the model checks every drafted token, so the output is the same. It times what drafting costs and stops it where it does not pay, so models that run partly from disk lose nothing. On GB10 with Qwen3-8B at 1 stream, answers that repeat their input (code edits, quotes) ran 2.7x to 5.4x faster; other text ran within 1% of the speed without it. A mixture-of-experts model drafts only while one request generates (spec_max_streams changes that); one that streams its experts from disk gets this drafter only with a single slot. A model with spec_type: none never gets this drafter, also with this switch on. Off keeps upstream behaviour: no drafting without a draft model.",
+	},
+}
+
+// GroupPatches is the editor section of the patch switches.
+const GroupPatches es.Group = "localai_patches"
+
+// patchFlags are the table entries of the patch switches: plain options
+// LocalAI's backend reads, with no llama-server flag.
+func patchFlags() []es.Flag {
+	out := make([]es.Flag, 0, len(PatchSwitches))
+	for _, s := range PatchSwitches {
+		out = append(out, es.Flag{
+			Key: s.Option, Target: es.TargetOption, Path: "options", Option: s.Option,
+			Type: es.TypeBool, Default: string(s.Default), Group: GroupPatches, LocalAIOnly: true,
+			Env: s.Env, Hardware: s.Hardware, Doc: s.Doc,
+		})
+	}
+	return out
+}
+
+// patchProfiles are the two setups of the patch switches, one exclusive
+// choice in the LocalAI speed patches section. Recommended leaves every switch
+// unset, so each patch does what its own default says: it runs only on the
+// hardware it measured faster on, and the upstream code runs elsewhere.
+// Upstream llama.cpp turns every switch off, to compare with or debug against
+// upstream llama.cpp. A model with some switches set reads as Custom. Both
+// list every switch of the table, so a new switch is part of them.
+func patchProfiles() []es.Preset {
+	recommended := map[string]any{}
+	upstream := map[string]any{}
+	for _, s := range PatchSwitches {
+		recommended[s.Option] = nil
+		upstream[s.Option] = false
+	}
+	return []es.Preset{
+		{
+			ID: "patchesRecommended", Name: "Recommended (default)", Profile: true, Set: es.ProfileSetPatches,
+			Description: "Every LocalAI speed patch does what its own default says: it runs on the hardware it measured faster on, and nowhere else.",
+			BestFor:     "Most models.",
+			Settings:    recommended,
+		},
+		{
+			ID: "patchesUpstream", Name: "Upstream llama.cpp", Profile: true, Set: es.ProfileSetPatches,
+			Description: "Every LocalAI speed patch off, to compare with or debug against upstream llama.cpp.",
+			BestFor:     "Speed comparisons and bug reports.",
+			Settings:    upstream,
+		},
+	}
+}

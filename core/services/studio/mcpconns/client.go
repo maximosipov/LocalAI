@@ -2,6 +2,7 @@ package mcpconns
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -13,9 +14,11 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/mudler/xlog"
 
 	"github.com/mudler/LocalAI/pkg/httpclient"
 	"github.com/mudler/LocalAI/pkg/mcptransport"
+	"github.com/mudler/LocalAI/pkg/stderrtail"
 	"github.com/mudler/LocalAI/pkg/web/safehttp"
 )
 
@@ -29,6 +32,8 @@ type conn struct {
 	cs     *mcp.ClientSession
 	cancel context.CancelFunc
 	tools  []*mcp.Tool
+	// tail holds the last output of a local command; nil for a remote server.
+	tail *stderrtail.Buffer
 }
 
 func (c *conn) close() {
@@ -99,8 +104,9 @@ func (s *Service) openConn(reqCtx context.Context, c Connector, sec Secrets) (*c
 	stop := context.AfterFunc(reqCtx, cancel)
 	defer stop()
 	var (
-		cs  *mcp.ClientSession
-		err error
+		cs   *mcp.ClientSession
+		err  error
+		tail *stderrtail.Buffer
 	)
 	switch c.Transport {
 	case TransportHTTP:
@@ -118,13 +124,15 @@ func (s *Service) openConn(reqCtx context.Context, c Connector, sec Secrets) (*c
 		// No shell: the command and its arguments go to the kernel as they are.
 		cmd := exec.CommandContext(ctx, c.Command, c.Args...) // #nosec G204 -- an administrator's own connector
 		cmd.Env = StdioEnv(sec.Env, os.Environ())             //nolint:forbidigo // stdio servers inherit a filtered copy of the process environment
+		tail = stderrtail.New(stderrtail.DefaultSize)
+		cmd.Stderr = tail
 		cs, err = connectCommand(ctx, cancel, cmd, s.o.ConnectTimeout)
 	default:
 		err = bad("unknown transport")
 	}
 	if err != nil {
 		cancel()
-		return nil, err
+		return nil, s.withCommandOutput(err, c, sec, tail, "start")
 	}
 	lctx, lcancel := context.WithTimeout(ctx, s.o.ConnectTimeout)
 	defer lcancel()
@@ -135,7 +143,7 @@ func (s *Service) openConn(reqCtx context.Context, c Connector, sec Secrets) (*c
 		if lerr != nil {
 			_ = cs.Close()
 			cancel()
-			return nil, lerr
+			return nil, s.withCommandOutput(lerr, c, sec, tail, "list the tools of")
 		}
 		tools = append(tools, res.Tools...)
 		if res.NextCursor == "" || len(tools) >= maxTools {
@@ -152,7 +160,29 @@ func (s *Service) openConn(reqCtx context.Context, c Connector, sec Secrets) (*c
 		_ = cs.Close()
 		return nil, reqCtx.Err()
 	}
-	return &conn{cs: cs, cancel: cancel, tools: tools}, nil
+	return &conn{cs: cs, cancel: cancel, tools: tools, tail: tail}, nil
+}
+
+// commandOutput is the recent output of a local command with the secrets of
+// the connector removed, or "" when there is none.
+func commandOutput(tail *stderrtail.Buffer, c Connector, sec Secrets) string {
+	if tail == nil {
+		return ""
+	}
+	tail.Settle(250 * time.Millisecond)
+	return redact(tail.Text(), c, sec)
+}
+
+// withCommandOutput attaches the output of a local command to err and logs
+// both. A remote connector has no tail and err comes back as it is. What
+// leaves is redacted; the command line is not logged because its arguments
+// may hold a secret.
+func (s *Service) withCommandOutput(err error, c Connector, sec Secrets, tail *stderrtail.Buffer, did string) error {
+	out := commandOutput(tail, c, sec)
+	if tail != nil {
+		xlog.Warn("An MCP connector command failed", "connector", c.Name, "action", did, "error", redact(err.Error(), c, sec), "command_output", out)
+	}
+	return stderrtail.Wrap(err, out)
 }
 
 func connectCommand(ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd, timeout time.Duration) (*mcp.ClientSession, error) {
@@ -202,6 +232,26 @@ func StdioEnv(own map[string]string, parent []string) []string {
 	return out
 }
 
+// scrub removes the secret values of a plugin's settings from what its server
+// sends back, so that a server that echoes a header does not hand the secret
+// to the model or to a page. Short values are left: replacing them would
+// damage ordinary text.
+func scrub(text string, secrets []string) string {
+	for _, v := range secrets {
+		if len(v) < 6 {
+			continue
+		}
+		text = strings.ReplaceAll(text, v, "***")
+		// The same value as it is written inside a JSON string.
+		if raw, err := json.Marshal(v); err == nil {
+			if esc := string(raw[1 : len(raw)-1]); esc != v {
+				text = strings.ReplaceAll(text, esc, "***")
+			}
+		}
+	}
+	return text
+}
+
 // redact removes secrets, and the query of the address (it may hold a key),
 // from the text of an error before anyone reads it.
 func redact(msg string, c Connector, sec Secrets) string {
@@ -211,7 +261,7 @@ func redact(msg string, c Connector, sec Secrets) string {
 		msg = strings.ReplaceAll(msg, c.URL, clean.String())
 		msg = strings.ReplaceAll(msg, u.RawQuery, "")
 	}
-	secrets := []string{sec.Token}
+	secrets := append([]string{sec.Token}, sec.Redact...)
 	for _, v := range sec.Headers {
 		secrets = append(secrets, v)
 	}

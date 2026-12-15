@@ -5,7 +5,9 @@ import { offerMockModel, watchProblems } from './journey-fixtures.js'
 // through the pages, against the real test server and its real stores. After
 // each step the spec reads the API, so a form that only looks saved fails.
 
-const unique = (p) => `${p}-${Date.now().toString(36)}`
+// The random part keeps two runs of a spec at the same moment (repeat-each, or
+// two workers on one server) from sharing a name.
+const unique = (p) => `${p}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
 
 async function confirmDelete(page) {
   await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click()
@@ -23,7 +25,6 @@ test.describe('Skills, agents, triggers and connectors against the real server',
     await page.goto('/app/skills/new')
     await page.getByLabel(/^Name/).fill(name)
     await page.getByLabel(/^Description/).fill('Check things')
-    await page.locator('.skilledit-sidebar-item', { hasText: 'Content' }).click()
     await page.getByLabel('Skill content (markdown)').fill('Read first.')
     await page.getByRole('button', { name: 'Create skill' }).click()
     await expect(page).toHaveURL(/\/app\/skills$/)
@@ -33,7 +34,7 @@ test.describe('Skills, agents, triggers and connectors against the real server',
     expect(stored.skills.find(s => s.name === name)?.layer).toBe('personal')
 
     await page.getByTestId(`skill-row-${name}`).click()
-    await page.getByRole('button', { name: 'Edit' }).click()
+    await page.getByTestId('skill-pane').getByRole('button', { name: 'Edit' }).click()
     await expect(page).toHaveURL(new RegExp(`/app/skills/edit/personal/${name}$`))
     await page.getByLabel(/^Description/).fill('Check things twice')
     await page.getByRole('button', { name: /^Save/ }).click()
@@ -50,22 +51,37 @@ test.describe('Skills, agents, triggers and connectors against the real server',
   })
 
   test('an agent is created, edited, used to start a chat, and deleted', async ({ page }) => {
+    // Four page loads, the wizard, two edits and a chat take about 7 s on an
+    // idle machine and 17 s with eight workers busy. The coverage run on a CI
+    // runner went past the default 30 s, at a different step each time.
+    test.setTimeout(60_000)
     const name = unique('agent')
     await offerMockModel(page)
+    // The delete at the end waits out an 8 second Undo window. The page clock
+    // runs by itself until then and is moved past the window with fastForward,
+    // so the test does not spend those seconds of its 30 s budget.
+    await page.clock.install()
+    // The new-agent wizard asks for a name and instructions, then the optional
+    // steps; the description is part of the editor, so it is set there.
     await page.goto('/app/agents/new')
     await page.getByLabel('Name', { exact: false }).first().fill(name)
-    await page.getByLabel('Description').fill('Reviews text')
-    await page.locator('[data-section="PromptsGoals"] .ag-fold__button').click()
-    await page.getByLabel('Instructions').fill('Be brief.')
-    await page.getByRole('button', { name: 'Create Agent' }).first().click()
-    await expect(page).toHaveURL(/\/app\/agents$/)
-    const row = page.locator(`[data-agent="${name}"]`)
-    await expect(row).toBeVisible()
-    await expect(row).toContainText('Reviews text')
+    await page.getByLabel('Instructions', { exact: false }).first().fill('Be brief.')
+    for (let i = 0; i < 3; i++) await page.getByTestId('wizard-next').click()
+    await page.getByTestId('wizard-create').click()
+    await expect(page).toHaveURL(/\/app\/agents\/[^/]+$/)
 
     const saved = (await json(page, '/api/chats/agents')).agents.find(a => a.name === name)
     expect(saved.instructions).toBe('Be brief.')
     expect(saved.addons).toEqual([])
+
+    await page.goto(`/app/agents/${saved.id}/edit`)
+    await page.getByLabel('Description').fill('Reviews text')
+    await page.getByRole('button', { name: 'Save Changes' }).first().click()
+    await expect(page).toHaveURL(/\/app\/agents$/)
+    const row = page.locator(`[data-agent="${name}"]`)
+    await expect(row).toBeVisible()
+    await expect(row).toContainText('Reviews text')
+    expect((await json(page, `/api/chats/agents/${saved.id}`)).description).toBe('Reviews text')
 
     await page.goto(`/app/agents/${saved.id}/edit`)
     await page.getByLabel('Description').fill('Reviews text, briefly')
@@ -85,26 +101,28 @@ test.describe('Skills, agents, triggers and connectors against the real server',
     // No question: the row goes at once and the delete is sent when the
     // Undo window (8 s) closes.
     await expect(row).toHaveCount(0)
+    await page.clock.fastForward(8_500)
     await expect.poll(async () => (await json(page, '/api/chats/agents')).agents.some(a => a.id === saved.id), { timeout: 15_000 }).toBe(false)
   })
 
   test('a trigger is created on a schedule, is switched off and deleted', async ({ page }) => {
     const name = unique('trigger')
     await offerMockModel(page)
-    await page.goto('/app/triggers/new')
+    await page.goto('/app/automations/new')
+    await page.getByTestId('au-choice-schedule').click()
+    await expect(page.getByTestId('au-next')).toContainText('Next:')
+    await page.getByLabel('What should it do?').fill('Say hello')
     await page.getByLabel('Name', { exact: true }).fill(name)
-    await page.getByLabel('What to do', { exact: true }).fill('Say hello')
-    await expect(page.getByTestId('trigger-preview')).toContainText('Next:')
-    await page.getByRole('button', { name: 'Create trigger' }).first().click()
-    await expect(page).toHaveURL(/\/app\/triggers$/)
+    await page.getByTestId('au-save').click()
+    await expect(page).toHaveURL(/\/app\/automations\/[^/]+$/)
 
     const saved = (await json(page, '/api/chats/triggers')).triggers.find(t => t.name === name)
     expect(saved.enabled).toBe(true)
     expect(saved.prompt).toBe('Say hello')
 
-    await page.goto(`/app/triggers/${saved.id}`)
-    await expect(page.getByRole('heading', { name, level: 1 })).toBeVisible()
-    await page.getByTestId('task-facts').getByRole('switch').click()
+    await page.goto(`/app/automations/${saved.id}`)
+    await expect(page.getByTestId('au-editor-name')).toHaveText(name)
+    await page.getByTestId('au-editor-switch').click()
     await expect.poll(async () => (await json(page, `/api/chats/triggers/${saved.id}`)).enabled).toBe(false)
 
     await page.getByRole('button', { name: /More actions/ }).click()

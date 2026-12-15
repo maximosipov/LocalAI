@@ -204,6 +204,27 @@ func (uri URI) ReadWithCallback(basePath string, f func(url string, i []byte) er
 }
 
 func (uri URI) ReadWithAuthorizationAndCallback(ctx context.Context, basePath string, authorization string, f func(url string, i []byte) error) error {
+	return uri.read(ctx, basePath, authorization, downloadHTTPClient(), f)
+}
+
+// ReadExternalWithCallback reads uri like ReadWithAuthorizationAndCallback,
+// but an HTTP(S) request goes through a client limited to the external URL
+// policy of httpclient.WithExternalOnly: every redirect hop is checked again,
+// and the connection goes to an address that was checked, so neither a
+// redirect nor a second DNS answer can reach a loopback, private, link-local
+// or metadata address. A caller that validated the URL before the read needs
+// this, because net/http follows redirects without asking the caller.
+//
+// When HTTP_PROXY, HTTPS_PROXY and NO_PROXY send a request to a proxy, the
+// request goes through the proxy (httpclient.WithEnvironmentProxy). Its URL
+// and every redirect hop are still checked, but the proxy makes the
+// connection, so the address is not pinned. Local file reads behave as in
+// ReadWithAuthorizationAndCallback.
+func (uri URI) ReadExternalWithCallback(ctx context.Context, basePath string, f func(url string, i []byte) error) error {
+	return uri.read(ctx, basePath, "", externalReadHTTPClient(), f)
+}
+
+func (uri URI) read(ctx context.Context, basePath string, authorization string, client *http.Client, f func(url string, i []byte) error) error {
 	url := uri.ResolveURL()
 
 	if strings.HasPrefix(string(uri), LocalPrefix) {
@@ -246,7 +267,7 @@ func (uri URI) ReadWithAuthorizationAndCallback(ctx context.Context, basePath st
 		req.Header.Add("Authorization", authorization)
 	}
 
-	response, err := downloadHTTPClient().Do(req)
+	response, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -281,6 +302,11 @@ func (uri URI) ReadWithAuthorizationAndCallback(ctx context.Context, basePath st
 }
 
 func (u URI) FilenameFromUrl() (string, error) {
+	if u.LooksLikeMagnet() || u.LooksLikePirateFace() {
+		if f := torrentFilename(u); f != "" {
+			return f, nil
+		}
+	}
 	if f := filenameFromUrl(string(u)); f != "" {
 		return f, nil
 	}
@@ -319,7 +345,9 @@ func (u URI) LooksLikeURL() bool {
 		strings.HasPrefix(string(u), GithubURI) ||
 		strings.HasPrefix(string(u), OllamaPrefix) ||
 		strings.HasPrefix(string(u), OCIPrefix) ||
-		strings.HasPrefix(string(u), GithubURI2)
+		strings.HasPrefix(string(u), GithubURI2) ||
+		u.LooksLikeMagnet() ||
+		u.LooksLikePirateFace()
 }
 
 // hasLocalSource reports whether the URI names a local file to copy from
@@ -426,23 +454,27 @@ func (s URI) ResolveURL() string {
 		// e.g. TheBloke/Mixtral-8x7B-v0.1-GGUF/mixtral-8x7b-v0.1.Q2_K.gguf@main -> https://huggingface.co/TheBloke/Mixtral-8x7B-v0.1-GGUF/resolve/main/mixtral-8x7b-v0.1.Q2_K.gguf
 
 		repoPieces := strings.Split(repository, "/")
-		repoID := strings.Split(repository, "@")
 		if len(repoPieces) < 3 {
 			return string(s)
 		}
 
 		owner := repoPieces[0]
 		repo := repoPieces[1]
-
-		branch := "main"
 		filepath := strings.Join(repoPieces[2:], "/")
 
-		if len(repoID) > 1 {
-			if strings.Contains(repo, "@") {
-				branch = repoID[1]
-			}
-			if strings.Contains(filepath, "@") {
-				filepath = repoID[2]
+		// The revision is the last "@" suffix on the whole reference, so a
+		// repository or directory name that itself contains "@" stays intact.
+		// Splitting the repository on "@" instead left the branch in the file
+		// path — producing a URL that resolves to nothing — and indexed past
+		// the two fields it produced whenever the suffix was present, which
+		// panicked the importer and preload paths.
+		branch := "main"
+		if at := strings.LastIndex(filepath, "@"); at != -1 {
+			branch = filepath[at+1:]
+			filepath = filepath[:at]
+			if filepath == "" {
+				// "owner/repo@branch" names no file in the repository.
+				return string(s)
 			}
 		}
 
@@ -523,6 +555,43 @@ func downloadHTTPClient() *http.Client {
 		)
 	}
 	return downloadClientCached
+}
+
+// externalReadClient is the shared client of ReadExternalWithCallback. It is
+// cached for the same reason as downloadClient: connection pooling.
+var (
+	externalReadClientMu      sync.Mutex
+	externalReadClientCached  *http.Client
+	externalReadClientTimeout time.Duration
+)
+
+// externalReadTransport returns the base transport of externalReadHTTPClient.
+// The transport httpclient builds for WithExternalOnly dials only addresses
+// that pass the external URL policy. With WithEnvironmentProxy, a request that
+// HTTP_PROXY, HTTPS_PROXY and NO_PROXY send to a proxy goes there instead,
+// after its URL is checked. Tests replace it to reach an in-process server.
+var externalReadTransport = func(headerTimeout time.Duration) http.RoundTripper {
+	return httpclient.New(httpclient.WithExternalOnly(), httpclient.WithEnvironmentProxy(), httpclient.WithResponseHeaderTimeout(headerTimeout)).Transport
+}
+
+func externalReadHTTPClient() *http.Client {
+	externalReadClientMu.Lock()
+	defer externalReadClientMu.Unlock()
+	if externalReadClientCached == nil || externalReadClientTimeout != DownloadResponseHeaderTimeout {
+		externalReadClientTimeout = DownloadResponseHeaderTimeout
+		base := externalReadTransport(externalReadClientTimeout)
+		// The credentials wrapper keeps stored credentials working for these
+		// reads. It only adds headers and hands the request to base, so the
+		// validated dial of base stays in place. httpclient leaves a custom
+		// transport alone, which is why the dial check lives in base.
+		externalReadClientCached = httpclient.New(
+			httpclient.WithFollowRedirects(),
+			httpclient.WithExternalOnly(),
+			httpclient.WithEnvironmentProxy(),
+			httpclient.WithTransport(credentials.Transport(base)),
+		)
+	}
+	return externalReadClientCached
 }
 
 func newDownloadRequest(
@@ -689,7 +758,7 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 			}
 			pinned := pinnedImageRef(url, digest.String())
 			if verr := dopts.verifier.VerifyImage(ctx, pinned); verr != nil {
-				return fmt.Errorf("image verification failed for %q: %w", url, verr)
+				return asIntegrity(fmt.Errorf("image verification failed for %q: %w", url, verr))
 			}
 			xlog.Info("Image signature verified", "ref", pinned)
 		}
@@ -733,21 +802,27 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 					xlog.Debug("File already exists and matches the SHA. Skipping download", "file", filePath)
 					return nil
 				}
-				// SHA doesn't match, delete the file and download again
-				err = os.Remove(filePath)
-				if err != nil {
-					return fmt.Errorf("failed to remove existing file %q: %v", filePath, err)
-				}
-				xlog.Debug("Removed file (SHA doesn't match)", "file", filePath)
+				// SHA doesn't match: download again, but keep the old file. It
+				// is replaced by the atomic rename below only after the new
+				// content is complete and verified, so a failed or interrupted
+				// download never leaves the model without weights.
+				xlog.Debug("File exists but SHA doesn't match, downloading a new copy", "file", filePath)
 			} else {
 				// SHA is missing, skip downloading
 				xlog.Debug("File already exists. Skipping download", "file", filePath)
 				return nil
 			}
 		}
-	} else if !os.IsNotExist(err) || !(URI(url).LooksLikeHTTPURL() || uri.hasLocalSource()) {
+	} else if !os.IsNotExist(err) || !(URI(url).LooksLikeHTTPURL() || uri.hasLocalSource() || uri.LooksLikeTorrent()) {
 		// Error occurred while checking file existence
-		return fmt.Errorf("could not fetch %q: local file does not exist (%v) and %q is not a recognized downloadable URL (supported schemes: %s)", filePath, err, url, strings.Join([]string{HTTPPrefix, HTTPSPrefix, LocalPrefix, HuggingFacePrefix, HuggingFacePrefix1, OllamaPrefix, OCIPrefix, OCIFilePrefix, GithubURI2}, ", "))
+		return fmt.Errorf("could not fetch %q: local file does not exist (%v) and %q is not a recognized downloadable URL (supported schemes: %s)", filePath, err, url, strings.Join([]string{HTTPPrefix, HTTPSPrefix, LocalPrefix, HuggingFacePrefix, HuggingFacePrefix1, OllamaPrefix, OCIPrefix, OCIFilePrefix, GithubURI2, MagnetPrefix, PirateFacePrefix, TorrentFileSuffix}, ", "))
+	}
+
+	// Magnet links, pirateface:// shorthands and .torrent sources go through the
+	// BitTorrent engine. It writes the same .partial and renames it only after
+	// the checks pass, so the rest of this function does not apply.
+	if uri.LooksLikeTorrent() {
+		return uri.downloadTorrentFile(ctx, filePath, sha, fileN, total, downloadStatus, dopts, opts)
 	}
 
 	xlog.Info("Downloading", "url", url)
@@ -866,6 +941,10 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 
 		if startPos > 0 && resp.StatusCode != http.StatusPartialContent {
 			_ = resp.Body.Close()
+			// The origin ignored the resume range, so the partial is garbage;
+			// a retry must start clean. Drop the write handle first — Windows
+			// cannot delete a file that is still open (no FILE_SHARE_DELETE).
+			_ = outFile.Close()
 			_ = removePartialFile(tmpFilePath)
 			// The partial has just been discarded, so a further attempt starts
 			// clean and no longer needs the server to honour the range.
@@ -924,6 +1003,13 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 	// after filesystem permissions while the disk was perfectly healthy.
 	tracked := &readErrorRecorder{r: source}
 	_, err = xio.Copy(ctx, io.MultiWriter(outFile, progress), tracked)
+	// Windows cannot rename or remove a file that still has an open handle:
+	// Go opens files without FILE_SHARE_DELETE, so MoveFileEx / DeleteFile fail
+	// with a sharing violation while outFile is live. The copy is the last use
+	// of the handle, so close it before any of the removal/rename paths below —
+	// the error paths (non-206 resume, user cancel, SHA mismatch) remove the
+	// partial too, and POSIX unlink works on open files while Windows does not.
+	_ = outFile.Close()
 	if err != nil {
 		// Detect cancellation via the context (a cause-cancelled read surfaces
 		// the cause, not context.Canceled). Keep the .partial for resume,
@@ -969,7 +1055,7 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 		if calculatedSHA != sha {
 			xlog.Debug("SHA mismatch for file", "file", filePath, "calculated", calculatedSHA, "metadata", sha)
 			_ = removePartialFile(tmpFilePath)
-			return asTransient(fmt.Errorf("SHA mismatch for file %q ( calculated: %s != metadata: %s )", filePath, calculatedSHA, sha))
+			return asTransient(asIntegrity(fmt.Errorf("SHA mismatch for file %q ( calculated: %s != metadata: %s )", filePath, calculatedSHA, sha)))
 		}
 	} else {
 		// Visible at the default log level so missing-digest configs are

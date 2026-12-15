@@ -7,12 +7,14 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/mudler/LocalAI/pkg/diagnostics"
+	grpc "github.com/mudler/LocalAI/pkg/grpc"
 	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
 	"github.com/mudler/LocalAI/pkg/system"
 	"github.com/mudler/LocalAI/pkg/utils"
@@ -83,23 +85,45 @@ type BackendLoadEvent struct {
 	Err        error
 }
 
+type inFlightLoad struct {
+	done  chan struct{}
+	model *Model
+	err   error
+}
+
+// loadWaitCanceledError marks an error returned because the caller's context
+// ended before a local cold load started or while waiting for it to finish.
+// Unwrapping yields the underlying context error so callers still match
+// context.Canceled / context.DeadlineExceeded, while backendLoader can tell a
+// detached caller abort apart from a real backend load failure.
+type loadWaitCanceledError struct {
+	err error
+}
+
+func (e *loadWaitCanceledError) Error() string { return e.err.Error() }
+func (e *loadWaitCanceledError) Unwrap() error { return e.err }
+
 type ModelLoader struct {
 	ModelPath                string
 	mu                       sync.Mutex
 	store                    ModelStore
-	loading                  map[string]chan struct{} // tracks models currently being loaded
+	loading                  map[string]*inFlightLoad // tracks models currently being loaded
 	operations               *modelOperationLocks
 	wd                       *WatchDog
+	usage                    UsageRecorder
 	externalBackends         map[string]string
 	lruEvictionMaxRetries    int           // Maximum number of retries when waiting for busy models
 	lruEvictionRetryInterval time.Duration // Interval between retries when waiting for busy models
-	onUnloadHooks            []ModelUnloadHook
-	loadObserver             func(BackendLoadEvent)
-	loadLifecycleObserver    func(BackendLoadEvent) (func(BackendLoadEvent), error)
-	remoteUnloader           RemoteModelUnloader
-	modelRouter              ModelRouter // distributed mode: route to remote node
-	backendLogs              *BackendLogStore
-	backendLoggingEnabled    atomic.Bool
+	// modelSwapDisabled stops the loader from unloading a model to make
+	// room for another. Stored negated so the zero value keeps swap on.
+	modelSwapDisabled     bool
+	onUnloadHooks         []ModelUnloadHook
+	loadObserver          func(BackendLoadEvent)
+	loadLifecycleObserver func(BackendLoadEvent) (func(BackendLoadEvent), error)
+	remoteUnloader        RemoteModelUnloader
+	modelRouter           ModelRouter // distributed mode: route to remote node
+	backendLogs           *BackendLogStore
+	backendLoggingEnabled atomic.Bool
 	// stoppingProcs marks backend processes that LocalAI is stopping on
 	// purpose (model unload / graceful shutdown), keyed by the
 	// *process.Process pointer. The exit-watcher goroutine in startProcess
@@ -117,6 +141,16 @@ type ModelLoader struct {
 	loadFailures            map[string]*loadFailureState
 	loadFailureBaseCooldown time.Duration // first cooldown after a failure
 	loadFailureMaxCooldown  time.Duration // cap for the exponential backoff
+	// blockedLoads are the models whose loads are refused while their files
+	// change (a model upgrade). Guarded by mu.
+	blockedLoads map[string]bool
+	// backendEnv gives environment entries that the node sets on every
+	// backend process it starts (see SetBackendEnv). Guarded by mu.
+	backendEnv func() map[string]string
+
+	// hiddenOutput hides the backend output of zero-retention requests
+	// (see HideBackendOutput).
+	hiddenOutput hiddenOutput
 }
 
 // loadFailureState tracks consecutive load failures for a single modelID and
@@ -127,6 +161,9 @@ type loadFailureState struct {
 	// backendMissing records that the last failure was a backend that is not
 	// installed, so a caller can tell the user to install it instead of waiting.
 	backendMissing bool
+	// outdatedBackend names the backend that refused the model because it is
+	// too old for it, so a caller can tell the user to update that backend.
+	outdatedBackend string
 }
 
 // LoadFailedHeader is set on an HTTP answer that refuses a request because the
@@ -145,6 +182,10 @@ const UpstreamStatusHeader = "X-Localai-Upstream-Status"
 const (
 	LoadCauseHeader         = "X-Localai-Model-Load-Cause"
 	LoadCauseBackendMissing = "backend-missing"
+	// LoadCauseBackendOutdated says the backend is too old for the model. The
+	// name of the backend is in LoadBackendHeader.
+	LoadCauseBackendOutdated = "backend-outdated"
+	LoadBackendHeader        = "X-Localai-Model-Load-Backend"
 )
 
 // ModelLoadCooldownError is returned when a model load is skipped because a
@@ -157,11 +198,78 @@ type ModelLoadCooldownError struct {
 	// BackendMissing is true when the failure that armed the cooldown was a
 	// backend that is not installed.
 	BackendMissing bool
+	// OutdatedBackend is the backend that was too old for the model, when
+	// that was the failure that armed the cooldown.
+	OutdatedBackend string
 }
 
 func (e *ModelLoadCooldownError) Error() string {
 	return fmt.Sprintf("model %q load is in cooldown after a recent failure; retry after %s",
 		e.ModelID, e.RetryAfter.Round(time.Second))
+}
+
+// ErrModelSwapDisabled is the sentinel of ModelSwapDisabledError, for
+// errors.Is checks.
+var ErrModelSwapDisabled = errors.New("model swap is disabled and no room is free")
+
+// ModelSwapDisabledError is returned when a load needs another model unloaded
+// (the active model limit is reached or a concurrency group is held) and
+// model swap is off. The HTTP layer maps it to 503 with a Retry-After header:
+// room may free up when a model goes idle and the watchdog unloads it.
+type ModelSwapDisabledError struct {
+	ModelID    string
+	RetryAfter time.Duration
+}
+
+func (e *ModelSwapDisabledError) Error() string {
+	return fmt.Sprintf("cannot load model %q: %s; retry after %s",
+		e.ModelID, ErrModelSwapDisabled, e.RetryAfter.Round(time.Second))
+}
+
+func (e *ModelSwapDisabledError) Is(target error) bool { return target == ErrModelSwapDisabled }
+
+// RetryLater marks the refusal as a wait, not a fault of the request.
+func (e *ModelSwapDisabledError) RetryLater() bool { return true }
+
+// ModelLoadsBlockedError is returned when a load is refused because the
+// model's files are being replaced (a model upgrade). The HTTP layer maps it
+// to 503 with a Retry-After header.
+type ModelLoadsBlockedError struct {
+	ModelID string
+}
+
+func (e *ModelLoadsBlockedError) Error() string {
+	return fmt.Sprintf("model %q is being upgraded and cannot be loaded now; retry shortly", e.ModelID)
+}
+
+// BlockLoads refuses every new load of modelID until UnblockLoads. A model
+// upgrade blocks the loads between stopping the model and switching its
+// files: a load in that window would start the old version, and the load
+// check of the upgrade would then find it running. It does not stop a model
+// that runs; the caller does.
+//
+// A load that passed the check before the flag was set still runs and would
+// register the old version after the caller stopped it. BlockLoads therefore
+// waits for the loads in flight to end: every load holds the shared
+// operation lock of its model, and taking and releasing the exclusive lock
+// returns only when they are gone.
+func (ml *ModelLoader) BlockLoads(modelID string) {
+	ml.mu.Lock()
+	if ml.blockedLoads == nil {
+		ml.blockedLoads = map[string]bool{}
+	}
+	ml.blockedLoads[modelID] = true
+	ml.mu.Unlock()
+
+	ml.operations.acquire(modelID, true)()
+}
+
+// UnblockLoads ends BlockLoads. It does nothing for a model that is not
+// blocked.
+func (ml *ModelLoader) UnblockLoads(modelID string) {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	delete(ml.blockedLoads, modelID)
 }
 
 // NewModelLoader creates a new ModelLoader instance.
@@ -170,7 +278,7 @@ func NewModelLoader(system *system.SystemState) *ModelLoader {
 	nml := &ModelLoader{
 		ModelPath:                system.Model.ModelsPath,
 		store:                    NewInMemoryModelStore(),
-		loading:                  make(map[string]chan struct{}),
+		loading:                  make(map[string]*inFlightLoad),
 		operations:               newModelOperationLocks(),
 		externalBackends:         make(map[string]string),
 		lruEvictionMaxRetries:    30,              // Default: 30 retries
@@ -205,15 +313,15 @@ func (ml *ModelLoader) SetLoadFailureCooldown(base, max time.Duration) {
 
 // cooldownRemaining returns how long the modelID's load cooldown still has to
 // run, or 0 if there is none. Callers must hold ml.mu.
-func (ml *ModelLoader) cooldownRemaining(modelID string) (time.Duration, bool) {
+func (ml *ModelLoader) cooldownRemaining(modelID string) (time.Duration, bool, string) {
 	st := ml.loadFailures[modelID]
 	if st == nil {
-		return 0, false
+		return 0, false, ""
 	}
 	if remaining := time.Until(st.cooldownUntil); remaining > 0 {
-		return remaining, st.backendMissing
+		return remaining, st.backendMissing, st.outdatedBackend
 	}
-	return 0, false
+	return 0, false, ""
 }
 
 // recordLoadFailure grows the modelID's consecutive-failure count and arms the
@@ -231,6 +339,7 @@ func (ml *ModelLoader) recordLoadFailure(modelID string, cause error) {
 	}
 	st.consecutive++
 	st.backendMissing = errors.Is(cause, ErrBackendNotFound)
+	st.outdatedBackend = OutdatedBackendOf(cause)
 	// base * 2^(consecutive-1), clamped. Cap the shift to avoid overflowing
 	// the Duration; anything past the cap collapses to loadFailureMaxCooldown.
 	shift := st.consecutive - 1
@@ -257,11 +366,58 @@ func (ml *ModelLoader) GetLoadingCount() int {
 	return len(ml.loading)
 }
 
+// LoadingModelIDs returns the IDs of the models that are being loaded now.
+func (ml *ModelLoader) LoadingModelIDs() []string {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	ids := make([]string, 0, len(ml.loading))
+	for id := range ml.loading {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 // OnModelUnload registers a hook that is called when a model is unloaded.
 func (ml *ModelLoader) OnModelUnload(hook ModelUnloadHook) {
 	ml.mu.Lock()
 	defer ml.mu.Unlock()
 	ml.onUnloadHooks = append(ml.onUnloadHooks, hook)
+}
+
+// UsageRecorder remembers which models are used, so that something can later
+// tell which ones have not been used for a long time. The loader is the one
+// place every request passes through to reach a model, so it calls Touch there.
+// Touch must not block.
+type UsageRecorder interface {
+	Touch(modelName string)
+	Forget(modelName string)
+}
+
+// SetUsageRecorder sets the recorder that Load updates on every call.
+func (ml *ModelLoader) SetUsageRecorder(r UsageRecorder) {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	ml.usage = r
+}
+
+// ForgetModelUsage drops the usage record of modelName, if a recorder is set.
+// Call it when the model is deleted.
+func (ml *ModelLoader) ForgetModelUsage(modelName string) {
+	ml.mu.Lock()
+	r := ml.usage
+	ml.mu.Unlock()
+	if r != nil {
+		r.Forget(modelName)
+	}
+}
+
+func (ml *ModelLoader) touchModelUsage(modelName string) {
+	ml.mu.Lock()
+	r := ml.usage
+	ml.mu.Unlock()
+	if r != nil {
+		r.Touch(modelName)
+	}
 }
 
 func (ml *ModelLoader) SetWatchDog(wd *WatchDog) {
@@ -339,12 +495,76 @@ func (ml *ModelLoader) BackendLogs() *BackendLogStore {
 	return ml.backendLogs
 }
 
+// SetBackendEnv sets a function that gives environment entries for every
+// backend process this loader starts, read at each start so a runtime setting
+// applies to the next start. A key with an empty value is removed from the
+// environment the process inherits, so the node decides it alone. The entries
+// win over the environment of the model configuration.
+func (ml *ModelLoader) SetBackendEnv(fn func() map[string]string) {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	ml.backendEnv = fn
+}
+
+func (ml *ModelLoader) nodeBackendEnv() map[string]string {
+	ml.mu.Lock()
+	fn := ml.backendEnv
+	ml.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+// withNodeEnv applies the node entries to env: every inherited or earlier
+// entry of a node key is dropped, and the keys with a value are appended.
+func withNodeEnv(env []string, node map[string]string) []string {
+	if len(node) == 0 {
+		return env
+	}
+	out := make([]string, 0, len(env)+len(node))
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, ok := node[key]; ok {
+			continue
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(node))
+	for k := range node {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if v := node[k]; v != "" {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
+}
+
 func (ml *ModelLoader) SetBackendLoggingEnabled(enabled bool) {
 	ml.backendLoggingEnabled.Store(enabled)
 }
 
 func (ml *ModelLoader) BackendLoggingEnabled() bool {
 	return ml.backendLoggingEnabled.Load()
+}
+
+// SetModelSwap turns model swap on or off. With swap off, a load that needs
+// room waits for the LRU retry window and then fails with a
+// ModelSwapDisabledError; no other model is unloaded for it.
+func (ml *ModelLoader) SetModelSwap(enabled bool) {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	ml.modelSwapDisabled = !enabled
+}
+
+// ModelSwapEnabled reports whether a load may unload other models.
+func (ml *ModelLoader) ModelSwapEnabled() bool {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	return !ml.modelSwapDisabled
 }
 
 // SetLRUEvictionRetrySettings updates the LRU eviction retry settings
@@ -504,22 +724,45 @@ func (ml *ModelLoader) LoadModel(modelID, modelName string, loader func(string, 
 }
 
 func (ml *ModelLoader) LoadModelWithFile(modelID, modelName, modelFileName string, loader func(string, string, string) (*Model, error)) (*Model, error) {
+	return ml.loadModelWithFileContext(context.Background(), modelID, modelName, modelFileName, loader)
+}
+
+func (ml *ModelLoader) loadModelWithFileContext(ctx context.Context, modelID, modelName, modelFileName string, loader func(string, string, string) (*Model, error)) (*Model, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if modelFileName == "" {
 		modelFileName = modelName
 	}
-	release := ml.operations.acquire(modelID, false)
-	defer release()
-	return ml.loadModel(modelID, modelName, modelFileName, loader, true)
+	release, err := ml.operations.acquireContext(ctx, modelID, false)
+	if err != nil {
+		return nil, &loadWaitCanceledError{err: err}
+	}
+	return ml.loadModel(ctx, modelID, modelName, modelFileName, loader, true, release)
 }
 
 // loadModel is the implementation behind LoadModelWithFile. checkCooldown gates fresh,
 // independent load triggers behind the per-model failure cooldown; it is set to
 // false for the coalesced retry of an in-flight burst (a follower whose leader
 // just failed), which is not a new trigger and should still get its one retry.
-func (ml *ModelLoader) loadModel(modelID, modelName, modelFileName string, loader func(string, string, string) (*Model, error), checkCooldown bool) (*Model, error) {
+//
+// release is the shared per-model operation lock acquired by the caller; loadModel
+// owns it and releases it unless it transfers ownership to a detached local load
+// goroutine or a recursive follower retry.
+func (ml *ModelLoader) loadModel(ctx context.Context, modelID, modelName, modelFileName string, loader func(string, string, string) (*Model, error), checkCooldown bool, release func()) (*Model, error) {
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
+
 	ml.mu.Lock()
 	distributed := ml.modelRouter != nil
+	blocked := ml.blockedLoads[modelID]
 	ml.mu.Unlock()
+	if blocked {
+		return nil, &ModelLoadsBlockedError{ModelID: modelID}
+	}
 
 	if distributed {
 		// Distributed mode: SmartRouter must run per inference request so
@@ -583,19 +826,24 @@ func (ml *ModelLoader) loadModel(modelID, modelName, modelFileName string, loade
 	// on every request. The coalesced follower-retry below passes
 	// checkCooldown=false so an in-flight burst still gets its one retry.
 	if checkCooldown {
-		if retryAfter, backendMissing := ml.cooldownRemaining(modelID); retryAfter > 0 {
+		if retryAfter, backendMissing, outdated := ml.cooldownRemaining(modelID); retryAfter > 0 {
 			ml.mu.Unlock()
 			xlog.Debug("Model load in cooldown after a recent failure", "modelID", modelID, "retryAfter", retryAfter)
-			return nil, &ModelLoadCooldownError{ModelID: modelID, RetryAfter: retryAfter, BackendMissing: backendMissing}
+			return nil, &ModelLoadCooldownError{ModelID: modelID, RetryAfter: retryAfter, BackendMissing: backendMissing, OutdatedBackend: outdated}
 		}
 	}
 
 	// Check if another goroutine is already loading this model
-	if loadingChan, isLoading := ml.loading[modelID]; isLoading {
+	if flight, isLoading := ml.loading[modelID]; isLoading {
 		ml.mu.Unlock()
-		// Wait for the other goroutine to finish loading
+		// Wait for the other goroutine to finish loading, or return early if
+		// this caller's context is canceled without disturbing the load.
 		xlog.Debug("Waiting for model to be loaded by another request", "modelID", modelID)
-		<-loadingChan
+		select {
+		case <-flight.done:
+		case <-ctx.Done():
+			return nil, &loadWaitCanceledError{err: ctx.Err()}
+		}
 		// Now check if the model is loaded
 		model := ml.checkIsLoaded(modelID)
 		if model != nil {
@@ -603,45 +851,70 @@ func (ml *ModelLoader) loadModel(modelID, modelName, modelFileName string, loade
 		}
 		// If still not loaded, the other goroutine failed. Retry once as part of
 		// this burst, bypassing the cooldown gate (we are not a new trigger).
-		return ml.loadModel(modelID, modelName, modelFileName, loader, false)
+		retryRelease := release
+		release = nil
+		return ml.loadModel(ctx, modelID, modelName, modelFileName, loader, false, retryRelease)
 	}
 
-	// Mark this model as loading (create a channel that will be closed when done)
-	loadingChan := make(chan struct{})
-	ml.loading[modelID] = loadingChan
+	// Don't spawn a new cold load for a request whose context has already ended.
+	if err := ctx.Err(); err != nil {
+		ml.mu.Unlock()
+		return nil, &loadWaitCanceledError{err: err}
+	}
+
+	// Mark this model as loading and hand ownership of the per-model shared
+	// operation lock to the background goroutine so ShutdownModel / BlockLoads
+	// still wait for the load even if the initiating client disconnects.
+	flight := &inFlightLoad{done: make(chan struct{})}
+	ml.loading[modelID] = flight
+	bgRelease := release
+	release = nil
 	ml.mu.Unlock()
 
-	// Ensure we clean up the loading state when done
-	defer func() {
-		ml.mu.Lock()
-		delete(ml.loading, modelID)
-		close(loadingChan)
-		ml.mu.Unlock()
-	}()
-
-	// Load the model (this can take a long time, no lock held)
 	modelFile := filepath.Join(ml.ModelPath, modelFileName)
 	xlog.Debug("Loading model in memory from file", "file", modelFile)
 
-	model, err := loader(modelID, modelName, modelFile)
-	if err != nil {
-		ml.recordLoadFailure(modelID, err)
-		// %w keeps the cause (a missing backend) visible to errors.Is.
-		return nil, fmt.Errorf("failed to load model with internal loader: %w", err)
+	go func() {
+		// Cleanup order (LIFO): remove from loading map, release the per-model
+		// operation lock so ShutdownModel/BlockLoads observe the finished store
+		// state, and finally close flight.done to wake waiting callers.
+		defer close(flight.done)
+		defer bgRelease()
+		defer func() {
+			ml.mu.Lock()
+			delete(ml.loading, modelID)
+			ml.mu.Unlock()
+		}()
+
+		model, err := loader(modelID, modelName, modelFile)
+		if err != nil {
+			ml.recordLoadFailure(modelID, err)
+			// %w keeps the cause (a missing backend) visible to errors.Is.
+			flight.err = fmt.Errorf("failed to load model with internal loader: %w", err)
+			return
+		}
+
+		if model == nil {
+			ml.recordLoadFailure(modelID, nil)
+			flight.err = fmt.Errorf("loader didn't return a model")
+			return
+		}
+
+		// Add to models map and reset any prior failure cooldown for this model.
+		ml.mu.Lock()
+		ml.clearLoadFailure(modelID)
+		ml.store.Set(modelID, model)
+		ml.mu.Unlock()
+
+		flight.model = model
+	}()
+
+	select {
+	case <-flight.done:
+		return flight.model, flight.err
+	case <-ctx.Done():
+		return nil, &loadWaitCanceledError{err: ctx.Err()}
 	}
-
-	if model == nil {
-		ml.recordLoadFailure(modelID, nil)
-		return nil, fmt.Errorf("loader didn't return a model")
-	}
-
-	// Add to models map and reset any prior failure cooldown for this model.
-	ml.mu.Lock()
-	ml.clearLoadFailure(modelID)
-	ml.store.Set(modelID, model)
-	ml.mu.Unlock()
-
-	return model, nil
 }
 
 func (ml *ModelLoader) ShutdownModel(modelName string) error {
@@ -683,6 +956,15 @@ func (ml *ModelLoader) ShutdownModelAtAddress(modelName, address string, force b
 	if !ok || m.address != address {
 		return nil
 	}
+	if ml.isRemoteStub(m) {
+		// In distributed mode this frontend's watchdog owns only the
+		// backends it started. A remote replica is unloaded by the cluster
+		// (router eviction, reconciler sweeps); unloading it from here
+		// would stop the model on every node that holds it.
+		xlog.Debug("Watchdog eviction of a remote replica: dropping the local stub only", "model", modelName, "address", address)
+		ml.evictRemoteStub(modelName)
+		return nil
+	}
 	err = ml.deleteProcess(ctx, modelName, force)
 	if errors.Is(err, ErrModelBusy) && !force && forceBackendShutdown {
 		forceCtx, forceCancel := context.WithTimeout(context.Background(), forcedShutdownTimeout)
@@ -720,6 +1002,53 @@ func (ml *ModelLoader) shutdownModel(ctx context.Context, modelName string, forc
 	return ml.deleteProcess(ctx, modelName, force)
 }
 
+// isRemoteStub reports whether m is the local stub of a replica that runs on
+// a worker node: distributed mode, and no process of this frontend.
+func (ml *ModelLoader) isRemoteStub(m *Model) bool {
+	return ml.isDistributed() && m != nil && m.Process() == nil
+}
+
+// isDistributed reports whether loads are routed to worker nodes.
+func (ml *ModelLoader) isDistributed() bool {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+	return ml.modelRouter != nil
+}
+
+// trackAddressBackend registers a backend reached by address with the
+// watchdog, so LRU and group eviction see it loaded. In distributed mode an
+// address-only backend is a remote replica, which the frontend's watchdog
+// leaves to the cluster.
+func (ml *ModelLoader) trackAddressBackend(modelID, address string) {
+	if ml.wd == nil || ml.isDistributed() {
+		return
+	}
+	ml.wd.AddAddressModelMap(address, modelID)
+}
+
+// evictRemoteStub drops the local stub of a remote model without telling any
+// worker to stop it. A model can run as several replicas, and a connection
+// error says only that the replica this stub points at is unreachable. Stopping
+// the model cluster-wide (ShutdownModel) would also kill the healthy replicas
+// and their in-flight requests. The next request re-routes through the
+// router, whose health probe removes the registry row of a replica that is
+// really gone.
+func (ml *ModelLoader) evictRemoteStub(modelName string) {
+	ml.mu.Lock()
+	store := ml.store
+	wd := ml.wd
+	ml.mu.Unlock()
+
+	m, ok := store.Get(modelName)
+	if !ok {
+		return
+	}
+	store.Delete(modelName)
+	if wd != nil {
+		wd.Untrack(m.address)
+	}
+}
+
 // isResident reports whether the model store already holds an entry for
 // modelID. Unlike checkIsLoaded it never probes the backend and never evicts,
 // so it is safe to call on a per-request hot path: it answers "have we been
@@ -744,6 +1073,7 @@ func (ml *ModelLoader) checkIsLoaded(s string) *Model {
 	ml.mu.Lock()
 	store := ml.store
 	wd := ml.wd
+	remoteUnloader := ml.remoteUnloader
 	ml.mu.Unlock()
 
 	m, ok := store.Get(s)
@@ -781,9 +1111,22 @@ func (ml *ModelLoader) checkIsLoaded(s string) *Model {
 		if process == nil {
 			// Remote/distributed model — no local process to check.
 			// Only evict on definitive connection errors (node is down).
-			// Timeouts may mean the node is busy, so keep the model cached.
+			// Timeouts may mean the node is busy, so keep the model cached. So
+			// does a dial that failed in the transport: it says nothing about
+			// the backend.
+			if transportErr := grpc.TransportFailureOf(client); transportErr != nil {
+				xlog.Warn("Remote model health check failed in the transport, keeping cached", "model", s, "error", transportErr)
+				return m
+			}
 			if isConnectionError(err) {
 				xlog.Warn("Remote model unreachable (connection error), removing from cache", "model", s, "error", err)
+				if remoteUnloader != nil {
+					// The stub points at one replica. deleteProcess would
+					// stop the model on every node and take the healthy
+					// replicas down with this one.
+					ml.evictRemoteStub(s)
+					return nil
+				}
 				if delErr := ml.deleteProcess(cTimeout, s, false); delErr != nil {
 					xlog.Error("error cleaning up remote model", "error", delErr, "model", s)
 				}
@@ -792,7 +1135,7 @@ func (ml *ModelLoader) checkIsLoaded(s string) *Model {
 			xlog.Warn("Remote model health check failed (possible timeout), keeping cached", "model", s, "error", err)
 			return m
 		}
-		if !process.IsAlive() {
+		if !ProcessAlive(process) {
 			xlog.Debug("GRPC Process is not responding", "model", s)
 			// stop and delete the process, this forces to re-load the model and re-create again the service
 			err := ml.deleteProcess(cTimeout, s, true)

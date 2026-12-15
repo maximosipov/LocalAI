@@ -1,21 +1,32 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { chatsApi, chatLoopsApi } from '../utils/api'
-import { eventPayload, retryDelay } from '../utils/streamRetry'
-import { emptyLive, toolStart, toolEnd, cardResult, cardFromMessages, liveCardWanted, consentAsk } from '../utils/chatLive'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { chatsApi, chatLoopsApi, chatProjectsApi } from '../utils/api'
+import { eventPayload, retryDelay, resumeUrl } from '../utils/streamRetry'
+import { emptyLive, liveSteps, foldMs, reasoningDelta, textDelta, toolStart, toolProgress, toolEnd, cardResult, cardFromMessages, liveCardWanted, consentAsk } from '../utils/chatLive'
 import { notifyTurnEnd } from './useWorkspaceFeed'
 import { pushUsage } from '../utils/chatFoot'
+import { inferenceCall } from '../utils/inferenceCall'
+import { savedFailure } from '../utils/chatFailure'
+import { newOptimistic, adoptedSeq } from '../utils/optimisticSend'
+import { emitSound } from '../utils/soundBus'
+import { rememberIncognitoChat, setIncognitoMarker } from '../utils/incognito'
+import { createTokenBuffer } from '../utils/tokenBuffer'
+import { PROPOSAL_SETTLED } from '../utils/proposalSettled'
 
 // Every event kind the server sends. EventSource needs one listener per name.
 const EVENT_KINDS = [
-  'turn_start', 'text', 'reasoning', 'tool_start', 'tool_end', 'checkpoint',
+  'turn_start', 'text', 'reasoning', 'tool_start', 'tool_progress', 'tool_end', 'checkpoint',
   'turn_end', 'error', 'pending_delivered', 'sub_agent_started', 'sub_agent_done', 'compacted',
   'usage', 'trigger_proposed', 'files', 'host_exec_consent', 'egress_consent', 'egress_card',
-  'paused', 'loops', 'cleared', 'goal',
+  'inference_started', 'inference_routed', 'inference_finished',
+  'paused', 'loops', 'cleared', 'goal', 'dock', 'posted', 'resync',
 ]
 
+// How long a message that was not sent takes to leave (the fade in chat.css).
+const RETRACT_MS = 240
 const RECONNECT_MS = 1000 // first wait; it doubles up to 30 s
 const SETTLE_READS = 8
 const SETTLE_MS = 250
+const LOST_AFTER_MS = 2000 // a stream down this long shows as reconnecting
 
 // State of the chats the server keeps: the list, one open chat with its
 // transcript and waiting messages, and the live events of a running turn.
@@ -38,12 +49,25 @@ export function useServerChat({ seed = null } = {}) {
   // Unknown until the list answers; only an explicit false shows the notice.
   const [persistent, setPersistent] = useState(true)
   const [imageModel, setImageModel] = useState('')
+  // The server's incognito setting ({ policy, max_level }), null until the
+  // list answers or when the server does not say.
+  const [incognitoSetting, setIncognitoSetting] = useState(null)
   const [files, setFiles] = useState({ on: true, reason: '' })
+  // The chat this page created and the last turn it saw start ({ chat, turn }):
+  // what the preview pane counts as new does not depend on when the page reads
+  // the chat (see useChatPreviewPane).
+  const [madeHere, setMadeHere] = useState(null)
+  const [startedTurn, setStartedTurn] = useState(null)
   const [activeId, setActiveId] = useState(() => seed?.id ?? null)
   const [detail, setDetail] = useState(() => seed?.detail ?? null)
   const [messages, setMessages] = useState([])
+  // The message being sent, drawn before the server has it (utils/optimisticSend.js).
+  const [sending, setSending] = useState(null)
   const [live, setLive] = useState(emptyLive)
+  const liveRef = useRef(live)
+  liveRef.current = live
   const [notes, setNotes] = useState([])
+  const [inference, setInference] = useState(null)
   // What the last model request used ({ used, limit, completion,
   // tokens_per_second }). The server does not keep it: a reload has none until
   // the next request.
@@ -74,12 +98,29 @@ export function useServerChat({ seed = null } = {}) {
   const [pausedSteps, setPausedSteps] = useState(0)
 
   const sourceRef = useRef(null)
+  const sendingRef = useRef(null)
+  const messagesRef = useRef([])
+  messagesRef.current = messages
   const reconnectRef = useRef(null)
+  // True while the event stream has been down for more than a moment. A short
+  // break (the browser reconnects at once) does not show.
+  const [reconnecting, setReconnecting] = useState(false)
+  const lostRef = useRef(null)
   const activeRef = useRef(seed?.id ?? null)
   const seedRef = useRef(seed)
   // Whether the last read of the open chat said a turn runs.
   const runningRef = useRef(false)
   const attemptRef = useRef(0)
+  // The id of the last event of the open chat's stream, {chat, id}: a reconnect asks for what follows it.
+  const lastEventRef = useRef(null)
+  // SSE handlers can run back to back before React renders. Make terminal
+  // guards and the footer read the same accepted run, even during replay.
+  const inferenceRef = useRef(null)
+  const track = useCallback((kind, payload) => {
+    const next = inferenceCall(inferenceRef.current, kind, payload)
+    inferenceRef.current = next
+    setInference(next)
+  }, [])
   // Counts the turns started, so that the end of one turn does not clear the
   // live view of the next.
   const epochRef = useRef(0)
@@ -106,6 +147,35 @@ export function useServerChat({ seed = null } = {}) {
   // starts again.
   const newRequest = () => { const p = paceRef.current; p.reqAt = 0; p.lastAt = 0; p.reqChunks = 0 }
 
+  // A token per setLive copies the whole answer and redraws the chat a token at
+  // a time. The buffer collects the pieces and hands them over at most once a
+  // frame, so the cost follows what the screen can paint.
+  //
+  // The instance lives in a ref, not in a memo: React may drop a memo cache and
+  // build a second buffer, losing whatever the first still held. It is created
+  // once, on the first render.
+  //
+  // The phase is the kind of the last piece pushed: a flush runs a frame later,
+  // so the handler sets it and the flush reads it.
+  const phaseRef = useRef('')
+  const bufferRef = useRef(null)
+  if (bufferRef.current === null) {
+    bufferRef.current = createTokenBuffer({
+      onFlush: (delta) => {
+        const phase = phaseRef.current
+        setLive(l => {
+          let next = l
+          if (delta.reasoning) next = reasoningDelta(next, delta.reasoning)
+          if (delta.text) next = textDelta(next, delta.text)
+          next = { ...next }
+          if (phase) next.phase = phase
+          return next
+        })
+      },
+    })
+  }
+  const buffer = bufferRef.current
+
   const refreshList = useCallback(async () => {
     try {
       // Sub-agent runs belong to their parent; the list shows chats only. The
@@ -127,6 +197,7 @@ export function useServerChat({ seed = null } = {}) {
       setPersistent(data.persistent !== false)
       setFiles({ on: data.files !== false, reason: data.files_reason || '' })
       setImageModel(data.image_model || '')
+      setIncognitoSetting(data.incognito || null)
     } catch (e) {
       setError(e.message)
     }
@@ -137,24 +208,48 @@ export function useServerChat({ seed = null } = {}) {
   // With endEpoch (the epoch of a turn that ended) the live view is dropped in
   // the same step as the transcript is replaced, unless a newer turn has started.
   const refreshChat = useCallback(async (id, endEpoch) => {
+    const readEpoch = endEpoch ?? epochRef.current
     const endLive = () => {
       if (endEpoch !== undefined && endEpoch === epochRef.current) setLive(emptyLive())
     }
     try {
       const [d, m] = await Promise.all([chatsApi.get(id), chatsApi.messages(id)])
-      if (activeRef.current !== id) return 'stale'
+      if (activeRef.current !== id || readEpoch !== epochRef.current) return 'stale'
       setDetail(d)
+      if (!d?.running && ['failed', 'interrupted', 'stopped'].includes(d?.last_turn)) {
+        track('stop')
+      }
       runningRef.current = Boolean(d?.running)
-      setMessages(m.messages || [])
+      // The answer that takes over a live turn that was folded does not rise in
+      // again: it is the same place on the page.
+      const list = m.messages || []
+      const last = list.length - 1
+      const handOver = endEpoch !== undefined && liveRef.current.ended && list[last]?.role === 'assistant'
+      // The server does not keep which calls failed, so the page carries the
+      // count from the live turn to the line of the record, for this view.
+      const failedCalls = handOver ? liveRef.current.tools.filter(x => x.state === 'failed').length : 0
+      setMessages(handOver ? list.map((x, i) => (i === last ? { ...x, settled: true, failedCalls } : x)) : list)
       endLive()
       return 'ok'
     } catch (e) {
-      if (activeRef.current !== id) return 'stale'
+      if (activeRef.current !== id || readEpoch !== epochRef.current) return 'stale'
       setError(e.message)
       endLive()
       return e?.status === 404 ? 'gone' : 'error'
     }
-  }, [setError])
+  }, [setError, track])
+
+  // A change the chat left waiting was decided in the approval frame: the
+  // server noted it in the chat, so the transcript is read again (not during a
+  // turn, whose own end reads it).
+  useEffect(() => {
+    const on = () => {
+      const id = activeRef.current
+      if (id && !runningRef.current) refreshChat(id)
+    }
+    globalThis.addEventListener?.(PROPOSAL_SETTLED, on)
+    return () => globalThis.removeEventListener?.(PROPOSAL_SETTLED, on)
+  }, [refreshChat])
 
   const refreshDetail = useCallback(async (id) => {
     try {
@@ -166,22 +261,50 @@ export function useServerChat({ seed = null } = {}) {
   }, [setError])
 
   const closeStream = useCallback(() => {
+    // Pieces still pending belong to the stream being closed: drop them, a new
+    // stream reads the transcript from its own place.
+    buffer.cancel()
     clearTimeout(reconnectRef.current)
     reconnectRef.current = null
     if (sourceRef.current) {
       sourceRef.current.close()
       sourceRef.current = null
     }
-  }, [])
+  }, [buffer])
 
-  const connect = useCallback((id) => {
+  const connect = useCallback((id, resume = false) => {
     closeStream()
-    const source = new EventSource(chatsApi.eventsUrl(id))
+    if (!resume) {
+      lastEventRef.current = null
+      track('resync')
+    }
+    const source = new EventSource(resumeUrl(chatsApi.eventsUrl(id), lastEventRef.current, id))
     sourceRef.current = source
 
+    // A turn that failed says so once: the error, not the end of the turn, sounds.
+    let turnFailed = false
     const on = {
-      turn_start: () => {
+      inference_started: e => {
+        // A subscriber may join after turn_start.
+        const previous = inferenceRef.current?.run
+        track('inference_started', e)
+        if (inferenceRef.current?.run !== previous) {
+          // Supersede any transcript read still settling the previous run.
+          epochRef.current++
+          setDetail(d => (d ? { ...d, running: true } : d))
+          refreshChat(id)
+        }
+      },
+      inference_routed: e => track('inference_routed', e),
+      inference_finished: e => track('inference_finished', e),
+      turn_start: (e, eventId) => {
+        // Stamped SSE ids are <run>.<sequence>.
+        track('turn_start', { run_id: e.run_id || eventId?.match(/^(.+)\.\d+$/)?.[1] })
+        turnFailed = false
+        // A new turn: whatever the last one still had pending is not this one's.
+        buffer.cancel()
         epochRef.current++
+        if (e.turn) setStartedTurn({ chat: id, turn: e.turn })
         setError('')
         paceRef.current = { turnAt: Date.now(), firstAt: 0, reqAt: 0, lastAt: 0, reqChunks: 0 }
         setFirstTokenMs(null)
@@ -190,10 +313,17 @@ export function useServerChat({ seed = null } = {}) {
         setDetail(d => (d ? { ...d, running: true } : d))
         refreshChat(id)
       },
-      text: (e) => { piece(); setLive(l => ({ ...l, text: l.text + (e.text || ''), phase: 'text' })) },
-      reasoning: (e) => { piece(); setLive(l => ({ ...l, reasoning: l.reasoning + (e.text || ''), phase: 'reasoning' })) },
-      tool_start: (e) => { newRequest(); setLive(l => ({ ...toolStart(l, e.tool), phase: 'tool' })) },
+      // The buffer keeps one text and one reasoning, not their order. Reasoning
+      // after text closes a round (reasoningDelta), so a change of kind hands
+      // over what came before it first.
+      text: (e) => { piece(); if (phaseRef.current !== 'text') buffer.flush(); phaseRef.current = 'text'; buffer.push('text', e.text || '') },
+      reasoning: (e) => { piece(); if (phaseRef.current !== 'reasoning') buffer.flush(); phaseRef.current = 'reasoning'; buffer.push('reasoning', e.text || '') },
+      // Every handler that changes the shape of the live turn flushes first, so
+      // the words that came before it are not drawn after it.
+      tool_start: (e) => { buffer.flush(); newRequest(); setLive(l => ({ ...toolStart(l, e.tool), phase: 'tool' })) },
+      tool_progress: (e) => setLive(l => toolProgress(l, e.tool)),
       tool_end: (e) => {
+        buffer.flush()
         setLive(l => ({ ...toolEnd(l, e.tool), phase: 'after-tool' }))
         // The call ended, so a card kept with the chat is answered.
         setDetail(d => (d?.host_consent ? { ...d, host_consent: undefined } : d))
@@ -206,6 +336,8 @@ export function useServerChat({ seed = null } = {}) {
           .then((card) => { if (activeRef.current === id) setLive(l => cardResult(l, seq, card)) })
       },
       pending_delivered: () => refreshChat(id),
+      // The server cannot give the events that were missed: read the record.
+      resync: () => { track('resync'); refreshChat(id) },
       // A compaction during a turn is the chat's own and shows as a note; one
       // the person asked for (/compact) runs with no turn and is a line of the
       // transcript. Either way the meter shows the smaller context.
@@ -220,10 +352,15 @@ export function useServerChat({ seed = null } = {}) {
         setUsage(u => (u ? { ...u, used: 0 } : u))
         refreshChat(id)
       },
+      // An add-on posted a message, or one of its actions was answered.
+      posted: () => refreshChat(id),
       paused: (e) => setPausedSteps(e.steps || 0),
       // The goal changed, here or in another tab: the chat carries it and the
       // transcript its line.
       goal: () => refreshChat(id),
+      // The dock changed: a page was docked here, in another tab or by the
+      // assistant. The chat's detail carries it.
+      dock: () => refreshDetail(id),
       // The loops of the chat changed (in this tab, another one, or a run).
       loops: () => refreshDetail(id),
       sub_agent_started: () => setTicks(t => ({ ...t, subAgents: t.subAgents + 1 })),
@@ -237,7 +374,7 @@ export function useServerChat({ seed = null } = {}) {
         setUsage(e.usage)
         setUsageHistory(h => pushUsage(h, e.usage))
       },
-      trigger_proposed: () => setTicks(t => ({ ...t, proposals: t.proposals + 1 })),
+      trigger_proposed: () => { setTicks(t => ({ ...t, proposals: t.proposals + 1 })); emitSound('approval') },
       files: () => setTicks(t => ({ ...t, files: t.files + 1 })),
       // The network of the chat's isolated commands changed: a card asked or
       // was answered, or the preset or a rule changed. The network panel and
@@ -245,60 +382,112 @@ export function useServerChat({ seed = null } = {}) {
       egress_consent: () => setTicks(t => ({ ...t, egress: t.egress + 1 })),
       egress_card: () => setTicks(t => ({ ...t, egress: t.egress + 1 })),
       // A command of the built-in bash waits for a yes (chats_host_exec ask).
-      host_exec_consent: (e) => { if (e.ids?.[0]) setLive(l => consentAsk(l, id, e.ids[0], e.text)) },
+      host_exec_consent: (e) => { if (e.ids?.[0]) { buffer.flush(); setLive(l => consentAsk(l, id, e.ids[0], e.text)); emitSound('approval') } },
       error: (e) => {
+        track('error')
+        buffer.flush()
         if (!e.text) return
         setError(e.text)
         // Only the error that ended the turn has a code.
-        if (e.code) setFailure({ code: e.code, model: e.model || '', retry: e.retry || 0, detail: e.detail || '', text: e.text })
+        if (e.code) {
+          setFailure({ code: e.code, model: e.model || '', retry: e.retry || 0, detail: e.detail || '', backend: e.backend || '', text: e.text })
+          turnFailed = true
+          emitSound('error')
+        }
       },
-      turn_end: async () => {
+      turn_end: async (e) => {
+        track('turn_end', e)
+        // The last words of the turn go on screen before the record replaces it.
+        buffer.flush()
         notifyTurnEnd()
+        if (!turnFailed) emitSound('replyDone')
+        turnFailed = false
+        // The live turn folds into its line first (see StreamingFlow). The
+        // record replaces it only after the fold has settled, and it has that
+        // line already, so the thread moves once and does not jump.
+        const epoch = epochRef.current
+        if (liveSteps(liveRef.current).steps.length > 0) {
+          setLive(l => ({ ...l, ended: true, endedAt: Date.now() }))
+          await new Promise(r => setTimeout(r, foldMs()))
+        }
         // The server publishes the end of a turn just before it records it, so
         // a read at once can still say running. Read again, a few times, until
         // the record agrees, unless a new turn started meanwhile.
-        const epoch = epochRef.current
-        for (let i = 0; i < SETTLE_READS; i++) {
-          const d = await refreshChat(id, epoch)
-          if (d !== 'ok' || epochRef.current !== epoch || !runningRef.current) break
-          await new Promise(r => setTimeout(r, SETTLE_MS))
+        try {
+          for (let i = 0; i < SETTLE_READS; i++) {
+            const d = await refreshChat(id, epoch)
+            if (d !== 'ok' || epochRef.current !== epoch || !runningRef.current) break
+            await new Promise(r => setTimeout(r, SETTLE_MS))
+          }
+        } finally {
+          // The record holds the turn now, and a piece that slipped in while the
+          // loop waited is in that read. Flushing it onto the cleared live turn
+          // would draw it twice. A piece of a turn that started meanwhile is
+          // not in that read: it stays.
+          if (epochRef.current === epoch) buffer.cancel()
         }
         refreshList()
       },
     }
     for (const kind of EVENT_KINDS) {
       source.addEventListener(kind, (ev) => {
+        if (activeRef.current !== id || sourceRef.current !== source) return
         // The browser fires its own "error" event when the connection breaks:
         // it has no data and is not the server's error event.
         const payload = eventPayload(ev)
-        if (payload) on[kind]?.(payload)
+        if (!payload) return
+        // A reaper or remote owner can announce an older run after a new one
+        // starts. Ignore it before updating the replay cursor, sounds or UI.
+        if ((kind === 'turn_end' || kind === 'error') && payload.run_id && inferenceRef.current?.run && payload.run_id !== inferenceRef.current.run) return
+        if (ev.lastEventId) lastEventRef.current = { chat: id, id: ev.lastEventId }
+        on[kind]?.(payload, ev.lastEventId)
       })
     }
-    source.onopen = () => { attemptRef.current = 0 }
-    source.onerror = () => {
-      // The stream carries only what happens after it connects, so a reconnect
-      // reads the transcript again to close the gap.
+    source.onopen = () => {
+      if (sourceRef.current !== source) return
+      attemptRef.current = 0
+      clearTimeout(lostRef.current)
+      lostRef.current = null
+      setReconnecting(false)
+    }
+    source.onerror = (ev) => {
+      if (eventPayload(ev) || sourceRef.current !== source) return
+      track('disconnect')
+      // A reconnect asks for the events after the last id (see resumeUrl) and
+      // reads the transcript again; a resync event says the ask was too old.
+      // The pieces already here stay on screen until that read.
+      buffer.flush()
       source.close()
       if (sourceRef.current === source) sourceRef.current = null
       if (activeRef.current !== id) return
+      if (lostRef.current === null) lostRef.current = setTimeout(() => setReconnecting(true), LOST_AFTER_MS)
       reconnectRef.current = setTimeout(async () => {
         if (activeRef.current !== id) return
         // Read first: a chat deleted in another tab answers 404 and the stream stops.
         const state = await refreshChat(id)
         if (state === 'gone' || activeRef.current !== id) return
-        connect(id)
+        connect(id, true)
       }, retryDelay(attemptRef.current++, RECONNECT_MS))
     }
-  }, [closeStream, refreshChat, refreshDetail, refreshList, setError, piece])
+  }, [closeStream, refreshChat, refreshDetail, refreshList, setError, piece, track, buffer])
 
   const readPace = useCallback(() => ({ ...paceRef.current }), [])
 
   const select = useCallback(async (id) => {
+    // A pending piece belongs to the chat being closed, not the one opened.
+    buffer.cancel()
+    clearTimeout(lostRef.current)
+    lostRef.current = null
+    setReconnecting(false)
     activeRef.current = id
     setActiveId(id)
+    // The message of a new chat belongs to the chat that is created for it;
+    // any other chat that opens leaves it behind.
+    setSending(o => (o && o.chatId === null && id ? { ...o, chatId: id } : (o && o.chatId !== id ? null : o)))
     epochRef.current++
     setLive(emptyLive())
     setNotes([])
+    track('resync')
     setUsage(null)
     setPausedSteps(0)
     setUsageHistory([])
@@ -316,7 +505,7 @@ export function useServerChat({ seed = null } = {}) {
     connect(id)
     await refreshChat(id)
     setLoading(false)
-  }, [closeStream, connect, refreshChat, setError])
+  }, [closeStream, connect, refreshChat, setError, track, buffer])
 
   useEffect(() => {
     refreshList()
@@ -328,14 +517,27 @@ export function useServerChat({ seed = null } = {}) {
     }
     return () => {
       activeRef.current = null
+      clearTimeout(lostRef.current)
       closeStream()
     }
   }, [refreshList, closeStream, connect, refreshChat])
 
   // switches are the drafted switches of the new chat (useChatSwitches).
-  const createChat = useCallback(async (model, agentId, switches) => {
+  // incognito is the level of an incognito chat ('' for a normal one): the
+  // create request carries the marker, and the server keeps the chat in its
+  // memory only. It refuses a level it does not offer (403).
+  const createChat = useCallback(async (model, agentId, switches, projectId, incognito = '') => {
     setError('')
-    const created = await chatsApi.create(model, undefined, agentId, false, switches || undefined)
+    if (incognito) setIncognitoMarker(incognito)
+    let created
+    try {
+      created = await chatsApi.create(model, undefined, agentId, false, switches || undefined, incognito ? undefined : (projectId || undefined))
+    } catch (e) {
+      if (incognito) setIncognitoMarker('')
+      throw e
+    }
+    if (incognito) rememberIncognitoChat(created.id, created.incognito || incognito)
+    setMadeHere(created.id)
     await refreshList()
     return created.id
   }, [refreshList, setError])
@@ -343,20 +545,62 @@ export function useServerChat({ seed = null } = {}) {
   // Sends go out one after another, so two messages typed quickly reach the
   // server in the order they were typed and cannot swap on the wire.
   const sendChain = useRef(Promise.resolve())
+  // The entry takes the row of the server's copy once the transcript has it:
+  // remember which line that is, so the row stays this element for good.
+  useEffect(() => {
+    if (!sending || sending.seq) return
+    const seq = adoptedSeq(sending, messages)
+    if (seq) setSending(o => (o && o === sending ? { ...o, seq, status: o.status === 'failed' ? o.status : 'sent' } : o))
+  }, [sending, messages])
+
+  // Draws the message of the person now. The first message of a new chat calls
+  // it before the chat exists; send() then finds the entry.
+  const showSending = useCallback((id, text, attached = []) => {
+    const base = messagesRef.current.filter(m => m.role === 'user').length
+    const entry = newOptimistic({ chatId: id, text, files: attached, base: id ? base : 0 })
+    sendingRef.current = entry
+    setSending(entry)
+  }, [])
+
+  // The send did not happen: the message leaves the way it came, a short fade,
+  // and the caller gives the text back to the box.
+  const dropSending = useCallback(() => {
+    const entry = sendingRef.current
+    if (!entry) return
+    sendingRef.current = null
+    const still = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+    if (still) { setSending(o => (o && o.key === entry.key ? null : o)); return }
+    setSending(o => (o && o.key === entry.key ? { ...o, status: 'failed' } : o))
+    setTimeout(() => setSending(o => (o && o.key === entry.key ? null : o)), RETRACT_MS)
+  }, [])
+
   // command: { skill } or { agent } of a message typed as a slash command.
   const send = useCallback((id, text, attached = [], command) => {
     setError('')
+    // Shown before anything goes out, unless the page showed it already (the
+    // first message of a new chat).
+    if (!sendingRef.current || sendingRef.current.text !== text) showSending(id, text, attached)
+    const entry = sendingRef.current
+    setSending(o => (o && o.key === entry.key && !o.chatId ? { ...o, chatId: id } : o))
     const run = async () => {
-      const res = await chatsApi.send(id, text, attached, command)
-      // Another chat may be open by now: its state is not this chat's.
-      if (res.started && activeRef.current === id) setDetail(d => (d ? { ...d, running: true } : d))
-      await refreshChat(id)
-      return res
+      try {
+        const res = await chatsApi.send(id, text, attached, command)
+        // Another chat may be open by now: its state is not this chat's.
+        if (res.started && activeRef.current === id) setDetail(d => (d ? { ...d, running: true } : d))
+        await refreshChat(id)
+        // A message that waits for a running turn shows in the waiting list.
+        if (sendingRef.current?.key === entry.key) sendingRef.current = null
+        setSending(o => (o && o.key === entry.key ? { ...o, status: 'sent' } : o))
+        return res
+      } catch (e) {
+        if (sendingRef.current?.key === entry.key) dropSending()
+        throw e
+      }
     }
     const result = sendChain.current.then(run, run)
     sendChain.current = result.catch(() => {})
     return result
-  }, [refreshChat, setError])
+  }, [refreshChat, setError, showSending, dropSending])
 
   const act = useCallback(async (id, call) => {
     setError('')
@@ -370,8 +614,22 @@ export function useServerChat({ seed = null } = {}) {
 
   const editPending = useCallback((id, pid, text) => act(id, () => chatsApi.editPending(id, pid, text)), [act])
   const cancelPending = useCallback((id, pid) => act(id, () => chatsApi.cancelPending(id, pid)), [act])
-  const stop = useCallback((id) => act(id, () => chatsApi.stop(id)), [act])
+  const stop = useCallback((id) => {
+    if (activeRef.current === id) track('stop')
+    return act(id, () => chatsApi.stop(id))
+  }, [act, track])
   const sendNow = useCallback((id) => act(id, () => chatsApi.sendNow(id)), [act])
+  const stopWaiting = useCallback((id) => act(id, () => chatsApi.stopWaiting(id)), [act])
+
+  // A chat in the line of its agent starts by itself, on any server of the
+  // cluster. Read it again now and then, so the notice goes away and the turn
+  // shows when it starts.
+  const waitingId = detail?.waiting && !detail?.waiting.timed_out ? detail.id : ''
+  useEffect(() => {
+    if (!waitingId) return undefined
+    const timer = setInterval(() => refreshChat(waitingId), 3000)
+    return () => clearInterval(timer)
+  }, [waitingId, refreshChat])
 
   // The goal. setGoal answers { goal, replaced } so the page can say what a
   // new goal replaced; the others read the chat again. A failure shows like
@@ -401,6 +659,7 @@ export function useServerChat({ seed = null } = {}) {
   const setLoopState = useCallback((id, loopId, state) => act(id, () => chatLoopsApi.setState(id, loopId, state)), [act])
   const stopLoop = useCallback((id, loopId) => act(id, () => chatLoopsApi.stop(id, loopId)), [act])
   const stopLoops = useCallback((id) => act(id, () => chatLoopsApi.stopAll(id)), [act])
+  const stopJob = useCallback((id, jobId) => act(id, () => chatLoopsApi.stopJob(id, jobId)), [act])
 
   // A title or a model answers 409 while a turn runs; settings apply from the
   // next turn. The caller gets the error to show where the change was made.
@@ -410,6 +669,21 @@ export function useServerChat({ seed = null } = {}) {
     await refreshList()
     return out
   }, [refreshList])
+
+  // Moves a chat into a project (or out, with '') and sets the other projects
+  // it reads. Both answer the chat and 409 while a turn runs; the error goes
+  // to the caller, which shows it by the control.
+  const adopt = useCallback(async (id, out) => {
+    // The server leaves an empty project_id and pulled_projects out, so a
+    // merge alone would keep the old values.
+    const next = { ...out, project_id: out?.project_id || '', pulled_projects: out?.pulled_projects || [] }
+    if (activeRef.current === id) setDetail(d => (d ? { ...d, ...next } : d))
+    // The change is applied; a failed list refresh must not report it as failed.
+    try { await refreshList() } catch { /* the list catches up on the next poll */ }
+    return next
+  }, [refreshList])
+  const setProject = useCallback(async (id, projectId) => adopt(id, await chatProjectsApi.setChatProject(id, projectId)), [adopt])
+  const setPulled = useCallback(async (id, projectIds) => adopt(id, await chatProjectsApi.setChatPulled(id, projectIds)), [adopt])
 
   // Renaming answers 409 while a turn runs; the error shows like any other.
   const rename = useCallback(async (id, title) => {
@@ -427,13 +701,39 @@ export function useServerChat({ seed = null } = {}) {
     setError('')
     try {
       const res = await call()
-      if (res?.started && activeRef.current === id) setDetail(d => (d ? { ...d, running: true } : d))
+      if (res?.started && activeRef.current === id) {
+        setDetail(d => (d ? { ...d, running: true } : d))
+        // An auto-resume can start a turn while the stream waits for its next
+        // reconnect: open it now, from the last id, so the new turn shows
+        // without the backoff wait. An open stream already carries the turn.
+        if (!sourceRef.current) connect(id, true)
+      }
     } catch (e) {
       if (activeRef.current === id) setError(e.message)
     }
     await refreshChat(id)
-  }, [refreshChat, setError])
+  }, [connect, refreshChat, setError])
   const regenerate = useCallback((id) => restart(id, () => chatsApi.regenerate(id)), [restart])
+
+  // Retry of a failed turn: the server goes on from where it stopped and
+  // removes nothing. The guard makes a double click one call; the server
+  // answers started: false to a second one anyway (another window).
+  const [resuming, setResuming] = useState(false)
+  const resumingRef = useRef(false)
+  const resume = useCallback(async (id) => {
+    if (resumingRef.current) return
+    resumingRef.current = true
+    setResuming(true)
+    try {
+      await restart(id, () => chatsApi.resume(id))
+    } finally {
+      resumingRef.current = false
+      setResuming(false)
+    }
+  }, [restart])
+  // Why the last turn failed, as the transcript keeps it (a reload has no
+  // live event).
+  const failureSaved = useMemo(() => savedFailure(messages), [messages])
   const editMessage = useCallback((id, seq, text) => restart(id, () => chatsApi.editMessage(id, seq, text)), [restart])
 
   // The context commands. They answer 409 while a turn runs; the caller
@@ -457,17 +757,26 @@ export function useServerChat({ seed = null } = {}) {
   }, [refreshList, select])
 
   return {
-    chats, persistent, imageModel, files, activeId, detail, messages, live, notes, error, failure, loading, usage, usageHistory, firstTokenMs, readPace, ticks, pausedSteps,
+    chats, persistent, imageModel, incognitoSetting, files, activeId, detail, messages, live, notes, error, failure, failureSaved, resuming, loading, inference, usage, usageHistory, firstTokenMs, readPace, ticks, madeHere, startedTurn, reconnecting, pausedSteps,
     running: Boolean(detail?.running),
     lastTurn: detail?.last_turn || '',
+    // The server resumes an interrupted turn by itself (see utils/turnResume.js).
+    willResume: Boolean(detail?.will_resume),
+    resumeAttempts: detail?.resume_attempts || 0,
+    refreshChat,
     pending: detail?.pending || [],
+    // Where the chat stands in the line of its agent, null when it is not in line.
+    waiting: detail?.waiting || null,
     goal: detail?.goal || null,
     // The loops of the chat, oldest first (pending, active, paused or ended).
     loops: detail?.loops || [],
+    // The background jobs of the chat and of its sub-agents.
+    jobs: detail?.jobs || [],
     // The command that waits for a yes, as the server keeps it with the chat: a
     // reload shows the card again. Null when none waits.
-    hostConsent: detail?.host_consent ? { chatId: detail.id, id: detail.host_consent.id, command: detail.host_consent.command || '' } : null,
-    select, createChat, send, editPending, cancelPending, stop, sendNow, startLoop, setLoopState, stopLoop, stopLoops, remove, rename, update, regenerate, editMessage, refreshList, compact, clear,
+    hostConsent: detail?.host_consent ? { chatId: detail.id, id: detail.host_consent.id, command: detail.host_consent.command || '', job: !!detail.host_consent.job } : null,
+    sending, showSending, dropSending,
+    select, createChat, send, editPending, cancelPending, stop, sendNow, stopWaiting, startLoop, setLoopState, stopLoop, stopLoops, stopJob, remove, rename, update, setProject, setPulled, regenerate, resume, editMessage, refreshList, compact, clear,
     setGoal, clearGoal, resumeGoal, pauseGoal,
     clearError: () => setError(''),
   }

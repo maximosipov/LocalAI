@@ -1,8 +1,9 @@
 /* eslint-disable no-unused-vars -- components used only inside JSX look unused to this config, which has no eslint-plugin-react */
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import Icon from '../Icon'
 import Button from '../ui/Button'
+import MoreRows from './MoreRows'
 import PreviewBody, { TEXT_LIMIT } from '../files/PreviewBody'
 import { filesApi } from '../../utils/api'
 import { fileIcon, fileSize } from '../../utils/fileInfo'
@@ -11,7 +12,9 @@ import { wellKnownTag } from '../../utils/changeNotes'
 import { DOCS_MAKE_YOURS } from '../../utils/discovery'
 import { useArrivals } from '../../hooks/useArrivals'
 import { copyToClipboard } from '../../utils/clipboard'
+import { makeZip, zipNames } from '../../utils/zip'
 import { TEXT_VIEWS, extensionForLanguage, viewOf } from '../../utils/previewPane'
+import { findChatFile } from '../../utils/chatMedia'
 // The rows of the list are the Files page's rows.
 import '../../pages/workspace.css'
 
@@ -49,16 +52,6 @@ function FileRow({ file, selected, fresh, recent, onSelect, t, tw }) {
       </a>
     </li>
   )
-}
-
-// The file a step of the transcript names: by its path, as the pane or the
-// model knows it, or else by its name.
-export function findChatFile(files, path) {
-  if (!path) return null
-  const name = path.split('/').pop()
-  return files.find(f => f.path === path || f.guest_path === path)
-    || files.find(f => f.name === name)
-    || null
 }
 
 const folderOf = (path) => {
@@ -135,6 +128,21 @@ function SelectedPreview({ item, file, focusToken, t }) {
   )
 }
 
+// How many rows a group of files draws at a time.
+const PAGE = 100
+
+// The rows of one group, a page at a time: a chat can hold thousands of files.
+// row draws one file.
+function FileList({ files, row, id, label }) {
+  const [limit, setLimit] = useState(PAGE)
+  return (
+    <ul className="ws-list" id={id}>
+      {files.slice(0, limit).map(row)}
+      {files.length > limit && <MoreRows count={limit} onMore={() => setLimit(n => n + PAGE)} label={label} testId="chat-files-pane-next" />}
+    </ul>
+  )
+}
+
 // The preview pane of a chat: the selected file or code block on top, then
 // the chat's files in two groups, what the assistant created or changed and
 // what the person gave it, each with its turn. The working files (scripts,
@@ -149,7 +157,7 @@ function SelectedPreview({ item, file, focusToken, t }) {
 // { block, n, by } for a code block of a reply (an item of blocks). A new n
 // asks again. by 'user' (a chip or a button) moves the focus to the preview;
 // 'auto' (the turn produced it) never moves the focus.
-export default function ChatFilesPane({ state, chatId = '', focus, blocks = [], onClose, onDropFiles }) {
+function ChatFilesPane({ state, chatId = '', focus, blocks = [], onClose, onDropFiles, addToast }) {
   const { t } = useTranslation('chat')
   const { t: tw } = useTranslation('workspace')
   const [selected, setSelected] = useState(null)
@@ -157,6 +165,7 @@ export default function ChatFilesPane({ state, chatId = '', focus, blocks = [], 
   const bodyRef = useRef(null)
   const [focusToken, setFocusToken] = useState(0)
   const [showWorking, setShowWorking] = useState(false)
+  const [zipping, setZipping] = useState(false)
   const groups = groupChatFiles(state.files)
   const sections = [
     { key: 'created', files: [...groups.created, ...groups.changed] },
@@ -198,6 +207,37 @@ export default function ChatFilesPane({ state, chatId = '', focus, blocks = [], 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusPath, focusBlock, focusN, state.files.length > 0, blocks.length > 0])
 
+  // Every file of the list in one zip, built here from the files the row
+  // links download, so it needs no route of its own.
+  const downloadAll = async () => {
+    if (zipping || state.files.length === 0) return
+    setZipping(true)
+    try {
+      const files = state.files
+      const names = zipNames(files.map(f => f.path))
+      const entries = new Array(files.length)
+      let next = 0
+      const worker = async () => {
+        while (next < files.length) {
+          const i = next++
+          const res = await fetch(filesApi.contentUrl(files[i].path))
+          if (!res.ok) throw new Error(`${files[i].name}: HTTP ${res.status}`)
+          entries[i] = { name: names[i], data: new Uint8Array(await res.arrayBuffer()) }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(4, files.length) }, worker))
+      const url = URL.createObjectURL(makeZip(entries))
+      const a = document.createElement('a')
+      a.href = url
+      a.download = t('files.zipName')
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 0)
+    } catch {
+      addToast?.(t('files.zipError'), 'error')
+    } finally {
+      setZipping(false)
+    }
+  }
   const select = (file) => setSelected(file ? { type: 'file', path: file.path } : null)
   const onDrop = (e) => {
     e.preventDefault()
@@ -222,6 +262,10 @@ export default function ChatFilesPane({ state, chatId = '', focus, blocks = [], 
           {t('files.title')}
           {state.files.length > 0 && <span className="cx-files__count">{state.files.length}</span>}
         </h2>
+        <Button
+          variant="ghost" size="sm" icon="download" onClick={downloadAll} busy={zipping} disabled={state.files.length === 0}
+          title={t('files.downloadAll')} aria-label={t('files.downloadAll')} data-testid="chat-files-download-all"
+        />
         <Button variant="ghost" size="sm" icon="close" onClick={onClose} title={t('files.close')} aria-label={t('files.close')} data-testid="chat-files-close" />
       </div>
       <div className="cx-files__body" ref={bodyRef}>
@@ -244,14 +288,15 @@ export default function ChatFilesPane({ state, chatId = '', focus, blocks = [], 
             <h3 className="cx-files__heading" id={`cx-files-${s.key}`}>
               {t(`files.groups.${s.key}`)} <span className="cx-files__count">{s.files.length}</span>
             </h3>
-            <ul className="ws-list">
-              {s.files.map(f => (
+            <FileList
+              files={s.files} label={t('preview.chip.showMore')}
+              row={f => (
                 <FileRow
                   key={f.path} file={f} selected={currentFile?.path === f.path} onSelect={select} t={t} tw={tw}
                   fresh={fresh.get(f.path)} recent={f.origin !== 'user' && lastTurn > 0 && f.turn === lastTurn}
                 />
-              ))}
-            </ul>
+              )}
+            />
           </section>
         ))}
         {groups.working.length > 0 && (
@@ -269,14 +314,15 @@ export default function ChatFilesPane({ state, chatId = '', focus, blocks = [], 
             {showWorking && (
               <>
                 <p className="cx-files__fold-note">{t('files.workingNote')}</p>
-                <ul className="ws-list" id="cx-files-working-list">
-                  {groups.working.map(f => (
+                <FileList
+                  id="cx-files-working-list" files={groups.working} label={t('preview.chip.showMore')}
+                  row={f => (
                     <FileRow
                       key={f.path} file={f} selected={currentFile?.path === f.path} onSelect={select} t={t} tw={tw}
                       fresh={fresh.get(f.path)} recent={false}
                     />
-                  ))}
-                </ul>
+                  )}
+                />
               </>
             )}
           </section>
@@ -293,3 +339,6 @@ export default function ChatFilesPane({ state, chatId = '', focus, blocks = [], 
     </>
   )
 }
+
+// Memoised: the page renders for every piece of a streamed answer.
+export default memo(ChatFilesPane)

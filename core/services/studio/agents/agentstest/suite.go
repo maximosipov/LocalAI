@@ -13,6 +13,8 @@ import (
 
 	"github.com/mudler/LocalAI/core/services/studio/agents"
 	"github.com/mudler/LocalAI/core/services/studio/connsets"
+	"github.com/mudler/LocalAI/core/services/studio/resourcesets"
+	"github.com/mudler/LocalAI/core/services/studio/workflows/fields"
 )
 
 // NewStore returns an empty store. Each spec calls it once; clean up with
@@ -24,8 +26,11 @@ func sample(id, principal, name string) agents.Agent {
 	return agents.Agent{
 		ID: id, Principal: principal, Name: name, Description: "d", Instructions: "Be brief.", Model: "m1",
 		MCPServers: []string{"github"}, Addons: []string{"office", "sandbox"}, Collections: []string{"docs"}, Skills: []string{"review"},
-		Network: "registries", BuiltinsOff: []string{"triggers", "web"}, BuiltinsOn: []string{"saved_agents"}, Builtins: []string{"memory.write", "skills.write"},
-		Connections: connsets.Sets{"tracker": {"b-work", "b-home"}}, Created: now, Updated: now,
+		Network: "registries", SandboxProfile: "media", RunsAtOnce: 2, Memory: agents.MemoryMineAndOwn, MemorySave: agents.MemorySaveAlways, BuiltinsOff: []string{"triggers", "web"}, BuiltinsOn: []string{"saved_agents"}, Builtins: []string{"memory.write", "skills.write"},
+		Connections: connsets.Sets{"tracker": {"b-work", "b-home"}},
+		Resources:   resourcesets.Sets{"tables": {{ID: "db-one", Mode: "read"}, {ID: "db-two", Mode: "write"}}}, Created: now, Updated: now,
+		Inputs:  []fields.Field{{Path: "mail", Type: fields.Record, Fields: []fields.Field{{Path: "subject", Type: fields.Text}}}},
+		Outputs: []fields.Field{{Path: "label", Type: fields.Text, Label: map[string]string{"en": "Label"}}, {Path: "urgent", Type: fields.YesNo}},
 	}
 }
 
@@ -46,13 +51,22 @@ func Run(newStore NewStore) {
 		Expect(strings.Join(got.Collections, ",")).To(Equal("docs"))
 		Expect(strings.Join(got.Skills, ",")).To(Equal("review"))
 		Expect(got.Network).To(Equal("registries"))
+		Expect(got.SandboxProfile).To(Equal("media"))
+		Expect(got.RunsAtOnce).To(Equal(2))
+		Expect(got.Inputs).To(Equal(a.Inputs))
+		Expect(got.Outputs).To(Equal(a.Outputs))
+		Expect(got.Memory).To(Equal("mine_and_own"))
+		Expect(got.MemorySave).To(Equal("always"))
 		Expect(got.BuiltinsOff).To(Equal([]string{"triggers", "web"}))
 		Expect(got.BuiltinsOn).To(Equal([]string{"saved_agents"}))
 		Expect(got.Builtins).To(Equal([]string{"memory.write", "skills.write"}))
 		Expect(got.Connections).To(Equal(connsets.Sets{"tracker": {"b-work", "b-home"}}))
+		Expect(got.Resources).To(Equal(resourcesets.Sets{"tables": {{ID: "db-one", Mode: "read"}, {ID: "db-two", Mode: "write"}}}))
+		got.Resources["tables"][0].Mode = "write"
 		got.Connections["tracker"][0] = "changed"
 		again, _ := s.Get(ctx, "u1", "a1")
 		Expect(again.Connections).To(Equal(connsets.Sets{"tracker": {"b-work", "b-home"}}), "a caller cannot change a stored agent")
+		Expect(again.Resources["tables"][0].Mode).To(Equal("read"), "a caller cannot change a stored agent")
 		Expect(got.Created.Equal(a.Created)).To(BeTrue(), "got %+v", got)
 		a.Name, a.Addons, a.Updated = "Reviewer 2", nil, a.Updated.Add(time.Hour)
 		a.Created = time.Time{}
@@ -61,6 +75,41 @@ func Run(newStore NewStore) {
 		Expect(got.Name).To(Equal("Reviewer 2"))
 		Expect(got.Addons).To(BeEmpty())
 		Expect(got.Created.IsZero()).To(BeFalse(), "after replace: %+v", got)
+	})
+	It("PluginsAreAnExactGrantThatIsStoredAndCleared", func() {
+		s := newStore()
+		a := sample("p1", "u1", "Plugged")
+		Expect(s.Put(ctx, a)).To(Succeed())
+		got, err := s.Get(ctx, "u1", "p1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.Plugins).To(BeEmpty(), "an agent saved without plugins grants none")
+		a.Plugins = []string{"in-1", "in-2"}
+		Expect(s.Put(ctx, a)).To(Succeed())
+		got, _ = s.Get(ctx, "u1", "p1")
+		Expect(got.Plugins).To(Equal([]string{"in-1", "in-2"}))
+		got.Plugins[0] = "changed"
+		again, _ := s.Get(ctx, "u1", "p1")
+		Expect(again.Plugins[0]).To(Equal("in-1"), "a caller cannot change a stored agent")
+		a.Plugins = nil
+		Expect(s.Put(ctx, a)).To(Succeed())
+		got, _ = s.Get(ctx, "u1", "p1")
+		Expect(got.Plugins).To(BeEmpty())
+	})
+	It("ResourcesAreStoredAndCleared", func() {
+		s := newStore()
+		a := sample("r1", "u1", "Scoped")
+		Expect(s.Put(ctx, a)).To(Succeed())
+		got, _ := s.Get(ctx, "u1", "r1")
+		Expect(got.Resources["tables"]).To(HaveLen(2))
+		a.Resources = nil
+		Expect(s.Put(ctx, a)).To(Succeed())
+		got, _ = s.Get(ctx, "u1", "r1")
+		Expect(got.Resources).To(BeEmpty())
+		b := sample("r2", "u1", "Plain")
+		b.Resources = nil
+		Expect(s.Put(ctx, b)).To(Succeed())
+		got, _ = s.Get(ctx, "u1", "r2")
+		Expect(got.Resources).To(BeEmpty(), "an agent saved without the field has none")
 	})
 	It("ListAllSpansPrincipals", func() {
 		s := newStore()
@@ -99,6 +148,28 @@ func Run(newStore NewStore) {
 		got, err := s.Get(ctx, "u1", "a1")
 		Expect(err).NotTo(HaveOccurred(), "u1 lost its agent")
 		Expect(got.Name).To(Equal("x"))
+	})
+	It("ProjectIDRoundTripsAndStaysWithItsPrincipal", func() {
+		s := newStore()
+		a := sample("a1", "u1", "In project")
+		a.ProjectID = "proj-1"
+		Expect(s.Put(ctx, a)).To(Succeed())
+		Expect(s.Put(ctx, sample("a2", "u1", "Plain"))).To(Succeed())
+		got, err := s.Get(ctx, "u1", "a1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.ProjectID).To(Equal("proj-1"))
+		plain, _ := s.Get(ctx, "u1", "a2")
+		Expect(plain.ProjectID).To(BeEmpty())
+		list, err := s.List(ctx, "u1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(list[0].ProjectID).To(Equal("proj-1"))
+		all, err := s.ListAll(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(all[0].ProjectID).To(Equal("proj-1"))
+		_, err = s.Get(ctx, "u2", "a1")
+		Expect(err).To(MatchError(agents.ErrNotFound), "another principal does not read it")
+		other, _ := s.List(ctx, "u2")
+		Expect(other).To(BeEmpty())
 	})
 	It("NameUniquePerUser", func() {
 		s := newStore()
@@ -185,6 +256,44 @@ func Run(newStore NewStore) {
 		Expect(s.Put(ctx, again)).To(Succeed())
 		got, _ = s.Get(ctx, "u1", "a2")
 		Expect(got.Folders).To(BeEmpty(), "the folders of a deleted agent do not come back")
+	})
+	It("ShareRefIsSetOnceAndKeptByPut", func() {
+		s := newStore()
+		Expect(s.Put(ctx, sample("a1", "u1", "Reviewer"))).To(Succeed())
+		Expect(s.Put(ctx, sample("a2", "u2", "Other"))).To(Succeed())
+		_, err := s.GetShared(ctx, "a1")
+		Expect(err).To(MatchError(agents.ErrNotFound), "an agent that was never shared is not found by the shared lookup")
+		_, err = s.SetShareRef(ctx, "u2", "a1", "rshare1")
+		Expect(err).To(MatchError(agents.ErrNotFound), "only the owner sets the share reference")
+		ref, err := s.SetShareRef(ctx, "u1", "a1", "rshare1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ref).To(Equal("rshare1"))
+		ref, err = s.SetShareRef(ctx, "u1", "a1", "rshare2")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ref).To(Equal("rshare1"), "the first reference wins")
+		// A replace of the definition never drops or changes the reference.
+		again := sample("a1", "u1", "Reviewer 2")
+		again.ShareRef = "forged"
+		Expect(s.Put(ctx, again)).To(Succeed())
+		got, err := s.GetShared(ctx, "a1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.Principal).To(Equal("u1"))
+		Expect(got.Name).To(Equal("Reviewer 2"))
+		Expect(got.ShareRef).To(Equal("rshare1"))
+		own, _ := s.Get(ctx, "u1", "a1")
+		Expect(own.ShareRef).To(Equal("rshare1"))
+		byRef, err := s.ListShared(ctx, []string{"rshare1", "rmissing"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(byRef).To(HaveLen(1))
+		Expect(byRef[0].ID).To(Equal("a1"))
+		none, err := s.ListShared(ctx, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(none).To(BeEmpty())
+		Expect(s.Delete(ctx, "u1", "a1")).To(Succeed())
+		_, err = s.GetShared(ctx, "a1")
+		Expect(err).To(MatchError(agents.ErrNotFound))
+		byRef, _ = s.ListShared(ctx, []string{"rshare1"})
+		Expect(byRef).To(BeEmpty(), "a deleted agent is not found by its reference")
 	})
 	It("ReturnedListsAreCopies", func() {
 		s := newStore()

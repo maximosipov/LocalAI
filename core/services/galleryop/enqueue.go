@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/google/uuid"
+
 	"github.com/mudler/LocalAI/core/gallery"
 	"github.com/mudler/xlog"
 )
@@ -41,7 +43,13 @@ func (o *OpStatus) IsQueued() bool {
 // handler for the entire duration of the in-flight install (observed as a
 // request that never gets a response while /readyz stays green).
 func (g *GalleryService) EnqueueModelOp(op ManagementOp[gallery.GalleryModel, gallery.ModelConfig]) {
-	g.markQueued(op.ID, op.GalleryElementName, op.Delete)
+	if op.ID != "" && op.Req.Name != "" {
+		g.Lock()
+		g.requested[op.ID] = op.Req.Name
+		g.Unlock()
+	}
+	g.rememberInstallRequest(op)
+	g.markQueued(op.ID, op.GalleryElementName, op.Delete, op.Upgrade)
 	go func() {
 		select {
 		case g.ModelGalleryChannel <- op:
@@ -54,7 +62,7 @@ func (g *GalleryService) EnqueueModelOp(op ManagementOp[gallery.GalleryModel, ga
 // EnqueueBackendOp is the BackendGalleryChannel sibling of EnqueueModelOp.
 // Same rationale — see that comment.
 func (g *GalleryService) EnqueueBackendOp(op ManagementOp[gallery.GalleryBackend, any]) {
-	g.markQueued(op.ID, op.GalleryElementName, op.Delete)
+	g.markQueued(op.ID, op.GalleryElementName, op.Delete, op.Upgrade)
 	go func() {
 		select {
 		case g.BackendGalleryChannel <- op:
@@ -87,7 +95,7 @@ func enqueueContext(ctx context.Context) context.Context {
 // becomes impossible, because DeleteModel and DeleteBackend take no context.
 // Reporting a queued removal as uncancellable hid the Cancel button in the one
 // window where it would have worked.
-func (g *GalleryService) markQueued(id, elementName string, deletion bool) {
+func (g *GalleryService) markQueued(id, elementName string, deletion, upgrade bool) {
 	if id == "" {
 		return
 	}
@@ -96,6 +104,7 @@ func (g *GalleryService) markQueued(id, elementName string, deletion bool) {
 		Phase:              PhaseQueued,
 		GalleryElementName: elementName,
 		Deletion:           deletion,
+		Upgrade:            upgrade,
 		Cancellable:        true,
 	})
 }
@@ -125,4 +134,58 @@ func (g *GalleryService) abandonQueued(id, elementName string) {
 		Message:            "error: operation was cancelled before the gallery worker could start it",
 		GalleryElementName: elementName,
 	})
+}
+
+// EnqueueModelUpgrade queues the upgrade of an installed model and returns its
+// operation id. Like an install, the operation can be cancelled from
+// /api/operations while it can still leave the old version untouched. The
+// REST route and the assistant both queue upgrades here.
+func (g *GalleryService) EnqueueModelUpgrade(name string, opts ModelUpgradeOptions) (string, error) {
+	id, err := uuid.NewUUID()
+	if err != nil {
+		return "", err
+	}
+	uid := id.String()
+	ctx, cancel, pause := NewUserCancellableContext(context.Background())
+	g.StoreCancellationActions(uid, cancel, pause)
+	g.EnqueueModelOp(ManagementOp[gallery.GalleryModel, gallery.ModelConfig]{
+		ID: uid, GalleryElementName: name, Upgrade: true, InRun: opts.InRun, Context: ctx, CancelFunc: cancel, PauseFunc: pause,
+		ModelUpgrade: &opts,
+	})
+	return uid, nil
+}
+
+// rememberInstallRequest keeps what an install asked for, so RetryRequest can
+// replay it. Deletes and upgrades have their own retry paths and are not kept.
+// The cancellation context belongs to the run, not the request, and is dropped.
+func (g *GalleryService) rememberInstallRequest(op ManagementOp[gallery.GalleryModel, gallery.ModelConfig]) {
+	if op.ID == "" || op.Delete || op.Upgrade {
+		return
+	}
+	op.Context, op.CancelFunc, op.PauseFunc = nil, nil, nil
+	g.Lock()
+	g.installRequests[op.ID] = op
+	g.Unlock()
+}
+
+// RetryRequest returns the install request stored for a failed model
+// operation, ready to enqueue under a new ID: the gallery element or name, the
+// variant, the overrides and, for a URL or URI import, the config it resolved
+// with the URLs it downloads from. ok is false when nothing is stored (the
+// operation is not a model install, has not failed, or predates the request).
+func (g *GalleryService) RetryRequest(jobID string) (op ManagementOp[gallery.GalleryModel, gallery.ModelConfig], ok bool) {
+	g.Lock()
+	defer g.Unlock()
+	if s := g.statuses[jobID]; s == nil || !s.Processed || s.Error == nil {
+		return op, false
+	}
+	op, ok = g.installRequests[jobID]
+	return op, ok
+}
+
+// ForgetInstallRequest drops the request stored for jobID.
+func (g *GalleryService) ForgetInstallRequest(jobID string) {
+	g.Lock()
+	delete(g.installRequests, jobID)
+	g.Unlock()
 }

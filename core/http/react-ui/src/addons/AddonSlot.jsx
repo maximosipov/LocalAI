@@ -2,6 +2,8 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import Icon from '../components/Icon'
+import { buttonClass } from '../components/ui/buttonClass'
+import { AddonGlyph } from '../components/addons/AddonBits'
 import { RegistryContext } from './registryContext'
 import { useAuth } from '../context/AuthContext'
 import { useSlotContributions } from './useAddonRegistry'
@@ -28,7 +30,7 @@ function Contributed({ c, props, label, block = false }) {
   const View = c.Component
   const Root = block ? 'div' : 'span'
   return (
-    <Root className={block ? 'ad-slot ad-slot--block' : 'ad-slot'} data-addon={c.addonId} data-contribution={c.id} data-testid="addon-contribution">
+    <Root className={block ? 'ao-slot ao-slot--block' : 'ao-slot'} data-addon={c.addonId} data-contribution={c.id} data-testid="addon-contribution">
       <SlotBoundary label={label}>
         <View {...props} />
       </SlotBoundary>
@@ -37,7 +39,7 @@ function Contributed({ c, props, label, block = false }) {
 }
 
 function ActionIcon({ c }) {
-  if (c.iconUrl) return <img className="ad-action-img" src={c.iconUrl} alt="" width="16" height="16" />
+  if (c.iconUrl) return <img className="ao-action-img" src={c.iconUrl} alt="" width="16" height="16" />
   return <Icon name={c.icon || 'puzzle'} />
 }
 
@@ -78,13 +80,27 @@ function InlineActions({ items, props, label }) {
   )
 }
 
-// chat.composer.actions: a host-owned overflow button next to the attach
-// buttons. The menu holds the actions as menu items and the components in
-// their own roots; it is dismissed with Escape or a click outside.
-function ComposerMenu({ items, props, label, openLabel }) {
+// Keep each add-on's actions together, in registry order.
+function ComposerActions({ items, props, label }) {
   const registry = useContext(RegistryContext)
   const { busy, run } = useActionRunner(registry)
-  const [open, setOpen] = useState(false)
+  const groups = new Map()
+  for (const c of items) {
+    if (!groups.has(c.addonId)) groups.set(c.addonId, [])
+    groups.get(c.addonId).push(c)
+  }
+  return Array.from(groups, ([id, group]) => (
+    <ComposerButton key={id} items={group} props={props} label={label} busy={busy} run={run} />
+  ))
+}
+
+function ComposerButton({ items, props, label, busy, run }) {
+  const first = items[0]
+  const direct = items.length === 1 && first.kind === 'action'
+  const title = first.addonTitle || first.addonId
+  const openLabel = direct ? `${title}: ${first.label}` : title
+  const [expanded, setExpanded] = useState(false)
+  const open = expanded && !direct && !props.disabled
   const rootRef = useRef(null)
   const buttonRef = useRef(null)
   const panelRef = useRef(null)
@@ -92,7 +108,7 @@ function ComposerMenu({ items, props, label, openLabel }) {
   useEffect(() => {
     if (!open) return undefined
     panelRef.current?.querySelector('[role="menuitem"]')?.focus()
-    const away = (e) => { if (rootRef.current && !rootRef.current.contains(e.target)) setOpen(false) }
+    const away = (e) => { if (rootRef.current && !rootRef.current.contains(e.target)) setExpanded(false) }
     document.addEventListener('mousedown', away)
     return () => document.removeEventListener('mousedown', away)
   }, [open])
@@ -101,7 +117,7 @@ function ComposerMenu({ items, props, label, openLabel }) {
     if (e.key === 'Escape') {
       e.preventDefault()
       e.stopPropagation()
-      setOpen(false)
+      setExpanded(false)
       buttonRef.current?.focus()
       return
     }
@@ -115,39 +131,41 @@ function ComposerMenu({ items, props, label, openLabel }) {
   }
 
   return (
-    <span className="ad-menu" ref={rootRef} data-testid="addon-composer">
+    <span className="ao-menu" ref={rootRef} data-testid="addon-composer"
+      onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setExpanded(false) }}>
       <button
         ref={buttonRef}
         type="button"
-        className="home-attach-btn"
-        data-testid="addon-composer-menu"
-        aria-haspopup="menu"
-        aria-expanded={open}
+        className={buttonClass({ variant: 'ghost', size: 'sm', iconOnly: true, className: 'home-attach-btn ao-composer-btn' })}
+        data-testid={direct ? "addon-action" : "addon-composer-menu"}
+        data-addon-action={direct ? first.id : undefined}
+        aria-haspopup={direct ? undefined : "menu"}
+        aria-expanded={direct ? undefined : open}
         aria-label={openLabel}
         title={openLabel}
-        disabled={props.disabled === true}
-        onClick={() => setOpen(v => !v)}
+        disabled={props.disabled === true || (direct && Boolean(busy))}
+        onClick={() => direct ? run(first, props) : setExpanded(v => !v)}
       >
-        <Icon name="puzzle" />
+        <AddonGlyph key={first.appGlyph} src={first.appGlyph} id={first.addonId} name={title} size={20} />
       </button>
       {open && (
-        <div className="ad-menu__panel" role="menu" aria-label={openLabel} ref={panelRef} onKeyDown={onKeyDown}>
+        <div className="ao-menu__panel" role="menu" aria-label={openLabel} ref={panelRef} onKeyDown={onKeyDown}>
           {items.map(c => (c.kind === 'action' ? (
             <button
               key={c.key}
               type="button"
               role="menuitem"
-              className="ad-menu__item"
+              className="ao-menu__item"
               data-testid="addon-action"
               data-addon-action={c.id}
               disabled={busy !== ''}
-              onClick={() => { setOpen(false); run(c, props) }}
+              onClick={() => { setExpanded(false); run(c, props) }}
             >
               <ActionIcon c={c} />
               <span>{c.label}</span>
             </button>
           ) : (
-            <div key={c.key} role="none" className="ad-menu__slot">
+            <div key={c.key} role="none" className="ao-menu__slot">
               <Contributed c={c} props={props} label={label} />
             </div>
           )))}
@@ -163,23 +181,23 @@ function ComposerMenu({ items, props, label, openLabel }) {
 // section has a heading with the add-on's title and icon.
 function Sections({ items, props, label, own }) {
   return (
-    <div className={own ? 'ad-sections ad-sections--own' : 'ad-sections'} data-testid="addon-settings-sections">
+    <div className={own ? 'ao-sections ao-sections--own' : 'ao-sections'} data-testid="addon-settings-sections">
       {items.filter(c => c.kind === 'component').map(c => (
         <section
           key={c.key}
-          id={`ad-section-${c.addonId}-${c.id}`}
-          className="ad-section"
-          aria-labelledby={own ? undefined : `ad-section-title-${c.addonId}-${c.id}`}
+          id={`ao-section-${c.addonId}-${c.id}`}
+          className="ao-section"
+          aria-labelledby={own ? undefined : `ao-section-title-${c.addonId}-${c.id}`}
           aria-label={own ? c.addonTitle : undefined}
           data-testid="addon-settings-section"
           data-addon-section={c.addonId}
         >
           {!own && (
-            <header className="ad-section__head">
+            <header className="ao-section__head">
               {c.appIcon
-                ? <img className="ad-action-img" src={c.appIcon} alt="" width="20" height="20" />
+                ? <img className="ao-action-img" src={c.appIcon} alt="" width="20" height="20" />
                 : <Icon name="puzzle" />}
-              <h2 className="ad-section__title" id={`ad-section-title-${c.addonId}-${c.id}`}>{c.addonTitle}</h2>
+              <h2 className="ao-section__title" id={`ao-section-title-${c.addonId}-${c.id}`}>{c.addonTitle}</h2>
             </header>
           )}
           <Contributed c={c} props={props} label={label} block />
@@ -204,7 +222,7 @@ function Preview({ items, props, label }) {
   const c = items.find(x => x.kind === 'component')
   if (!c) return null
   return (
-    <div className="ad-preview" data-testid="addon-preview" data-addon={c.addonId}>
+    <div className="ao-preview" data-testid="addon-preview" data-addon={c.addonId}>
       <Contributed c={c} props={props} label={label} />
     </div>
   )
@@ -225,7 +243,7 @@ export default function AddonSlot({ slot, context, enabled = true }) {
   const label = t('slots.unavailable')
   switch (SLOTS[slot].render) {
     case 'inline': return <InlineActions items={items} props={props} label={label} />
-    case 'menu-item': return <ComposerMenu items={items} props={props} label={label} openLabel={t('slots.composerMore')} />
+    case 'menu-item': return <ComposerActions items={items} props={props} label={label} />
     case 'section': return <Sections items={items} props={props} label={label} own={Boolean(only)} />
     case 'nav': return <NavEntries items={items} props={props} label={label} />
     case 'preview': return <Preview items={items} props={props} label={label} />

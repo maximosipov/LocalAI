@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import Icon from '../Icon'
 import LoadingSpinner from '../LoadingSpinner'
+import { Callout } from '../ui'
 import CatalogSearchBox from './CatalogSearchBox'
 import CatalogPager from './CatalogPager'
 import CatalogEmpty from './CatalogEmpty'
@@ -18,15 +19,23 @@ import './catalog.css'
 //   onQueryChange     (nextQuery) => void
 //   renderEntry       (entry) => node, one list item body
 //   reloadToken       change it to search again with the same query
+//   orderEntries      optional (entries) => entries, the order of one page as drawn
+//   filterEntries     optional (entries) => entries, narrows one page before it is drawn
+//   toolbar           optional node drawn beside the search field (a category filter)
+//   countExtra        optional node drawn on the line of the result count (a quiet note)
+//   listClassName     optional class of the list, for a grid of cards
 //   describeError     (error) => string for a failed search
 //
+// A search may also answer `failed`: the libraries that could not be read. The
+// entries of the others are listed and a notice names each failed one.
+//
 // Every search is cancelled when the query changes or the view unmounts.
-export default function CatalogView({ adapter, query, onQueryChange, renderEntry, reloadToken = 0, describeError, emptyTitle, emptyText, searchLabel, pageSize = adapter.pageSize || PAGE_SIZE }) {
+export default function CatalogView({ adapter, query, onQueryChange, renderEntry, reloadToken = 0, orderEntries, filterEntries, toolbar, countExtra, listClassName = '', describeError, emptyTitle, emptyText, searchLabel, pageSize = adapter.pageSize || PAGE_SIZE }) {
   const { t } = useTranslation('addons')
   const normalized = useMemo(() => normalizeQuery(query), [query])
   const key = queryKey(normalized)
   const [draft, setDraft] = useState(normalized.text)
-  const [state, setState] = useState({ status: 'loading', entries: [], total: 0, error: null })
+  const [state, setState] = useState({ status: 'loading', entries: [], total: 0, failed: [], error: null })
   const [sources, setSources] = useState([])
   const [attempt, setAttempt] = useState(0)
   const queryRef = useRef(normalized)
@@ -54,14 +63,15 @@ export default function CatalogView({ adapter, query, onQueryChange, renderEntry
     const ctl = new AbortController()
     setState(s => ({ ...s, status: 'loading', error: null }))
     adapter.search(queryRef.current, ctl.signal)
-      .then(page => setState({ status: 'ready', entries: page.entries, total: page.total, error: null }))
+      .then(page => setState({ status: 'ready', entries: page.entries, total: page.total, failed: page.failed || [], error: null }))
       .catch(error => {
         if (ctl.signal.aborted || (error && error.name === 'AbortError')) return
-        setState({ status: 'error', entries: [], total: 0, error })
+        setState({ status: 'error', entries: [], total: 0, failed: [], error })
       })
     return () => ctl.abort()
   }, [adapter, key, reloadToken, attempt])
 
+  const shown = filterEntries ? filterEntries(state.entries) : state.entries
   const pages = totalPages(state.total, pageSize)
   const filtered = Boolean(normalized.text || normalized.sourceId)
   const label = searchLabel || t('catalog.search')
@@ -70,6 +80,7 @@ export default function CatalogView({ adapter, query, onQueryChange, renderEntry
     <div className="cat-view">
       <div className="cat-bar">
         <CatalogSearchBox className="cat-search" value={draft} onChange={setDraft} label={label} />
+        {toolbar}
         {sources.length > 1 && (
           <div className="cat-chips" role="group" aria-label={t('catalog.libraries')}>
             <button type="button" className="dk-chip" aria-pressed={!normalized.sourceId} onClick={() => onQueryChange({ ...normalized, sourceId: '', page: 1 })}>
@@ -84,9 +95,25 @@ export default function CatalogView({ adapter, query, onQueryChange, renderEntry
         )}
       </div>
 
-      <p className="cat-count" role="status" aria-live="polite">
-        {state.status === 'ready' ? t('catalog.count', { count: state.total }) : ''}
-      </p>
+      <div className="cat-countbar">
+        <p className="cat-count" role="status" aria-live="polite">
+          {state.status === 'ready' ? t('catalog.count', { count: state.total }) : ''}
+        </p>
+        {countExtra}
+      </div>
+
+      {state.status === 'ready' && state.failed.length > 0 && (
+        <Callout tone="warn" title={t('catalog.failedTitle', { count: state.failed.length })} testId="failed-libraries">
+          {t('catalog.failedBody')}
+          <ul className="cat-failed">
+            {state.failed.map(f => (
+              <li key={f.sourceId} data-source={f.sourceId}>
+                <strong>{f.name}</strong>{f.error ? `: ${f.error}` : ''}
+              </li>
+            ))}
+          </ul>
+        </Callout>
+      )}
 
       {state.status === 'error' ? (
         <div className="op-error" role="alert">
@@ -98,15 +125,15 @@ export default function CatalogView({ adapter, query, onQueryChange, renderEntry
         </div>
       ) : state.status === 'loading' && state.entries.length === 0 ? (
         <div className="op-loading" role="status" aria-label={t('catalog.loading')}><LoadingSpinner size="lg" /></div>
-      ) : state.entries.length === 0 ? (
+      ) : shown.length === 0 ? (
         <CatalogEmpty
-          icon={filtered ? 'filter' : 'store'}
+          icon={filtered || shown.length !== state.entries.length ? 'filter' : 'store'}
           title={emptyTitle || t('catalog.emptyTitle')}
-          text={filtered ? t('catalog.emptyFiltered') : (emptyText || t('catalog.emptyBody'))}
+          text={filtered || shown.length !== state.entries.length ? t('catalog.emptyFiltered') : (emptyText || t('catalog.emptyBody'))}
         />
       ) : (
-        <ul className="cat-list" aria-busy={state.status === 'loading'} aria-label={label}>
-          {state.entries.map(entry => (
+        <ul className={`cat-list ${listClassName}`.trim()} aria-busy={state.status === 'loading'} aria-label={label}>
+          {(orderEntries ? orderEntries(shown) : shown).map(entry => (
             <li key={entry.key} className="cat-item">{renderEntry(entry)}</li>
           ))}
         </ul>

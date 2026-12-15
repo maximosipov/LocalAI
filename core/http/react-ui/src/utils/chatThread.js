@@ -8,12 +8,16 @@
 //   marker    where the person compacted (marker 'compacted', with before
 //             and after) or cleared (marker 'cleared') the model's context
 //   goal      a goal line: the goal changed, or the chat went on with it
+//   thread    the earlier messages of a messaging thread, before the message
+//             that addressed the bot (connector chats only)
+//   addon     a message an add-on posted into the chat
+//   hostnote  something the host did on its own about a connector message
 //
 // A tool call with an app keeps the key chatLive gives it (tool-<seq>) in the
 // transcript and in the live turn, so its frame is not reloaded when the turn
 // ends and the transcript takes the call over.
 
-import { conversationItems, toolKey } from './chatLive.js'
+import { conversationItems, NO_LIVE, toolKey, liveSteps } from './chatLive.js'
 import { messageParts } from './chatAttachments.js'
 import { fileSize } from './fileInfo.js'
 import { PROPOSAL_CARD, CHANGE_CARD } from './chatProposal.js'
@@ -23,15 +27,41 @@ const isActivity = (role) => role === 'reasoning' || role === 'tool'
 
 // Rows of the transcript and of the live turn's apps. The live reasoning, the
 // running tool calls and the live text are not rows: the page shows them in the
-// one streaming turn at the end (see streamingParts).
-export function threadRows(messages, live) {
+// one streaming turn at the end (see streamingParts). opts.streaming says that
+// a turn is on screen live, for a caller that passes the transcript alone
+// (NO_LIVE) so that its rows do not change with every streamed piece.
+export function threadRows(messages, live, opts = {}) {
   const rows = []
   let buf = []
+  const items = conversationItems(messages || [], live)
+  // A message of the model that a call follows in the same turn is what the
+  // model said before the call, not the answer: it goes into the activity, in
+  // its place, as a note. The answer is the text after the last call.
+  // A turn that stopped after a call (it failed or was interrupted) has no
+  // answer: its fold would hide all that the model wrote, so its messages stay
+  // messages. The last turn's answer can still be on its way in the live turn.
+  const note = new Set()
+  const streaming = opts.streaming ?? liveBusy(live)
+  let calls = false
+  let answered = streaming
+  for (let i = items.length - 1; i >= 0; i--) {
+    const m = items[i].type === 'message' ? items[i].m : null
+    if (!m) continue
+    if (m.role === 'tool') calls = true
+    else if (m.role === 'assistant') {
+      if (!m.text?.trim()) continue
+      if (!calls) answered = true
+      else if (answered) note.add(m)
+    } else if (!isActivity(m.role) && m.role !== 'checkpoint' && m.role !== 'failure') {
+      calls = false
+      answered = false
+    }
+  }
   const flush = (key) => {
     if (buf.length > 0) rows.push({ kind: 'activity', key: `a-${key}`, items: buf })
     buf = []
   }
-  for (const item of conversationItems(messages || [], live)) {
+  for (const item of items) {
     if (item.type === 'app') {
       flush(item.key)
       rows.push({ kind: 'app', key: item.key, live: true, tool: item.tool })
@@ -46,6 +76,10 @@ export function threadRows(messages, live) {
     }
     if (isActivity(m.role)) {
       buf.push(m)
+      continue
+    }
+    if (m.role === 'assistant' && note.has(m)) {
+      buf.push({ ...m, role: 'note' })
       continue
     }
     if (m.role === 'assistant') {
@@ -63,6 +97,20 @@ export function threadRows(messages, live) {
       rows.push({ kind: 'goal', key: `g-${m.seq}`, msg: m })
       continue
     }
+    // Lines only a connector chat has, for the owner's eyes: the earlier
+    // messages of the thread that the model read, and what the host did on its
+    // own about a message. The model never gets either.
+    // A message an add-on posted: its own row, never part of the answer.
+    if (m.role === 'addon') {
+      flush(m.seq)
+      rows.push({ kind: 'addon', key: `ad-${m.seq}`, msg: m })
+      continue
+    }
+    if (m.role === 'thread' || m.role === 'hostnote') {
+      flush(m.seq)
+      rows.push({ kind: m.role, key: `${m.role === 'thread' ? 'th' : 'hn'}-${m.seq}`, msg: m })
+      continue
+    }
     if (m.role === 'user') {
       flush(m.seq)
       // A message handed over from Home keeps its row when the server's copy
@@ -73,6 +121,19 @@ export function threadRows(messages, live) {
   }
   flush('end')
   return rows
+}
+
+// Whether the live turn has anything on screen yet.
+export function liveBusy(live) {
+  return Boolean(live && (live.text || live.reasoning || live.tools?.length || live.beats?.length))
+}
+
+// The app rows the live turn adds (same shape `threadRows` pushes for `item.type === 'app'`).
+// Reuses `conversationItems` so the existing selection rules stay in one place.
+export function liveAppRows(messages, live) {
+  return conversationItems(messages || [], live || NO_LIVE)
+    .filter((item) => item.type === 'app')
+    .map((item) => ({ kind: 'app', key: item.key, live: true, tool: item.tool }))
 }
 
 const PROPOSAL_KINDS = new Set([PROPOSAL_CARD, CHANGE_CARD, CHANGE_PROPOSAL_CARD])
@@ -122,8 +183,9 @@ export function placeProposals(rows, { streaming = false } = {}) {
   return out
 }
 
-// What the streaming turn shows: the reasoning and text so far and the tool
-// calls of the turn that have no app (an app is a row, see threadRows). A call
+// What the streaming turn shows: the reasoning and text of the open round, the
+// tool calls of the turn that have no app (an app is a row, see threadRows) and
+// the steps in order (liveSteps). A call
 // is a tool_call while it runs and a tool_result once it ended.
 export function streamingParts(live) {
   const tools = (live?.tools || [])
@@ -136,7 +198,7 @@ export function streamingParts(live) {
       failed: tool.state === 'failed',
       consent: tool.consent,
     }))
-  return { reasoning: live?.reasoning || '', text: live?.text || '', tools }
+  return { reasoning: live?.reasoning || '', text: live?.text || '', tools, steps: liveSteps(live).steps }
 }
 
 // The name and the rest of the first line of a tool entry ("name: summary").
@@ -177,7 +239,8 @@ function userMarkdown(m) {
 // The command a message was sent with, as one line.
 function invokedMarkdown(m) {
   if (!m.invoked?.name) return ''
-  return `_${m.invoked.kind === 'agent' ? 'Agent' : 'Skill'}: ${m.invoked.name}_\n\n`
+  const label = { agent: 'Agent', command: 'Command' }[m.invoked.kind] || 'Skill'
+  return `_${label}: ${m.invoked.name}_\n\n`
 }
 
 // The chat as Markdown: its title, model and date, then every message. Tool
@@ -213,8 +276,10 @@ export function menuChats(conversations) {
     running: Boolean(c.running),
     origin: c.origin || '',
     originId: c.origin_id || '',
+    originAddon: c.origin_addon || '',
     lastTurn: c.last_turn || '',
     agentId: c.agent_id || '',
+    projectId: c.project_id || '',
     assistant: Boolean(c.assistant),
     createdAt: Date.parse(c.created) || 0,
     updatedAt: Date.parse(c.updated) || Date.parse(c.created) || 0,

@@ -1,5 +1,6 @@
 {
   "lifecycle": {
+    "update": {"update": "Update verfügbar", "edited": "Update verfügbar, braucht Ihre Wahl", "updating": "Upgrade läuft", "failed": "Upgrade fehlgeschlagen", "held": "Auf dieser Version gehalten", "adopt": "Keine Galerie erfasst, übernehmen"},
     "supporting": "Finde ein Modell, das auf diesen Rechner passt, installiere es und pflege die vorhandenen.",
     "title": "Models",
     "navLabel": "Model lifecycle",
@@ -15,17 +16,18 @@
     },
     "states": { "running": "Running", "idle": "Idle", "disabled": "Disabled", "working": "Working…" },
     "actions": {
-      "load": "Load", "loading": "Loading…", "stop": "Stop", "update": "Update", "updating": "Updating…",
+      "load": "Load", "loading": "Loading…", "stop": "Stop", "reload": "Neu laden", "reloading": "Wird neu geladen…",
       "enable": "Enable model", "disable": "Disable model", "pin": "Pin (prevent idle unload)",
       "unpin": "Unpin (allow idle unload)", "edit": "Edit configuration", "logs": "Backend logs",
       "delete": "Delete model", "forModel": "Actions for {{model}}",
       "open": "Open {{useCase}}", "manageInstallation": "Manage installation"
     },
-    "actionNames": { "load": "load", "stop": "stop", "enable": "enable", "disable": "disable", "pin": "pin", "unpin": "unpin", "delete": "delete", "update": "update" },
+    "actionNames": { "load": "load", "stop": "stop", "enable": "enable", "disable": "disable", "pin": "pin", "unpin": "unpin", "delete": "delete", "reload": "neu laden" },
     "toasts": {
       "loaded": "Loaded {{model}}", "stopped": "Stopped {{model}}", "enabled": "Enabled {{model}}",
       "disabled": "Disabled {{model}}", "pinned": "Pinned {{model}}", "unpinned": "Unpinned {{model}}",
-      "deleted": "Deleted {{model}}", "updated": "Models updated"
+      "deleted": "Deleted {{model}}", "reloaded": "Modellkonfigurationen neu geladen",
+      "deleteQueued": "Das Löschen von {{model}} wartet in der Warteschlange. Es beginnt, wenn die laufenden Modellvorgänge enden; bis dahin bleiben die Dateien auf dem Datenträger. Aktivität zeigt den Fortschritt."
     },
     "confirm": {
       "stopTitle": "Stop Model", "stopMessage": "Stop model {{model}}?",
@@ -65,6 +67,8 @@
     "installing": "Installation läuft",
     "installStarted": "{{model}} wird installiert…",
     "installFailed": "Installation fehlgeschlagen: {{message}}",
+    "window": "{{window}} Kontext",
+    "memory": "ca. {{memory}} Speicher",
     "dismiss": "Empfehlungen ausblenden",
     "summary": "{{n}} Modelle vorgeschlagen",
     "bestFit": "Best fit",
@@ -291,6 +295,256 @@
         "text": "Fügen Sie eine Failover-Kette hinzu, um fehlerhafte Ziele automatisch zu umgehen.",
         "cta": "Failover-Kette erstellen"
       }
+    }
+  },
+  "placement": {
+    "autofitUnloaded": "Laden Sie das Modell, um zu sehen, wo llama.cpp es platziert.",
+    "autofit": {
+      "some": "Platzierung von llama.cpp gewählt: {{gpu}} von {{total}} Schichten auf der GPU.",
+      "all": "Platzierung von llama.cpp gewählt: alle {{total}} Schichten auf der GPU.",
+      "someMoe": "Platzierung von llama.cpp gewählt: {{gpu}} von {{total}} Schichten auf der GPU, Experten von {{moe}} Schichten im Systemspeicher.",
+      "allMoe": "Platzierung von llama.cpp gewählt: alle {{total}} Schichten auf der GPU, Experten von {{moe}} Schichten im Systemspeicher.",
+      "cpu": "Platzierung von llama.cpp gewählt: alle {{total}} Schichten auf der CPU.",
+      "failed": "Auto konnte das Modell nicht platzieren, deshalb nutzte das Laden die Werte der Modelldatei: {{reason}}",
+      "failedNoReason": "Auto konnte das Modell nicht platzieren, deshalb nutzte das Laden die Werte der Modelldatei.",
+      "error": "Auto konnte das Modell nicht ausmessen: {{reason}}",
+      "errorNoReason": "Auto konnte das Modell nicht ausmessen."
+    },
+    "streaming": {
+      "title": "Das Streaming von der SSD ist an.",
+      "noFit": "Das Modell braucht {{need}} Systemspeicher, verfügbar sind {{avail}}. Deshalb werden die Experten von der SSD gelesen.",
+      "on": "Das Streaming steht auf An, deshalb werden die Experten von der SSD gelesen, auch wenn das Modell in den Speicher passt.",
+      "plain": "Die Experten werden von der SSD gelesen.",
+      "cache": "Der Experten-Cache auf der GPU ist {{size}} groß.",
+      "slow": "Antworten kommen langsamer."
+    },
+    "moe": {
+      "title": "Experts (MoE)",
+      "keepOn": "Keep experts on",
+      "modes": {
+        "gpu": "GPU",
+        "some": "Some layers on CPU",
+        "all": "All on CPU"
+      },
+      "autoHint": "Auto-fit may move experts to system memory by itself. An explicit choice here overrides it.",
+      "layers": "Layers with experts on the CPU",
+      "sliderValue": "Experts of the first {{count}} of {{total}} layers on the CPU",
+      "sliderShort": "{{count}} of {{total}}",
+      "noSlider": "The layer count of this model is not reported, so there is no slider. Enter a number of layers.",
+      "cache": "Expert cache",
+      "cacheDefault": "Default (Auto)",
+      "cacheDefaultSize": "Default ({{size}})",
+      "cacheOff": "Off",
+      "cacheMib": "Expert cache in MiB",
+      "cachePlaceholder": "MiB",
+      "cacheHint": "Experts that stay in system memory are cached on the GPU. Default sizes the cache for you when the model loads. A fixed size takes GPU memory, and a cache that is too small slows replies.",
+      "cacheOffNote": "With Auto placement, llama.cpp can still reserve a cache when it reads experts from the SSD. Set Disk streaming to Off to prevent that.",
+      "elsewhere": "Expert placement is set by other entries in the options list ({{entries}}). Change them in the full editor. This section leaves them as they are.",
+      "estimateNote": "The estimate does not include expert placement."
+    }
+  },
+  "remote": {
+    "sources": {
+      "huggingface": "Hugging Face",
+      "pirateface": "Pirate Face"
+    },
+    "p2p": "p2p",
+    "originGallery": "Galerie",
+    "originOnline": "Online",
+    "sourcesButton": "Quellen",
+    "sourcesTitle": "Suchquellen",
+    "sourcesClose": "Schließen",
+    "sourcesHelp": "Wähle, welche Quellen die Modellsuche abfragt. Hugging Face ist eingebaut. Weitere Quellen kommen von Add-ons.",
+    "sourcesError": "Die Auswahl konnte nicht gespeichert werden. Versuche es erneut.",
+    "sourceBuiltin": "Eingebaut",
+    "sourceAddon": "Von einem Add-on",
+    "sourceNotInstalled": "Add-on nicht installiert",
+    "missingHint": "{{sources}} ist eingeschaltet, aber das Add-on ist nicht installiert.",
+    "missingInstall": "Add-on installieren",
+    "noSources": "Keine Quelle ist eingeschaltet, daher wird nichts durchsucht.",
+    "dropped_one": "{{count}} Ergebnis übersprungen",
+    "dropped_other": "{{count}} Ergebnisse übersprungen",
+    "heading": "Von {{source}}",
+    "latestHeading": "Neueste auf {{source}}",
+    "placeholder": "{{source}} durchsuchen",
+    "resultCount_one": "{{count}} Ergebnis",
+    "resultCount_other": "{{count}} Ergebnisse",
+    "downloads": "Downloads",
+    "seeds_one": "{{count}} Seed",
+    "seeds_other": "{{count}} Seeds",
+    "gated": "Gesperrt",
+    "ggufOnly": "Nur GGUF",
+    "hint": {
+      "title": "{{source}} durchsuchen",
+      "text": "Gib im Suchfeld einen Modellnamen ein. Die Ergebnisse kommen live von der Quelle, nicht aus deinen Bibliotheken."
+    },
+    "failed": {
+      "title": "{{source}} hat nicht geantwortet",
+      "text": "Die Suche ist fehlgeschlagen. Versuche es gleich noch einmal.",
+      "stale": "Das sind die letzten Ergebnisse. {{message}}"
+    },
+    "none": {
+      "title": "Auf {{source}} nichts gefunden",
+      "text": "Versuche einen anderen Namen.",
+      "gguf": "Im GGUF-Format wurde nichts gefunden. Schalte „Nur GGUF“ aus, um die Suche zu erweitern.",
+      "fits": "Alle Ergebnisse sind zu groß für diesen Rechner. Schalte den Filter „Passt“ aus, um sie zu sehen."
+    },
+    "loadMore": "Mehr laden",
+    "noLatest": "{{source}} listet keine neuesten Modelle auf. Suche nach einem Namen, um die Modelle zu sehen.",
+    "chooseBuild": "Variante {{variant}} wählen",
+    "recommended": "Empfohlen",
+    "fits": "Passt",
+    "spill": "Läuft teils auf der CPU",
+    "over": "Zu groß",
+    "installed": "{{model}} ist installiert.",
+    "ambiguous": "Mehrere Backends könnten dieses Modell ausführen. Wähle über „Modell importieren“ eines aus.",
+    "gatedTitle": "Der Zugriff ist beschränkt.",
+    "gatedBody": "Dieses Repository braucht eine Freigabe auf Hugging Face, daher kann LocalAI es von hier aus nicht installieren.",
+    "gatedP2p": "Dieses Modell ist auf Hugging Face gesperrt. Der Torrent braucht kein Token, aber die Lizenzbedingungen des Modells gelten weiterhin.",
+    "gatedHfInstall": "Auf Hugging Face gesperrt: Es braucht eine Freigabe und kann von hier aus nicht installiert werden.",
+    "sizesUnknown": "Keine Dateigrößen gefunden. Hugging Face führt dieses Repository nicht, daher lässt sich die Passung nicht schätzen.",
+    "importError": "Kein Backend passt zu diesen Dateien.",
+    "importErrorBody": "Die Installation kann trotzdem fehlschlagen. Wähle über „Modell importieren“ ein Backend.",
+    "approximate": "Ungefähre Passung. Der Modell-Header konnte nicht gelesen werden, daher ist der Speicher die Dateigröße plus ein Richtwert für den Kontext.",
+    "noEstimate": "Es ist keine Größe bekannt, daher gibt es für dieses Modell keine Schätzung.",
+    "files": {
+      "failed": {
+        "title": "Dateiliste konnte nicht gelesen werden",
+        "body": "Die Quelle hat nicht geantwortet. Versuche es erneut."
+      },
+      "rateLimited": {
+        "title": "Die Quelle bittet, langsamer zu machen",
+        "body": "Zu viele Anfragen. Warte eine Minute und versuche es erneut."
+      },
+      "notFound": {
+        "title": "Repository nicht gefunden",
+        "body": "Es ist privat, entfernt oder auf dieser Quelle nicht gelistet."
+      }
+    }
+  },
+  "remotes": {
+    "tab": "Gegenstellen",
+    "filter": "Remote",
+    "unavailable": "Beim Anbieter nicht verfügbar",
+    "rowMark": "Remote-Modell",
+    "sizeRemote": "Remote",
+    "connectButton": "Gegenstelle verbinden",
+    "sheetTitle": "Gegenstelle verbinden",
+    "sheetDescription": "Fügen Sie Modelle hinzu, die auf einem anderen Server oder Dienst laufen.",
+    "toastDone": "{{name}} verbunden. {{count}} Modell hinzugefügt.",
+    "toastDone_other": "{{name}} verbunden. {{count}} Modelle hinzugefügt.",
+    "toastSkipped": "{{count}} Modell wurde nicht hinzugefügt.",
+    "toastSkipped_other": "{{count}} Modelle wurden nicht hinzugefügt."
+  },
+  "host": {
+    "chipAria": "Ihr Host: {{summary}}. Arbeitsspeicher, GPU und Festplatte anzeigen.",
+    "gpu": "GPU",
+    "memory": "Arbeitsspeicher",
+    "disk": "Festplatte",
+    "noGpu": "Keine gefunden",
+    "ramValue": "{{free}} frei von {{total}}",
+    "diskValue": "{{free}} frei von {{total}}",
+    "memoryShort": "{{memory}} Arbeitsspeicher",
+    "cluster": "{{memory}} auf {{node}}, dem größten von {{nodes}} Knoten",
+    "node": "{{memory}} auf {{node}}",
+    "diskText": "{{free}} frei von {{total}} auf der Modellfestplatte. {{low}}"
+  },
+  "add": {
+    "menuLabel": "Möglichkeiten, ein Modell hinzuzufügen",
+    "writeLabel": "Konfiguration schreiben",
+    "writeDescription": "Backend, Dateien und Optionen von Hand festlegen.",
+    "importLabel": "Modell importieren",
+    "importDescription": "Aus einer Hugging-Face-Referenz, einer URL oder einem Pfad auf diesem Host.",
+    "remoteDescription": "Modelle nutzen, die auf einem anderen Server oder Dienst laufen."
+  },
+  "toolbar": {
+    "contextButton": "Kontext {{size}}",
+    "contextTitle": "Kontextlänge",
+    "contextHelp": "Größen und Passung auf dieser Seite werden für diese Kontextlänge geschätzt.",
+    "filtersAria": "Filter, {{count}} aktiv",
+    "clearAll": "Alle zurücksetzen",
+    "done": "Fertig",
+    "useCases": "Anwendungsfälle",
+    "backend": "Backend",
+    "activeLabel": "Aktive Filter",
+    "remove": "Filter entfernen: {{name}}",
+    "clear": "Zurücksetzen",
+    "backendChip": "Backend: {{name}}",
+    "everyBuild": "Jeder Build",
+    "p2pSource": "Peer-to-Peer-Quelle",
+    "basisGpu": "Passung für {{memory}} GPU-Speicher",
+    "basisRam": "Passung für {{memory}} Arbeitsspeicher",
+    "basisCluster": "Passung für {{memory}} auf {{node}}",
+    "keysTitle": "Tastenkürzel",
+    "keysButtonTitle": "Tastenkürzel (?)",
+    "keysOpen": "Modellseite öffnen",
+    "keysHelp": "diese Liste anzeigen",
+    "densityTitle": "Kompakte Zeilen (D)",
+    "reloadTitle": "Modellkonfigurationen erneut von der Festplatte lesen"
+  },
+  "cleanup": {
+    "toasts": {
+      "queued_one": "Das Löschen von {{models}} wartet in der Warteschlange. Es beginnt, wenn die laufenden Modellvorgänge enden; bis dahin bleiben die Dateien auf dem Datenträger. Aktivität zeigt den Fortschritt.",
+      "queued_other": "Das Löschen von {{count}} Modellen wartet in der Warteschlange: {{models}}. Es beginnt, wenn die laufenden Modellvorgänge enden; bis dahin bleiben die Dateien auf dem Datenträger. Aktivität zeigt den Fortschritt."
+    }
+  },
+  "reclaim": {
+    "filter": "Gefährdet",
+    "lastUsed": "Zuletzt verwendet",
+    "lastUsedHint": "Ein Modell, das noch keine Anfrage bedient hat, zählt ab seiner Installation.",
+    "usedAgo": "Verwendet {{when}}",
+    "status": "Speicherfreigabe",
+    "openSettings": "Speichereinstellungen öffnen",
+    "short": "Die Modelle überschreiten ein Speicherlimit, das sich nicht einhalten lässt, weil der Rest geschützt ist. Entfernt werden nur zu lange ungenutzte Modelle.",
+    "noneDue": "Kein Modell steht zur Löschung an. Die Löschreihenfolge in der vollständigen Liste zeigt, welches zuerst weicht, wenn Platz gebraucht wird.",
+    "mark": {
+      "due": "Fällig · Nr. {{position}}",
+      "order": "Löschung Nr. {{position}}",
+      "protected": "Geschützt"
+    },
+    "detail": {
+      "due": "Wird bei der nächsten Prüfung entfernt, Nr. {{position}} in der Reihenfolge ({{reason}}). Heften Sie das Modell an, um es zu behalten.",
+      "order": "Nr. {{position}} der Löschreihenfolge, wenn Platz gebraucht wird. Heften Sie das Modell an, um es zu behalten.",
+      "pinned": "Geschützt: angeheftet.",
+      "loaded": "Geschützt: geladen.",
+      "busy": "Geschützt: in Verwendung.",
+      "noLimit": "Wird nicht entfernt: Es ist kein Limit gesetzt.",
+      "noSpace": "Wird nicht entfernt: Das Löschen gibt keinen Platz frei."
+    },
+    "reason": {
+      "ttl": "zu lange ungenutzt",
+      "size_cap": "über dem Größenlimit",
+      "free_space": "wenig Speicherplatz"
+    },
+    "category": {
+      "models": "Modelle",
+      "outputs": "erzeugte Dateien",
+      "staging": "bereitgestellte Dateien"
+    },
+    "headsUp": {
+      "title_one": "Diese Installation entfernt {{count}} Modell",
+      "title_other": "Diese Installation entfernt {{count}} Modelle",
+      "body": "Um das Speicherlimit einzuhalten, entfernt LocalAI zuerst die am längsten nicht verwendeten Modelle. Das gibt {{size}} frei.",
+      "more_one": "{{count}} weiteres",
+      "more_other": "{{count}} weitere",
+      "confirm": "Installieren und entfernen"
+    },
+    "limit": {
+      "failed": "Die Installation wurde durch ein Speicherlimit gestoppt",
+      "cannot": "Diese Installation kann nicht gelingen",
+      "category": "Kategorie: {{category}}.",
+      "needed": "Benötigter Platz: {{needed}}.",
+      "hint": "LocalAI löscht dafür nichts. Ändern Sie die Limits oder lösen oder entfernen Sie Modelle.",
+      "tryAnyway": "Trotzdem versuchen",
+      "hintTooLarge": "LocalAI löscht dafür nichts. Erhöhen Sie das Limit oder wählen Sie ein kleineres Modell."
+    },
+    "why": {
+      "tooLarge": "Schon der Download ist größer als das Größenlimit von {{limit}}.",
+      "diskTotal": "Der Download ist größer als der gesamte Datenträger ({{limit}}).",
+      "kept": "Was nicht entfernt werden kann (angeheftete, geladene oder beschäftigte Modelle und Dateien, die bleiben), belegt bereits {{kept}} des Größenlimits von {{limit}}.",
+      "over": "Selbst nach dem Entfernen alles Entfernbaren würde das Größenlimit von {{limit}} um {{shortfall}} überschritten.",
+      "minFree": "{{limit}} auf dem Datenträger müssen frei bleiben. Selbst nach dem Entfernen aller entfernbaren Modelle würden noch {{shortfall}} fehlen.",
+      "noSpace": "Auf dem Datenträger ist auch nach der Speicherfreigabe nicht genug Platz."
     }
   }
 }

@@ -37,7 +37,7 @@ func New() (*Authority, error) {
 	if e != nil {
 		return nil, e
 	}
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "fixture root"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "fixture root " + rand.Text()}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	raw, e := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if e != nil {
 		return nil, e
@@ -74,12 +74,26 @@ func (a *Authority) CTLogs() map[string]*root.TransparencyLog {
 // Bundle signs a manifest digest and embeds a real SCT and Rekor signed entry
 // timestamp (the inclusion promise supported by Sigstore bundle v0.1).
 func (a *Authority) Bundle(digest, identity, issuer string) ([]byte, error) {
+	return a.BundleFor(digest, identity, issuer, "")
+}
+
+// BundleFor is Bundle with a certificate that also carries the
+// source-repository extension, as a CI signing certificate does. An empty
+// repository leaves the extension out.
+func (a *Authority) BundleFor(digest, identity, issuer, sourceRepository string) ([]byte, error) {
 	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if e != nil {
 		return nil, e
 	}
 	now := time.Now().Add(-time.Second)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), EmailAddresses: []string{identity}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}, ExtraExtensions: []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 1}, Value: []byte(issuer)}}}
+	if sourceRepository != "" {
+		raw, e := asn1.MarshalWithParams(sourceRepository, "utf8")
+		if e != nil {
+			return nil, e
+		}
+		tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, pkix.Extension{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 12}, Value: raw})
+	}
 	der, e := x509.CreateCertificate(rand.Reader, tmpl, a.parent, key.Public(), a.key)
 	if e != nil {
 		return nil, e
@@ -155,4 +169,40 @@ func (a *Authority) Bundle(digest, identity, issuer string) ([]byte, error) {
 }
 func (a *Authority) RekorLogs() map[string]*root.TransparencyLog {
 	return map[string]*root.TransparencyLog{hex.EncodeToString(a.rekorID[:]): {PublicKey: a.rekorKey.Public(), ValidityPeriodStart: time.Now().Add(-time.Hour)}}
+}
+
+// TrustedRootJSON exports the public fixture keys only.
+func (a *Authority) TrustedRootJSON() ([]byte, error) {
+	logs := func(in map[string]*root.TransparencyLog) (map[string]*root.TransparencyLog, error) {
+		for id, l := range in {
+			raw, err := hex.DecodeString(id)
+			if err != nil {
+				return nil, err
+			}
+			l.ID, l.HashFunc, l.SignatureHashFunc, l.BaseURL = raw, crypto.SHA256, crypto.SHA256, "https://log.invalid"
+			if l.ValidityPeriodStart.IsZero() {
+				l.ValidityPeriodStart = time.Now().Add(-time.Hour)
+			}
+		}
+		return in, nil
+	}
+	cas := a.FulcioCertificateAuthorities()
+	for _, c := range cas {
+		if ca, ok := c.(*root.FulcioCertificateAuthority); ok {
+			ca.URI, ca.ValidityPeriodStart = "https://ca.invalid", time.Now().Add(-time.Hour)
+		}
+	}
+	ct, err := logs(a.CTLogs())
+	if err != nil {
+		return nil, err
+	}
+	rekor, err := logs(a.RekorLogs())
+	if err != nil {
+		return nil, err
+	}
+	tr, err := root.NewTrustedRoot(root.TrustedRootMediaType01, cas, ct, nil, rekor)
+	if err != nil {
+		return nil, err
+	}
+	return tr.MarshalJSON()
 }

@@ -17,23 +17,24 @@ if [[ -n "${CUDA_DOCKER_ARCH:-}" ]]; then
   rm -rf /LocalAI/backend/cpp/bonsai-*-build
 fi
 
+# The shared grpc-server CMakeLists (backend/cpp/llama-cpp) needs the JPEG and zlib dev
+# packages (find_package(JPEG/ZLIB REQUIRED)) once the fork carries server-decision.cpp.
+# Install them here, not only in the base builder: existing prebuilt bases do not have
+# them. Same step as llama-cpp-compile.sh.
+sh /LocalAI/.docker/apt-mirror.sh || true
+sh /LocalAI/.docker/apt-mirror.sh apt-get update -qq && sh /LocalAI/.docker/apt-mirror.sh apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev
+
 cd /LocalAI/backend/cpp/bonsai
 
-if [ -z "${BUILD_TYPE:-}" ]; then
-  # Pure CPU image: one ggml CPU_ALL_VARIANTS build replaces the per-microarch binaries.
-  # arm64: the armv9.2 SME variants need gcc-14 (gcc-13 rejects +sme).
-  if [ "${TARGETARCH}" = "arm64" ]; then
-    apt-get update -qq && apt-get install -y -qq gcc-14 g++-14
-    export CC=gcc-14 CXX=g++-14
-  fi
-  make bonsai-cpu-all
-else
-  # GPU build (cublas/hipblas/sycl/vulkan/...): single fallback CPU build, the accelerator
-  # does the compute. Keeps the GPU compile from also building the CPU variant matrix and
-  # avoids the gcc-14 apt step on GPU base images such as nvidia l4t.
-  make bonsai-fallback
-fi
-make bonsai-grpc
-make bonsai-rpc-server
+# The CPU variants come from the cpu-variants stage of the Dockerfile (the fork's own pin,
+# plain gcc); the tree built here has no CPU backend and ggml dlopens the best variant at
+# run time, for CPU-only and GPU images alike. See .docker/llama-cpp-compile.sh.
+CPU_VARIANTS_DIR=/LocalAI/backend/cpp/bonsai/cpu-variants
+ls "$CPU_VARIANTS_DIR"/libggml-cpu-*.so > /dev/null
+# CPU_ALL_RPC=ON builds the RPC backend and ggml-rpc-server in the same tree, so
+# bonsai-grpc and bonsai-rpc-server come out of this one build. Building them in their own
+# static tree compiled the whole GPU backend a second time, which was half the job time.
+make bonsai-cpu-all CPU_VARIANTS_DIR="$CPU_VARIANTS_DIR" CPU_ALL_RPC=ON
+test -x bonsai-grpc && test -x bonsai-rpc-server
 
 ccache -s || true

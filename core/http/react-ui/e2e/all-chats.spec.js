@@ -1,4 +1,5 @@
 import { test, expect } from './coverage-fixtures.js'
+import { CHATS, PROJECTS, mockProjects } from './projects-fixtures.js'
 
 // Home is the front door: the sidebar has no Chats entry, it lists the recent
 // chats with New chat and All chats, and All chats holds the history. Against
@@ -26,7 +27,7 @@ test.describe('Recent chats in the sidebar', () => {
     await row.click()
     await expect(page).toHaveURL(new RegExp(`/app/chats/${id}$`))
     await expect(row).toHaveAttribute('aria-current', 'page')
-    await recent.getByRole('button', { name: 'New chat' }).click()
+    await page.getByTestId('sidebar-new-chat').click()
     await expect(page).toHaveURL(/\/app$/)
     await expect(page.locator('.home-page')).toBeVisible()
   })
@@ -65,8 +66,8 @@ test.describe('All chats', () => {
     await page.getByTestId('home-all-chats').first().click()
     await expect(page).toHaveURL(/\/app\/chats\/all$/)
     await expect(page.getByRole('heading', { name: 'All chats', level: 1 })).toBeVisible()
-    const list = page.getByTestId('all-chats-list')
-    await list.getByRole('combobox', { name: 'Search conversations...' }).fill(title)
+    const list = page.getByTestId('all-chats-search')
+    await list.getByRole('combobox', { name: /search all chats/i }).fill(title)
     await expect(list.getByTestId('chats-row')).toHaveCount(1)
     await list.getByTestId('chats-row').click()
     await expect(page).toHaveURL(new RegExp(`/app/chats/${id}$`))
@@ -112,4 +113,25 @@ test('/app/chats as an address opens Home', async ({ page }) => {
   await page.goto('/app/chats')
   await expect(page).toHaveURL(/\/app$/)
   await expect(page.locator('.home-page')).toBeVisible()
+})
+
+test('recent chat groups keep duplicate projects distinct and navigate to the transcript and history', async ({ page }) => {
+  const projects = [PROJECTS[0], { ...PROJECTS[1], name: PROJECTS[0].name }, PROJECTS[2]]
+  const homes = ['p2', 'p1', '', 'gone', 'p2', 'p1', '', 'p1', 'p3']
+  const chats = homes.map((project_id, i) => ({ ...CHATS[0], id: `row-${i}`, title: `Chat ${i}`, project_id,
+    updated: new Date(Date.UTC(2025, 0, 10 - i)).toISOString() }))
+  const state = await mockProjects(page, { projects, chats })
+  state.listChats = true
+  await page.goto('/app')
+  const sidebar = page.getByTestId('sidebar-chats')
+  await expect(sidebar).toHaveAccessibleName('Recent')
+  await expect(sidebar.getByRole('heading')).toHaveText([projects[0].name, projects[0].name, 'No project'])
+  const groups = sidebar.locator('div').filter({ has: page.getByRole('heading') })
+  for (const [index, rows] of [[0, [0, 4]], [1, [1, 5, 7]], [2, [2, 3, 6]]]) {
+    await expect(groups.nth(index).getByTestId('sidebar-chat')).toHaveText(rows.map(i => chats[i].title))
+  }
+  await groups.nth(1).getByRole('link', { name: 'Chat 5' }).click()
+  await expect(page).toHaveURL(/\/app\/chats\/row-5$/)
+  await sidebar.getByRole('link', { name: 'All chats' }).click()
+  await expect(page).toHaveURL(/\/app\/chats\/all$/)
 })

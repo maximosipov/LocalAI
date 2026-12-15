@@ -1,0 +1,23 @@
+{{- /* The two desktop app download buttons, the note for the test build and the line for the
+       platforms that are not ready. Called with a dict: `site` is the page context and `cls` is
+       the button class list. While data/home.yaml `download.released` is false, the latest
+       release holds the older launcher, so the buttons open the dev-master pre-release page.
+       After it, the block lists the four direct links (the names the release workflow attaches,
+       .github/workflows/launcher-electron-release.yaml) and download/picker.js picks one as the primary
+       button from the visitor's system. Without JavaScript the list is all there is. */ -}}
+{{- $gh := .site.Site.Params.github -}}
+{{- $released := hugo.Data.home.download.released -}}
+{{- $linux := printf "%s/releases/tag/dev-master" $gh -}}
+{{- $mac := $linux -}}
+{{- if $released }}
+{{ partial "download/picker.html" . }}
+  <p class="fine dlb__soon">Not for your system? Use the <a href="{{ .site.Site.Params.docsURL }}start/install/containers/">container</a> or the <a href="{{ "get-started/" | relURL }}">install script</a>. <a href="{{ $gh }}/releases">All releases</a></p>
+  <p class="fine dlb__soon">Android and iPhone: coming soon.</p>
+{{- else }}
+<div class="acts dlb">
+  <a class="{{ .cls }}" href="{{ $linux }}">{{ partial "icon.html" "desktop" }}Download for Linux</a>
+  <a class="{{ .cls }}" href="{{ $mac }}">{{ partial "icon.html" "desktop" }}Download for Mac</a>
+</div>
+<p class="fine dlb__note">Test build from the development release. The release build is coming.</p>
+<p class="fine dlb__soon">Windows, Android and iPhone: coming soon.</p>
+{{- end }}

@@ -7,7 +7,8 @@ name: 'Add-on Tests'
 # each suite against its exact case inventory and fails on a skipped, flaky or
 # missing case.
 #
-# The Go tests under addons/ and the tests/addons/actione2e suite run in the
+# The Go tests under addons/ and the tests/addons/actione2e,
+# tests/addons/clientflow and tests/addons/delegatedflow suites run in the
 # main test workflow (make test, make test-coverage-check). The packaging suite
 # runs in addons-package.yml. The UI unit tests of every add-on run in
 # tests-ui-unit.yml.
@@ -21,10 +22,16 @@ on:
   pull_request:
     paths:
       - 'addons/**'
+      - '!addons/sandbox/images/guest/python-requirements.txt'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/addons-tests.yml'
       - 'core/**'
+      - '!core/http/react-ui/e2e/*.spec.js'
+      # Dedicated Playwright fixtures run these outside the default UI suite.
+      - 'core/http/react-ui/e2e/addons-*.spec.js'
+      - 'core/http/react-ui/e2e/tables-*.spec.js'
+      - 'core/http/react-ui/e2e/library-sources.spec.js'
       - 'pkg/**'
       - 'cmd/**'
       - 'internal/**'
@@ -36,19 +43,30 @@ on:
       - 'swagger/**'
       - 'prompt-templates/**'
       - 'gallery/addons/**'
-      - 'docs/content/features/addons.md'
-      - 'docs/content/features/tables.md'
+      - 'docs/content/addons/contract-reference/**'
+      - 'docs/content/addons/catalogue/work/tables.md'
+      - 'docs/content/addons/tables-reference.md'
+      - 'docs/content/addons/manage-addons.md'
+      - 'docs/content/addons/install-and-update.md'
+      - 'docs/content/addons/catalogue/work/sandbox-settings.md'
       - 'Makefile'
       - 'scripts/**'
+      - 'examples/addon-hello/**'
       - '.github/actions/**'
   push:
     branches: [master]
     paths:
       - 'addons/**'
+      - '!addons/sandbox/images/guest/python-requirements.txt'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/addons-tests.yml'
       - 'core/**'
+      - '!core/http/react-ui/e2e/*.spec.js'
+      # Dedicated Playwright fixtures run these outside the default UI suite.
+      - 'core/http/react-ui/e2e/addons-*.spec.js'
+      - 'core/http/react-ui/e2e/tables-*.spec.js'
+      - 'core/http/react-ui/e2e/library-sources.spec.js'
       - 'pkg/**'
       - 'cmd/**'
       - 'internal/**'
@@ -60,10 +78,15 @@ on:
       - 'swagger/**'
       - 'prompt-templates/**'
       - 'gallery/addons/**'
-      - 'docs/content/features/addons.md'
-      - 'docs/content/features/tables.md'
+      - 'docs/content/addons/contract-reference/**'
+      - 'docs/content/addons/catalogue/work/tables.md'
+      - 'docs/content/addons/tables-reference.md'
+      - 'docs/content/addons/manage-addons.md'
+      - 'docs/content/addons/install-and-update.md'
+      - 'docs/content/addons/catalogue/work/sandbox-settings.md'
       - 'Makefile'
       - 'scripts/**'
+      - 'examples/addon-hello/**'
       - '.github/actions/**'
 
 concurrency:
@@ -74,6 +97,33 @@ permissions:
   contents: read
 
 jobs:
+  inventory:
+    # An early check that fails before the shared fixtures are built: a Ginkgo spec
+    # added or removed without the matching entry in scripts/addons/suites.json.
+    name: Ginkgo case inventories match the specs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Clone
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libopus-dev
+      - name: Compare the inventories with the specs
+        # The tests of some suites import the HTTP server, which embeds the built
+        # UI. A dry run does not serve it, so an empty placeholder is enough.
+        run: |
+          mkdir -p core/http/react-ui/dist
+          touch core/http/react-ui/dist/index.html
+          make addons-inventory
+
   prepare:
     name: prepare shared production fixtures
     runs-on: ubuntu-24.04
@@ -83,6 +133,10 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Free disk space
+        # prepare.sh stops below 20 GiB free. The hosted runner image ships
+        # toolchains this job never uses; remove them before anything installs.
+        run: sh scripts/ci/free-runner-disk.sh
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
@@ -99,12 +153,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential libopus-dev unzip curl
       - name: Install protoc
-        # prepare.sh requires exactly libprotoc 26.1.
-        run: |
-          curl -L -s https://github.com/protocolbuffers/protobuf/releases/download/v26.1/protoc-26.1-linux-x86_64.zip -o protoc.zip
-          sudo unzip -j -d /usr/local/bin protoc.zip bin/protoc
-          rm protoc.zip
-          protoc --version
+        run: bash .github/scripts/install-protoc-26.1.sh
       - name: Prepare the build toolchain
         # The producer installs build inputs only; consumers install Chromium.
         run: sh scripts/addons/prepare.sh --prepare-build
@@ -120,6 +169,34 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  out-of-tree:
+    # An add-on in another repository: the example is copied out of the checkout,
+    # built against it, packed with --root and checked. It needs the network for
+    # go mod tidy, so it does not run inside the offline suites above.
+    name: add-on outside the checkout
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Clone
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Install protoc
+        run: bash .github/scripts/install-protoc-26.1.sh
+      - name: Generate the backend protocol code
+        run: |
+          make install-go-tools
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          mkdir -p pkg/grpc/proto
+          protoc --experimental_allow_proto3_optional -Ibackend/ --go_out=pkg/grpc/proto/ --go_opt=paths=source_relative --go-grpc_out=pkg/grpc/proto/ --go-grpc_opt=paths=source_relative backend/backend.proto
+      - name: Build, pack and check the example add-on
+        run: sh scripts/addons/outoftree_test.sh
+
   suites:
     needs: prepare
     name: ${{ matrix.group }}
@@ -131,13 +208,13 @@ jobs:
         include:
           # Go suites over the owner, the carrier, the gateway and the policy.
           - group: contracts and gateway
-            suites: prerequisites contracts catalog packages lifecycle runtime gateway policy proposals artifacts apps
+            suites: prerequisites contracts catalog packages lifecycle runtime gateway oauth policy proposals artifacts apps
           # Browser suites over the host pages of the add-ons.
           - group: host pages
             suites: gallery-ui esm-ui host-slots library-sources updates recovery
           # Two frontends and an owner, with real authentication.
           - group: foundation
-            suites: foundation-acceptance
+            suites: foundation-acceptance distribution-acceptance access-acceptance
           # The Tables add-on: stores, tools and administration.
           - group: tables
             suites: tables-databases tables-schema tables-rows tables-tools tables-admin
@@ -149,6 +226,10 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Free disk space
+        # prepare.sh stops below 20 GiB free. The hosted runner image ships
+        # toolchains this job never uses; remove them before anything installs.
+        run: sh scripts/ci/free-runner-disk.sh
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
@@ -165,12 +246,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential libopus-dev unzip curl
       - name: Install protoc
-        # prepare.sh requires exactly libprotoc 26.1.
-        run: |
-          curl -L -s https://github.com/protocolbuffers/protobuf/releases/download/v26.1/protoc-26.1-linux-x86_64.zip -o protoc.zip
-          sudo unzip -j -d /usr/local/bin protoc.zip bin/protoc
-          rm protoc.zip
-          protoc --version
+        run: bash .github/scripts/install-protoc-26.1.sh
       - name: Prepare the toolchain
         # Downloads the Go modules, installs the pinned protobuf plugins, runs
         # npm ci and installs the Playwright Chromium. Nothing later reaches
@@ -186,6 +262,15 @@ jobs:
         run: |
           python3 scripts/ci/fixtures.py unpack
           sh scripts/addons/prepare.sh --check
+      - name: Allow unprivileged user namespaces
+        # The distribution suite runs its servers in a network namespace with
+        # only a loopback interface. Ubuntu 24.04 restricts the user namespace
+        # that this needs without privileges.
+        if: contains(matrix.suites, 'distribution-acceptance')
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Run the suites
         env:
           SUITES: ${{ matrix.suites }}

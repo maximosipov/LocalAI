@@ -15,6 +15,8 @@ import (
 	"github.com/mudler/cogito/clients"
 
 	"github.com/mudler/LocalAI/core/http/auth"
+	"github.com/mudler/LocalAI/core/priority"
+	"github.com/mudler/LocalAI/core/privacy"
 )
 
 // maxRewriteBody caps a request body that LLMWith reads to add its fields. A
@@ -33,6 +35,15 @@ const nodeHeader = "X-LocalAI-Node"
 // Params are the sampling fields and the usage hook of one chat's model
 // client. A nil pointer or an empty string leaves the model's own default.
 type Params struct {
+	// Privacy is the incognito level of the chat. Every request of the client
+	// carries it in its context, so the chat route keeps what the level
+	// allows (no trace, counters only, for zero-retention).
+	Privacy privacy.Level
+	// Priority is the class the backend serves the chat's requests with
+	// (core/priority): Interactive when a person waits, Batch for work that
+	// runs on its own. It rides in the request context, which the chat route
+	// trusts only from the internal user, so it needs a user.
+	Priority        priority.Class
 	Temperature     *float64
 	TopP            *float64
 	TopK            *int
@@ -40,6 +51,11 @@ type Params struct {
 	// OnUsage, when set, is called once for each model request that reports
 	// token counts. It asks the route for stream usage and timings.
 	OnUsage func(Usage)
+	// StartInference opens a call, including any internal loading retries.
+	StartInference func() InferenceCall
+	// OnLoading, when set, is called each time a request finds the model
+	// still loading, before the client waits and asks again.
+	OnLoading func(Loading)
 	// TakeVideos, when set, is asked for each chat request. The data: URIs it
 	// returns are added to the last user message as video_url parts. The agent
 	// harness drops audio and video parts, so videos go in here, once, with
@@ -53,6 +69,14 @@ type Params struct {
 	// describe_image. The last user message keeps its images for every
 	// request of its turn, tool calls included.
 	OnlyLastImages bool
+	// PreserveThinking asks the model's chat template to keep the reasoning
+	// of earlier turns (chat_template_kwargs.preserve_thinking). A template
+	// that keeps the reasoning of the last turn only renders every earlier
+	// answer again without it when a new turn starts: the prompt then changes
+	// from the first answer of the turn before, and the server evaluates
+	// everything after it again instead of reusing its cache. A template that
+	// does not know the argument ignores it.
+	PreserveThinking bool
 }
 
 // OlderImageNote takes the place of the images of an earlier user message.
@@ -78,18 +102,21 @@ type Usage struct {
 // LLMWith is LLM with the chat's own settings added to every request.
 func (p *Provider) LLMWith(user *auth.User, model string, params Params) cogito.LLM {
 	llm := clients.NewLocalAILLM(model, "", baseURL)
-	client := p.transport.Client(user)
+	client := p.transport.ClientOnLoading(user, params.OnLoading)
 	if params.isZero() {
 		llm.SetHTTPClient(client)
 		return llm
 	}
 	client.Transport = &paramsTransport{next: client.Transport, params: params}
 	llm.SetHTTPClient(client)
+	if params.StartInference != nil {
+		return &inferenceClient{LocalAIClient: llm, start: params.StartInference}
+	}
 	return llm
 }
 
 func (p Params) isZero() bool {
-	return p.Temperature == nil && p.TopP == nil && p.TopK == nil && p.ReasoningEffort == "" && p.OnUsage == nil && p.TakeVideos == nil && !p.OnlyLastImages
+	return p.Privacy == privacy.Normal && p.Priority == priority.Default && p.Temperature == nil && p.TopP == nil && p.TopK == nil && p.ReasoningEffort == "" && p.OnUsage == nil && p.StartInference == nil && p.TakeVideos == nil && !p.OnlyLastImages && !p.PreserveThinking
 }
 
 type paramsTransport struct {
@@ -98,6 +125,12 @@ type paramsTransport struct {
 }
 
 func (t *paramsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.params.Privacy.Incognito() {
+		req = req.WithContext(privacy.WithLevel(req.Context(), t.params.Privacy))
+	}
+	if t.params.Priority != priority.Default {
+		req = req.WithContext(priority.WithClass(req.Context(), t.params.Priority))
+	}
 	if req.Method != http.MethodPost || !strings.HasSuffix(req.URL.Path, "/chat/completions") || req.Body == nil {
 		return t.next.RoundTrip(req)
 	}
@@ -123,10 +156,16 @@ func (t *paramsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	start := time.Now()
 	resp, err := t.next.RoundTrip(req)
-	if err != nil || t.params.OnUsage == nil || resp.StatusCode/100 != 2 {
+	if err != nil || resp.StatusCode/100 != 2 {
 		return resp, err
 	}
 	node := resp.Header.Get(nodeHeader)
+	if routed, ok := req.Context().Value(routeKey{}).(func(string)); ok && node != "" && req.Context().Err() == nil {
+		routed(node)
+	}
+	if t.params.OnUsage == nil {
+		return resp, nil
+	}
 	report := t.params.OnUsage
 	resp.Body = &usageBody{rc: resp.Body, start: start, report: func(u Usage) {
 		u.Node = node
@@ -163,6 +202,9 @@ func (t *paramsTransport) rewrite(raw []byte) ([]byte, error) {
 	if err == nil && t.params.ReasoningEffort != "" {
 		err = set("reasoning_effort", t.params.ReasoningEffort)
 	}
+	if err == nil && t.params.PreserveThinking {
+		err = setTemplateKwarg(m, "preserve_thinking", true)
+	}
 	if err == nil && t.params.OnUsage != nil && string(m["stream"]) == "true" {
 		err = set("stream_options", map[string]bool{"include_usage": true})
 	}
@@ -176,6 +218,24 @@ func (t *paramsTransport) rewrite(raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("studio provider: set the chat settings: %w", err)
 	}
 	return json.Marshal(m)
+}
+
+// setTemplateKwarg sets one chat_template_kwargs key of the request and keeps
+// the others.
+func setTemplateKwarg(m map[string]json.RawMessage, key string, v any) error {
+	kw := map[string]any{}
+	if raw, ok := m["chat_template_kwargs"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &kw); err != nil {
+			return err
+		}
+	}
+	kw[key] = v
+	b, err := json.Marshal(kw)
+	if err != nil {
+		return err
+	}
+	m["chat_template_kwargs"] = b
+	return nil
 }
 
 // addVideos appends video_url parts to the last user message of the request.

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mudler/LocalAI/core/services/workerctl"
 	"github.com/mudler/LocalAI/internal"
 	"github.com/mudler/LocalAI/pkg/system"
 	"github.com/mudler/LocalAI/pkg/xsysinfo"
@@ -17,9 +18,12 @@ import (
 
 var (
 	totalAvailableVRAM  = xsysinfo.TotalAvailableVRAM
+	hasUnifiedMemory    = xsysinfo.HasUnifiedMemory
 	getGPUAggregateInfo = xsysinfo.GetGPUAggregateInfo
 	getSystemRAMInfo    = xsysinfo.GetSystemRAMInfo
 	getCPUInfo          = xsysinfo.GetCPUInfo
+	defaultThreads      = xsysinfo.DefaultThreads
+	readGPUTelemetry    = xsysinfo.ReadGPUTelemetry
 )
 
 func clampCPUUsage(usage float64) float64 {
@@ -98,14 +102,38 @@ func (cfg *Config) advertiseAddr() string {
 	return fmt.Sprintf("%s:%d", cmp.Or(hostname, "localhost"), cfg.effectiveBasePort())
 }
 
+// hasRoutableAddress reports whether the operator started this worker with an
+// address that the frontends can reach (--addr or --advertise-addr). Such a
+// worker can be reached by a frontend that dials, and it registers its address.
+// A worker without one is reached only through its tunnel.
+func (cfg *Config) hasRoutableAddress() bool {
+	return cfg.Addr != "" || cfg.AdvertiseAddr != ""
+}
+
+// bindHost returns the host that this worker binds its backend processes and its
+// file-transfer server to.
+//
+// A worker that holds no NATS route and has no routable address is reached
+// through its tunnel only, and binds loopback. Nothing dials it, and an open port
+// that nothing uses is surface. A worker with a routable address binds all
+// interfaces, because a frontend can dial it. A worker on NATS binds all
+// interfaces whatever its address: the frontends reach its backends by dialling
+// the address it registers.
+func (cfg *Config) bindHost(holdsNATS bool) string {
+	if !holdsNATS && !cfg.hasRoutableAddress() {
+		return loopbackHost
+	}
+	return "0.0.0.0"
+}
+
 // resolveHTTPAddr returns the address to bind the HTTP file transfer server to.
 // Uses basePort-1 so it doesn't conflict with dynamically allocated gRPC ports
 // which grow upward from basePort.
-func (cfg *Config) resolveHTTPAddr() string {
+func (cfg *Config) resolveHTTPAddr(bindHost string) string {
 	if cfg.HTTPAddr != "" {
 		return cfg.HTTPAddr
 	}
-	return fmt.Sprintf("0.0.0.0:%d", cfg.effectiveBasePort()-1)
+	return fmt.Sprintf("%s:%d", bindHost, cfg.effectiveBasePort()-1)
 }
 
 // advertiseHTTPAddr returns the HTTP address the frontend should use to reach
@@ -126,15 +154,7 @@ func (cfg *Config) advertiseHTTPAddr() string {
 
 // registrationBody builds the JSON body for node registration.
 func (cfg *Config) registrationBody() map[string]any {
-	nodeName := cfg.NodeName
-	if nodeName == "" {
-		hostname, err := os.Hostname()
-		if err != nil {
-			nodeName = fmt.Sprintf("node-%d", os.Getpid())
-		} else {
-			nodeName = hostname
-		}
-	}
+	nodeName := cfg.nodeName()
 
 	// Detect GPU info for VRAM-aware scheduling
 	totalVRAM, err := totalAvailableVRAM()
@@ -165,17 +185,23 @@ func (cfg *Config) registrationBody() map[string]any {
 		maxReplicas = 1
 	}
 	body := map[string]any{
-		"name":                   nodeName,
-		"address":                cfg.advertiseAddr(),
-		"http_address":           cfg.advertiseHTTPAddr(),
+		"name":         nodeName,
+		"address":      cfg.advertiseAddr(),
+		"http_address": cfg.advertiseHTTPAddr(),
+		// Says if the two addresses above can be reached. The frontend drops them
+		// when this is false.
+		"routable":               cfg.hasRoutableAddress(),
 		"total_vram":             totalVRAM,
 		"available_vram":         totalVRAM, // initially all VRAM is available
 		"gpu_vendor":             gpuVendor,
 		"gpu_compute_capability": gpuComputeCap,
 		"capability":             capability,
 		"max_replicas_per_model": maxReplicas,
+		"node_weight":            cfg.NodeWeight,
+		"split_server":           cfg.SplitServer, // the admin's choice on the frontend wins
 		"version":                internal.Version,
 		"commit":                 internal.Commit,
+		"reclaim_protocol":       workerctl.ReclaimProtocol,
 	}
 
 	// Report free space on the filesystem that backs the MODELS directory.
@@ -199,6 +225,10 @@ func (cfg *Config) registrationBody() map[string]any {
 	if cfg.VRAMBudget != "" {
 		body["vram_budget"] = cfg.VRAMBudget
 	}
+	cfg.addMemoryLimits(body)
+	if hasUnifiedMemory() {
+		body["unified_memory"] = true
+	}
 
 	// Report system RAM independently from VRAM so both discrete-GPU and
 	// unified-memory workers expose the capacity visible to the host.
@@ -209,9 +239,11 @@ func (cfg *Config) registrationBody() map[string]any {
 		body["total_ram"] = ramInfo.Total
 		body["available_ram"] = ramInfo.Available
 	}
-	if cfg.RegistrationToken != "" {
-		body["token"] = cfg.RegistrationToken
-	}
+	// The registration client adds the registration token and the join token.
+
+	// The thread count this worker would use for a model that sets none. The
+	// frontend has its own CPU, so it cannot know this one.
+	body["default_threads"] = defaultThreads()
 
 	if cpuInfo, err := getCPUInfo(); err != nil {
 		xlog.Debug("Failed to sample worker CPU for registration", "error", err)
@@ -241,17 +273,17 @@ func (cfg *Config) registrationBody() map[string]any {
 
 // heartbeatBody returns the current VRAM/RAM stats for heartbeat payloads.
 //
-// When aggregate VRAM usage is unknown (no GPU, or temporary detection
-// failure), we deliberately OMIT available_vram so the frontend keeps its
+// When aggregate VRAM usage is unknown (no GPU, a temporary detection
+// failure, or a GPU whose memory in use the OS does not report), we deliberately OMIT available_vram so the frontend keeps its
 // last good value — overwriting with 0 makes the UI show the node as "fully
 // used", while reporting total-as-available lies to the scheduler about
 // free capacity.
 func (cfg *Config) heartbeatBody() map[string]any {
 	// The incarnation lets the controller learn that this worker restarted, and
 	// so that every load operation of the previous process ended.
-	body := map[string]any{"worker_incarnation": workerIncarnation}
+	body := map[string]any{"worker_incarnation": workerIncarnation, "reclaim_protocol": workerctl.ReclaimProtocol}
 	aggregate := getGPUAggregateInfo()
-	if aggregate.TotalVRAM > 0 {
+	if aggregate.TotalVRAM > 0 && !aggregate.UsageUnknown {
 		body["available_vram"] = aggregate.FreeVRAM
 	}
 
@@ -281,5 +313,46 @@ func (cfg *Config) heartbeatBody() map[string]any {
 		body["cpu_usage_percent"] = clampCPUUsage(cpuInfo.UsagePercent)
 		body["cpu_load_1"] = cpuInfo.Load1
 	}
+
+	// GPU utilisation, power draw and temperature, when the platform gives
+	// them. Each one that is unknown is left out, never sent as zero. The power
+	// is the reading of the GPU itself, not an estimate of the whole machine.
+	readGPUTelemetry().AddTo(body)
 	return body
+}
+
+// addMemoryLimits reports the memory settings the worker's env sets. A value
+// that does not parse is left out with a warning: the cluster value applies.
+func (cfg *Config) addMemoryLimits(body map[string]any) {
+	if v := strings.TrimSpace(cfg.MaxActiveBackends); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			body["max_active_backends"] = n
+		} else {
+			xlog.Warn("Ignoring LOCALAI_MAX_ACTIVE_BACKENDS: not a whole number of 0 or more", "value", v)
+		}
+	}
+	if v := strings.TrimSpace(cfg.ModelSwap); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			body["model_swap"] = b
+		} else {
+			xlog.Warn("Ignoring LOCALAI_MODEL_SWAP: not true or false", "value", v)
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(cfg.DistributedMemoryEviction)); v != "" && v != "inherit" {
+		switch v {
+		case "allow", "true", "on", "1":
+			body["distributed_memory_eviction"] = "allow"
+		case "never", "false", "off", "0":
+			body["distributed_memory_eviction"] = "never"
+		default:
+			xlog.Warn("Ignoring LOCALAI_DISTRIBUTED_MEMORY_EVICTION: not allow, never or inherit", "value", v)
+		}
+	}
+	if v := strings.TrimSpace(cfg.MemoryReclaimerThreshold); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && f <= 1 {
+			body["memory_reclaimer_threshold"] = f
+		} else {
+			xlog.Warn("Ignoring LOCALAI_MEMORY_RECLAIMER_THRESHOLD: not a number in (0, 1]", "value", v)
+		}
+	}
 }

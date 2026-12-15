@@ -65,51 +65,30 @@ func resolveProfile(ctx context.Context, files []FileInput, sizeResolver SizeRes
 	return p
 }
 
+// hasArchitecture reports whether the VRAM figure comes from GGUF header
+// values (layers, width) and not from the size-only rule of thumb.
+func (p modelProfile) hasArchitecture() bool {
+	return p.ggufSize > 0 && p.meta != nil && (p.meta.BlockCount > 0 || p.meta.EmbeddingLength > 0)
+}
+
 // computeVRAM is pure arithmetic — no I/O. Returns VRAM bytes for a given
 // model profile and context length.
 func computeVRAM(p modelProfile, ctxLen uint32, opts EstimateOptions) uint64 {
-	kvQuantBits := opts.KVQuantBits
-	if kvQuantBits == 0 {
-		kvQuantBits = 16
-	}
-
 	if p.ggufSize > 0 {
 		meta := p.meta
 		if meta != nil && (meta.BlockCount > 0 || meta.EmbeddingLength > 0) {
-			nLayers := meta.BlockCount
-			if nLayers == 0 {
-				nLayers = 32
-			}
-			dModel := meta.EmbeddingLength
-			if dModel == 0 {
-				dModel = 4096
-			}
-			headCountKV := meta.HeadCountKV
-			if headCountKV == 0 {
-				headCountKV = meta.HeadCount
-			}
-			if headCountKV == 0 {
-				headCountKV = 8
-			}
-			gpuLayers := opts.GPULayers
-			if gpuLayers <= 0 {
-				gpuLayers = int(nLayers)
-			}
-			bKV := uint32(kvQuantBits / 8)
-			if bKV == 0 {
-				bKV = 4
-			}
-
+			bitsK, bitsV := opts.kvBits()
 			M_model := p.ggufSize
-			M_KV := uint64(bKV) * uint64(dModel) * uint64(headCountKV) * uint64(ctxLen)
+			M_KV, _ := kvCacheBytes(meta, ctxLen, bitsK, bitsV)
 			P := M_model * 2
 			M_overhead := uint64(0.02*float64(P) + 0.15*1e9)
-			vramBytes := M_model + M_KV + M_overhead
-			if nLayers > 0 && gpuLayers < int(nLayers) {
+			nLayers := meta.BlockCount
+			gpuLayers := opts.GPULayers
+			if nLayers > 0 && gpuLayers > 0 && gpuLayers < int(nLayers) {
 				layerRatio := float64(gpuLayers) / float64(nLayers)
-				vramBytes = uint64(layerRatio*float64(M_model)) + M_KV + M_overhead
+				return uint64(layerRatio*float64(M_model)) + M_KV + M_overhead
 			}
-			return vramBytes
+			return M_model + M_KV + M_overhead
 		}
 		return sizeOnlyVRAM(p.ggufSize, ctxLen)
 	}
@@ -160,10 +139,19 @@ func EstimateMultiContext(ctx context.Context, files []FileInput, contextSizes [
 		SizeDisplay: FormatBytes(p.sizeBytes),
 		Estimates:   buildEstimates(p, contextSizes, opts),
 	}
+	if p.sizeBytes > 0 {
+		result.SizeSource = SizeFromFiles
+	}
 
 	if p.meta != nil && p.meta.MaximumContextLength > 0 {
 		result.ModelMaxContext = p.meta.MaximumContextLength
 	}
+	if p.meta != nil {
+		result.ExpertCount = p.meta.ExpertCount
+		result.BlockCount = p.meta.BlockCount
+	}
+	result.Meta = p.meta
+	result.Approximate = !p.hasArchitecture()
 
 	return result, nil
 }
@@ -300,6 +288,7 @@ func EstimateModelMultiContext(ctx context.Context, input ModelEstimateInput, co
 				SizeBytes:   sizeBytes,
 				SizeDisplay: FormatBytes(sizeBytes),
 				Estimates:   buildEstimates(modelProfile{sizeBytes: sizeBytes}, contextSizes, EstimateOptions{}),
+				Approximate: true,
 			}, nil
 		}
 	}
@@ -319,10 +308,45 @@ func EstimateModelMultiContext(ctx context.Context, input ModelEstimateInput, co
 				SizeBytes:   totalBytes,
 				SizeDisplay: FormatBytes(totalBytes),
 				Estimates:   buildEstimates(modelProfile{sizeBytes: totalBytes}, contextSizes, EstimateOptions{}),
+				Approximate: true,
 			}, nil
 		}
 	}
 
 	// 4. No estimation possible
 	return MultiContextEstimate{}, nil
+}
+
+// EstimateFromSize is the estimate of a model whose size is already known:
+// no file is read here. A GGUF model with metadata gets the exact KV cache
+// term; without it, or for another format, the size-only rule of thumb is used
+// and the result is marked approximate. It lets a caller read the header of
+// one quantization and reuse it for its siblings, which share the
+// architecture.
+func EstimateFromSize(sizeBytes uint64, gguf bool, meta *GGUFMeta, contexts []uint32, opts EstimateOptions) MultiContextEstimate {
+	if len(contexts) == 0 {
+		contexts = []uint32{8192}
+	}
+	p := modelProfile{sizeBytes: sizeBytes, meta: meta}
+	if gguf {
+		p.ggufSize = sizeBytes
+	}
+	res := MultiContextEstimate{
+		SizeBytes:   sizeBytes,
+		SizeDisplay: FormatBytes(sizeBytes),
+		Estimates:   buildEstimates(p, contexts, opts),
+		Approximate: !p.hasArchitecture(),
+	}
+	if meta != nil {
+		res.ModelMaxContext = meta.MaximumContextLength
+		res.BlockCount = meta.BlockCount
+		res.ExpertCount = meta.ExpertCount
+	}
+	return res
+}
+
+// ReadGGUFMetadata reads the architecture scalars of a remote GGUF file with
+// the shared cache the gallery estimates use.
+func ReadGGUFMetadata(ctx context.Context, uri string) (*GGUFMeta, error) {
+	return DefaultCachedGGUFReader().ReadMetadata(ctx, uri)
 }

@@ -1,15 +1,20 @@
 /* eslint-disable no-unused-vars -- components used only inside JSX look unused to this config, which has no eslint-plugin-react */
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect } from 'react'
 import { Link, useOutletContext, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useAuth } from '../context/AuthContext'
-import { profileApi, usageApi } from '../utils/api'
+import { myP2PApi, profileApi, usageApi, promptCacheApi } from '../utils/api'
 import { totalsOf, groupUsage, compactCount } from '../utils/traffic'
 import { timeUntil, initialOf } from '../utils/access'
-import { Button, Callout, EmptyState, LoadError, PageHeader, SkeletonRows, useLoad } from '../components/ui'
+import { Button, Callout, EmptyState, LoadError, Page, PageHeader, SkeletonRows, Tabs, useLoad } from '../components/ui'
+import ConfirmDialog from '../components/ConfirmDialog'
 import ApiKeysPanel from '../components/users/ApiKeysPanel'
-import { AboutYouTab, AppearanceTab } from '../components/wellknown/SettingsTabs'
+import { AboutYouTab, AppearanceTab, NavigationTab, SlotsTab, StringsTab } from '../components/wellknown/SettingsTabs'
+import DefaultsTab from '../components/wellknown/DefaultsTab'
+import SoundTab from '../components/wellknown/SoundTab'
 import MemoryTab from '../components/MemoryTab'
+import MemorySettings from '../components/MemorySettings'
+import MyDevicesPanel from '../components/p2p/MyDevicesPanel'
 import './access.css'
 
 const TABS = [
@@ -17,13 +22,21 @@ const TABS = [
   { id: 'security', labelKey: 'account.tabs.security' },
   { id: 'keys', labelKey: 'account.tabs.apiKeys' },
   { id: 'usage', labelKey: 'account.tabs.usage' },
+  // Shown only to a user with p2p_pair while the server shares over P2P.
+  { id: 'devices', labelKey: 'account.tabs.devices', pairing: true },
+  { id: 'cache', labelKey: 'account.tabs.promptCache' },
   { id: 'about', labelKey: 'account.tabs.about', files: true },
   { id: 'memory', labelKey: 'account.tabs.memory', files: true },
-  { id: 'appearance', labelKey: 'account.tabs.appearance', files: true },
+  { id: 'appearance', labelKey: 'account.tabs.appearance', files: true, browser: true },
+  { id: 'defaults', labelKey: 'account.tabs.defaults', files: true },
+  { id: 'navigation', labelKey: 'account.tabs.navigation', files: true },
+  { id: 'slots', labelKey: 'account.tabs.slots', files: true },
+  { id: 'strings', labelKey: 'account.tabs.strings', files: true },
+  { id: 'sound', labelKey: 'account.tabs.sound', files: true },
 ]
 
-// Wide tabs hold two cards side by side.
-const WIDE_TABS = new Set(['about'])
+// Wide tabs hold two cards side by side, or a form and its preview.
+const WIDE_TABS = new Set(['about', 'appearance', 'defaults', 'navigation', 'slots', 'strings', 'sound'])
 
 const WINDOW_WORDS = { '1m': 'minute', '5m': '5 minutes', '1h': 'hour', '6h': '6 hours', '1d': 'day', '7d': 'week', '30d': '30 days' }
 
@@ -81,7 +94,7 @@ function ProfileTab({ addToast }) {
         </span>
       </div>
       <div className="ac-actions">
-        <Button type="submit" variant="primary" icon="save" busy={saving} disabled={!name.trim() || !hasChanges}>
+        <Button type="submit" variant="primary" busy={saving} disabled={!name.trim() || !hasChanges}>
           {saving ? t('account.profile.saving') : t('account.profile.save')}
         </Button>
       </div>
@@ -163,6 +176,50 @@ function SecurityTab({ addToast }) {
         </Button>
       </div>
     </form>
+  )
+}
+
+// The cached prompts of the caller: the disk prompt cache keeps the prompt
+// tokens and the model state of long prompts. The user deletes them here;
+// DELETE /api/prompt-cache/mine also deletes those of the user's client keys.
+function PromptCacheTab({ addToast }) {
+  const { t } = useTranslation('auth')
+  const [confirm, setConfirm] = useState(false)
+  const [clearing, setClearing] = useState(false)
+
+  const clear = async () => {
+    setClearing(true)
+    try {
+      const res = await promptCacheApi.clearMine()
+      addToast(t('account.promptCache.cleared', { count: res?.files || 0 }), 'success')
+    } catch (err) {
+      addToast(err.message || t('account.promptCache.failed'), 'error')
+    } finally {
+      setClearing(false)
+      setConfirm(false)
+    }
+  }
+
+  return (
+    <div className="ac-form" data-testid="account-prompt-cache">
+      <p className="ac-hint">{t('account.promptCache.intro')}</p>
+      <p className="ac-hint">{t('account.promptCache.retention')}</p>
+      <div className="ac-actions">
+        <Button variant="danger" busy={clearing} onClick={() => setConfirm(true)} data-testid="account-prompt-cache-clear">
+          {t('account.promptCache.clear')}
+        </Button>
+      </div>
+      <ConfirmDialog
+        open={confirm}
+        danger
+        title={t('account.promptCache.confirmTitle')}
+        message={t('account.promptCache.confirmBody')}
+        confirmLabel={t('account.promptCache.clear')}
+        pending={clearing}
+        onConfirm={clear}
+        onCancel={() => setConfirm(false)}
+      />
+    </div>
   )
 }
 
@@ -249,60 +306,51 @@ export default function Account() {
   // Without accounts there is one user: the tabs of the well-known files still
   // apply, the account tabs do not. Those tabs need the chats, which hold the files.
   const filesTabs = hasFeature ? hasFeature('chats') : true
-  const tabs = TABS.filter(x => (authEnabled || x.files) && (!x.files || filesTabs))
+  // My devices: a device paired there signs in as the user, so it needs an
+  // account, the feature p2p_pair, and a server that shares over P2P.
+  const canPair = Boolean(authEnabled && user && hasFeature?.('p2p_pair'))
+  const pairing = useLoad(() => (canPair ? myP2PApi.me() : Promise.resolve(null)), [canPair])
+  const pairingOn = canPair && pairing.status === 'ready' && pairing.data?.available === true
+  const tabs = TABS.filter(x => (authEnabled || x.files) && (!x.files || x.browser || filesTabs) && (!x.pairing || pairingOn))
   const first = tabs[0]?.id
   const tab = tabs.some(x => x.id === params.get('tab')) ? params.get('tab') : first
-  const refs = useRef({})
 
   if (tabs.length === 0) {
     return (
-      <div className="page page--content ac-page">
+      <Page width="medium" className="ac-page">
         <EmptyState variant="unavailable" icon="user-settings" title={t('account.unavailable')} body={t('account.unavailableText')} />
-      </div>
+      </Page>
     )
   }
 
-  const select = (id, focus = false) => {
-    setParams(id === first ? {} : { tab: id }, { replace: true })
-    if (focus) refs.current[id]?.focus()
-  }
-  const onKey = (e) => {
-    const i = tabs.findIndex(x => x.id === tab)
-    if (e.key === 'ArrowRight') { e.preventDefault(); select(tabs[(i + 1) % tabs.length].id, true) }
-    else if (e.key === 'ArrowLeft') { e.preventDefault(); select(tabs[(i + tabs.length - 1) % tabs.length].id, true) }
-    else if (e.key === 'Home') { e.preventDefault(); select(tabs[0].id, true) }
-    else if (e.key === 'End') { e.preventDefault(); select(tabs[tabs.length - 1].id, true) }
-  }
+  const select = (id) => setParams(id === first ? {} : { tab: id }, { replace: true })
 
   return (
-    <div className={`page page--content ac-page${WIDE_TABS.has(tab) ? ' ac-page--wide' : ''}`} data-testid="account-page">
+    <Page width="medium" className={`ac-page${WIDE_TABS.has(tab) ? ' ac-page--wide' : ''}`} data-testid="account-page">
       <PageHeader
         title={t('account.title')}
         supporting={t(authEnabled ? 'account.subtitle' : 'account.subtitleLocal')}
         actions={authEnabled ? <span className="ac-me">{user?.name || user?.email} · {user?.role}</span> : null}
       />
 
-      <div className="dk-tabs" role="tablist" aria-label={t('account.title')} onKeyDown={onKey}>
-        {tabs.map(x => (
-          <button
-            key={x.id} ref={el => { refs.current[x.id] = el }} type="button" role="tab" id={`ac-tab-${x.id}`}
-            className="dk-tab" aria-selected={tab === x.id} aria-controls={`ac-panel-${x.id}`} tabIndex={tab === x.id ? 0 : -1}
-            onClick={() => select(x.id)}
-          >
-            {t(x.labelKey)}
-          </button>
-        ))}
-      </div>
+      <Tabs label={t('account.title')} idPrefix="ac" value={tab} onChange={select} items={tabs.map(x => ({ id: x.id, label: t(x.labelKey) }))} />
 
       <div className="dk-tabpanel" role="tabpanel" id={`ac-panel-${tab}`} aria-labelledby={`ac-tab-${tab}`}>
         {tab === 'profile' && <ProfileTab addToast={addToast} />}
         {tab === 'security' && <SecurityTab addToast={addToast} />}
-        {tab === 'keys' && <ApiKeysPanel addToast={addToast} intro={t('keys.accountIntro')} />}
+        {tab === 'keys' && <ApiKeysPanel addToast={addToast} intro={t('keys.accountIntro')} connect />}
         {tab === 'usage' && <UsageTab />}
+        {tab === 'devices' && <MyDevicesPanel me={pairing} isAdmin={user?.role === 'admin'} addToast={addToast} />}
+        {tab === 'cache' && <PromptCacheTab addToast={addToast} />}
         {tab === 'about' && <AboutYouTab />}
-        {tab === 'memory' && <MemoryTab addToast={addToast} />}
+        {tab === 'memory' && <MemorySettings addToast={addToast}><MemoryTab addToast={addToast} embedded /></MemorySettings>}
         {tab === 'appearance' && <AppearanceTab />}
+        {tab === 'defaults' && <DefaultsTab />}
+        {tab === 'navigation' && <NavigationTab />}
+        {tab === 'slots' && <SlotsTab />}
+        {tab === 'strings' && <StringsTab />}
+        {tab === 'sound' && <SoundTab />}
       </div>
-    </div>
+    </Page>
   )
 }

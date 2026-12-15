@@ -4,6 +4,7 @@
 package routes_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"fmt"
 	"io"
@@ -17,17 +18,24 @@ import (
 
 	"github.com/labstack/echo/v4"
 	"github.com/mudler/LocalAI/core/services/studio/files"
+	"github.com/mudler/LocalAI/core/services/studio/workspace"
 	"github.com/mudler/LocalAI/core/services/studio/workspace/blob"
 	"github.com/mudler/LocalAI/core/services/studio/workspace/gormstore"
+	"github.com/mudler/LocalAI/pkg/sqlitedb"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
+// A store from before the migration has no optional TrashReader.
+type legacyWorkspace struct {
+	workspace.Store
+	workspace.Purger
+}
+
 func newTestFiles(opts ...files.Option) *files.Service {
 	dsn := "file:" + filepath.Join(GinkgoT().TempDir(), "ws.db") + "?_busy_timeout=5000&_txlock=immediate"
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	db, err := sqlitedb.Open(dsn, &gorm.Config{})
 	Expect(err).NotTo(HaveOccurred())
 	blobs, err := blob.NewFS(filepath.Join(GinkgoT().TempDir(), "blobs"))
 	Expect(err).NotTo(HaveOccurred())
@@ -86,8 +94,12 @@ var _ = Describe("Chats files endpoints", func() {
 		Entry("move", http.MethodPost, "/api/chats/files/move"),
 		Entry("delete", http.MethodDelete, "/api/chats/files?path=/a"),
 		Entry("trash", http.MethodGet, "/api/chats/files/trash"),
+		Entry("trash preview", http.MethodGet, "/api/chats/files/trash/preview"),
+		Entry("trash entries", http.MethodGet, "/api/chats/files/trash/entries"),
+		Entry("trash count", http.MethodGet, "/api/chats/files/trash/count"),
 		Entry("empty the trash", http.MethodDelete, "/api/chats/files/trash"),
 		Entry("purge one trash entry", http.MethodDelete, "/api/chats/files/trash/3"),
+		Entry("extract", http.MethodPost, "/api/chats/files/extract"),
 		Entry("undo", http.MethodPost, "/api/chats/files/undo"),
 		Entry("history", http.MethodGet, "/api/chats/files/history"),
 		Entry("search", http.MethodGet, "/api/chats/files/search?q=a"),
@@ -127,6 +139,9 @@ var _ = Describe("Chats files endpoints", func() {
 	It("marks the folders LocalAI manages, and moves old settings files into LocalAI/ before listing the home", func() {
 		Expect(s.putFile("alice", "/ui.json", `{"theme":"light"}`).Code).To(Equal(http.StatusOK))
 		Expect(s.putFile("alice", "/Notes/a.txt", "mine").Code).To(Equal(http.StatusOK))
+		Expect(s.putFile("alice", "/Memory/index.md", "- home: Rome\n").Code).To(Equal(http.StatusOK))
+		Expect(s.putFile("alice", "/pages/demo/index.html", "<p>hi</p>").Code).To(Equal(http.StatusOK))
+		Expect(s.putFile("alice", "/.skills/greet/SKILL.md", "---\nname: greet\ndescription: d\n---\n").Code).To(Equal(http.StatusOK))
 		managed := func(dir string) map[string]string {
 			rec := s.do("alice", http.MethodGet, "/api/chats/files?path="+q(dir), nil)
 			Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
@@ -138,7 +153,11 @@ var _ = Describe("Chats files endpoints", func() {
 			}
 			return out
 		}
-		Expect(managed("/")).To(Equal(map[string]string{"Chats": "chats", "LocalAI": "localai", "Notes": ""}))
+		Expect(managed("/")).To(Equal(map[string]string{
+			"Chats": "chats", "LocalAI": "localai", "Notes": "",
+			"Memory": "memory", "pages": "pages", ".skills": "skills",
+		}))
+		Expect(managed("/Memory")).To(Equal(map[string]string{"index.md": ""}))
 		Expect(managed("/LocalAI")).To(Equal(map[string]string{"ui.json": "localai"}))
 		Expect(managed("/Notes")).To(Equal(map[string]string{"a.txt": ""}))
 	})
@@ -155,6 +174,25 @@ var _ = Describe("Chats files endpoints", func() {
 		Expect(s.putFile("alice", "/pic.png", "\x89PNG\r\n\x1a\n").Code).To(Equal(http.StatusOK))
 		img := s.do("alice", http.MethodGet, "/api/chats/files/content?path="+q("/pic.png")+"&inline=1", nil)
 		Expect(img.Header().Get("Content-Disposition")).To(HavePrefix("inline"))
+	})
+
+	It("serves a video inline with its type and byte ranges, so a background can play and seek", func() {
+		body := "0123456789abcdef"
+		for name, want := range map[string]string{"loop.mp4": "video/mp4", "loop.webm": "video/webm", "loop.mov": "video/quicktime"} {
+			Expect(s.putFile("alice", "/"+name, body).Code).To(Equal(http.StatusOK))
+			rec := s.do("alice", http.MethodGet, "/api/chats/files/content?path="+q("/"+name)+"&inline=1", nil)
+			Expect(rec.Code).To(Equal(http.StatusOK), name)
+			Expect(rec.Header().Get("Content-Type")).To(Equal(want), name)
+			Expect(rec.Header().Get("Content-Disposition")).To(HavePrefix("inline"), name)
+			Expect(rec.Header().Get("Accept-Ranges")).To(Equal("bytes"), name)
+		}
+		req := s.request("alice", http.MethodGet, "/api/chats/files/content?path="+q("/loop.mp4")+"&inline=1", nil)
+		req.Header.Set("Range", "bytes=4-7")
+		rec := httptest.NewRecorder()
+		s.e.ServeHTTP(rec, req)
+		Expect(rec.Code).To(Equal(http.StatusPartialContent))
+		Expect(rec.Header().Get("Content-Range")).To(Equal("bytes 4-7/16"))
+		Expect(rec.Body.String()).To(Equal("4567"))
 	})
 
 	It("serves an inline PDF for the preview pane with the same sandbox as every other type", func() {
@@ -198,6 +236,38 @@ var _ = Describe("Chats files endpoints", func() {
 		Expect(s.names("alice", "/")).NotTo(ContainElement("secret.txt"))
 	})
 
+	It("extracts an archive into a new folder, undoes it whole, and refuses a path that leaves the folder", func() {
+		zipOf := func(names ...string) string {
+			var b bytes.Buffer
+			w := zip.NewWriter(&b)
+			for _, n := range names {
+				f, _ := w.Create(n)
+				_, _ = f.Write([]byte("data " + n))
+			}
+			_ = w.Close()
+			return b.String()
+		}
+		Expect(s.putFile("alice", "/pack.zip", zipOf("a.txt", "d/b.txt")).Code).To(Equal(http.StatusOK))
+		rec := s.do("alice", http.MethodPost, "/api/chats/files/extract", map[string]any{"path": "/pack.zip"})
+		Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+		body := decodeJSON(rec)
+		Expect(body).To(HaveKeyWithValue("dest", "/pack"))
+		Expect(body).To(HaveKeyWithValue("files", BeNumerically("==", 2)))
+		Expect(s.names("alice", "/pack")).To(ConsistOf("a.txt", "d"))
+
+		rec = s.do("alice", http.MethodPost, "/api/chats/files/undo", map[string]any{"rev": body["rev"]})
+		Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+		Expect(s.names("alice", "/")).NotTo(ContainElement("pack"))
+
+		Expect(s.putFile("alice", "/evil.zip", zipOf("../x.txt")).Code).To(Equal(http.StatusOK))
+		rec = s.do("alice", http.MethodPost, "/api/chats/files/extract", map[string]any{"path": "/evil.zip"})
+		Expect(rec.Code).To(Equal(http.StatusBadRequest), rec.Body.String())
+		Expect(s.names("alice", "/")).NotTo(ContainElement("evil"))
+
+		Expect(s.do("alice", http.MethodPost, "/api/chats/files/extract", map[string]any{"path": "/missing.zip"}).Code).To(Equal(http.StatusNotFound))
+		Expect(s.do("bob", http.MethodPost, "/api/chats/files/extract", map[string]any{"path": "/pack.zip"}).Code).To(Equal(http.StatusNotFound))
+	})
+
 	It("keeps both files when a second upload does not start from the first", func() {
 		Expect(s.putFile("alice", "/a.txt", "one").Code).To(Equal(http.StatusOK))
 		rec := s.putFile("alice", "/a.txt", "two")
@@ -233,6 +303,60 @@ var _ = Describe("Chats files endpoints", func() {
 			Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
 			return decodeJSON(rec)
 		}
+
+		It("keeps the legacy list usable when the lightweight reads are unavailable", func() {
+			ws := newTestFiles().Store()
+			old := newStudioServerFiles(files.New(legacyWorkspace{ws, ws.(workspace.Purger)}))
+			Expect(old.putFile("alice", "/zero", "").Code).To(Equal(http.StatusOK))
+			Expect(old.do("alice", http.MethodDelete, "/api/chats/files?path=/zero", nil).Code).To(Equal(http.StatusOK))
+			for _, endpoint := range []string{"count", "entries"} {
+				rec := old.do("alice", http.MethodGet, "/api/chats/files/trash/"+endpoint, nil)
+				Expect(rec.Code).To(Equal(http.StatusServiceUnavailable))
+				Expect(rec.Body.String()).To(ContainSubstring("trash_index_not_ready"))
+			}
+			tr := decodeJSON(old.do("alice", http.MethodGet, "/api/chats/files/trash", nil))
+			Expect(tr["entries"]).To(HaveLen(1))
+			Expect(tr["totals"]).To(Equal(map[string]any{"files": 1.0, "folders": 0.0, "bytes": 0.0}))
+		})
+
+		It("denies Trash reads when the chats permission is revoked", func() {
+			for _, endpoint := range []string{"count", "entries", "preview"} {
+				Expect(s.do("carol", http.MethodGet, "/api/chats/files/trash/"+endpoint, nil).Code).To(Equal(http.StatusForbidden), endpoint)
+			}
+		})
+
+		It("pages visible revisions without sizes and previews only the selected deletion", func() {
+			const base = "/api/chats/files/trash/"
+			get := func(user, path string) map[string]any {
+				rec := s.do(user, http.MethodGet, base+path, nil)
+				Expect(rec.Code).To(Equal(http.StatusOK), rec.Body.String())
+				return decodeJSON(rec)
+			}
+			for _, p := range []string{"/a", "/b"} {
+				Expect(s.putFile("alice", p, "123").Code).To(Equal(http.StatusOK))
+				Expect(s.do("alice", http.MethodDelete, "/api/chats/files?path="+q(p), nil).Code).To(Equal(http.StatusOK))
+			}
+			Expect(get("alice", "count")).To(Equal(map[string]any{"count": 2.0}))
+			// Bob has never opened Files: his home has not been provisioned.
+			Expect(get("bob", "count")).To(Equal(map[string]any{"count": 0.0}))
+			Expect(get("bob", "entries")).To(Equal(map[string]any{"entries": []any{}, "next_cursor": nil}))
+			first := get("alice", "entries?limit=1")
+			entry := first["entries"].([]any)[0].(map[string]any)
+			Expect(entry).NotTo(HaveKey("bytes"))
+			Expect(entry["paths"]).To(Equal([]any{"/b"}))
+			Expect(first["next_cursor"]).To(Equal(entry["rev"]))
+			second := get("alice", fmt.Sprint("entries?limit=1&before=", entry["rev"]))
+			Expect(second).To(HaveKeyWithValue("next_cursor", BeNil()))
+			Expect(second["entries"].([]any)[0].(map[string]any)["paths"]).To(Equal([]any{"/a"}))
+			Expect(get("alice", "entries?before=1")["entries"]).To(Equal([]any{}))
+			path := fmt.Sprint("preview?rev=", entry["rev"])
+			Expect(get("alice", path)).To(Equal(map[string]any{"files": 1.0, "folders": 0.0, "bytes": 3.0}))
+			Expect(s.do("bob", http.MethodGet, base+path, nil).Code).To(Equal(http.StatusNotFound))
+			Expect(get("alice", "preview")).To(Equal(map[string]any{"files": 2.0, "folders": 0.0, "bytes": 6.0}))
+			for _, path := range []string{"entries?before=-1", "entries?before=x", "entries?limit=0", "preview?rev=", "preview?rev=x", "preview?rev=0"} {
+				Expect(s.do("alice", http.MethodGet, base+path, nil).Code).To(Equal(http.StatusBadRequest), path)
+			}
+		})
 
 		It("counts what the Trash holds, per entry and in total", func() {
 			Expect(s.putFile("alice", "/Docs/a.txt", "12345").Code).To(Equal(http.StatusOK))
@@ -336,6 +460,9 @@ var _ = Describe("Chats files endpoints", func() {
 			{http.MethodGet, "/api/chats/files"},
 			{http.MethodGet, "/api/chats/files/content?path=/a"},
 			{http.MethodGet, "/api/chats/files/trash"},
+			{http.MethodGet, "/api/chats/files/trash/preview"},
+			{http.MethodGet, "/api/chats/files/trash/entries"},
+			{http.MethodGet, "/api/chats/files/trash/count"},
 			{http.MethodDelete, "/api/chats/files/trash"},
 			{http.MethodGet, "/api/chats/files/history"},
 		} {

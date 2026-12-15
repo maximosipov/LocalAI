@@ -1,19 +1,19 @@
 /* eslint-disable no-unused-vars -- components used only inside JSX look unused to this config, which has no eslint-plugin-react */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Link, useOutletContext } from 'react-router-dom'
-import { useOperations } from '../hooks/useOperations'
+import { Link, useNavigate, useOutletContext } from 'react-router-dom'
+import { useActivityFeed } from '../hooks/useActivityFeed'
 import { useOperationActions, isRetryable } from '../hooks/useOperationActions'
+import { isAddonInstallOp } from '../utils/addonQueue'
 import { CANCEL_UNDO_MS, useUndoableCancel } from '../hooks/useUndoableCancel'
 import { backendsApi, modelsApi } from '../utils/api'
-import { addonUpgrades } from '../utils/addonUpgrades'
-import { useAddonUpgrades } from '../hooks/useAddonUpgrades'
-import { upgradeFailureWords } from '../components/addons/updateReview'
-import PageHeader from '../components/PageHeader'
+import AdminPage from '../components/admin/AdminPage'
+import AdminFilterBar from '../components/admin/AdminFilterBar'
 import OperationCard from '../components/OperationCard'
 import HomeUndoToast from '../components/home/HomeUndoToast'
 import Icon from '../components/Icon'
 import './operate.css'
+import { Button, EmptyState } from '../components/ui'
 
 const FILTERS = [
   { id: 'all', labelKey: 'activity.filter.all' },
@@ -82,33 +82,13 @@ export default function Activity() {
   const { t } = useTranslation('operate')
   const outlet = useOutletContext()
   const addToast = outlet?.addToast
-  const { t: ta } = useTranslation('addons')
-  const { operations: serverOperations, history: serverHistory, fetchHistory, clearHistory: clearServerHistory, cancelOperation: cancelServerOperation, pauseOperation } = useOperations()
+  const { operations, history, fetchHistory, clearHistory, cancelOperation, pauseOperation } = useActivityFeed()
   const { retry, dismiss } = useOperationActions(addToast)
+  const navigate = useNavigate()
+  // An add-on install is reviewed again on the Add-ons page, where its host
+  // access is shown; the link opens that review.
+  const reviewAddon = useCallback((op) => navigate(`/app/addons?review=${encodeURIComponent(op.name)}`), [navigate])
 
-  // Add-on upgrades are started and followed from this browser (see
-  // addonUpgrades), so they join the operations the server lists here and
-  // behave like them: progress, cancel, retry and dismiss.
-  const upgrades = useAddonUpgrades()
-  const operations = useMemo(() => [
-    ...serverOperations,
-    ...upgrades.live.map((op) => ({
-      ...op,
-      message: op.waiting
-        ? t('activity.upgradeWaiting', { seconds: Math.max(1, Math.round(op.waiting.nextMs / 1000)) })
-        : t('activity.upgradeVersions', { from: op.fromVersion || '?', to: op.toVersion || '?' }),
-      error: op.state === 'failed' ? upgradeFailureWords(op.errorKey, ta) : undefined,
-      isQueued: false,
-    })),
-  ], [serverOperations, upgrades.live, t, ta])
-  const history = useMemo(() => [
-    ...serverHistory,
-    ...upgrades.records.map((r) => ({ ...r, error: r.errorKey ? upgradeFailureWords(r.errorKey, ta) : '' })),
-  ].sort((a, b) => new Date(b.finishedAt).getTime() - new Date(a.finishedAt).getTime()), [serverHistory, upgrades.records, ta])
-  const cancelOperation = useCallback((jobID) => (
-    addonUpgrades.cancel(jobID) || cancelServerOperation(jobID)
-  ), [cancelServerOperation])
-  const clearHistory = useCallback(() => { addonUpgrades.clearRecords(); return clearServerHistory() }, [clearServerHistory])
   const [filter, setFilter] = useState('all')
 
   useEffect(() => { fetchHistory() }, [fetchHistory])
@@ -121,7 +101,8 @@ export default function Activity() {
   const startAgain = useCallback(async (record) => {
     try {
       if (record.nodeID) throw new Error(t('activity.startAgainNode'))
-      if (record.isBackend) await backendsApi.install(record.id || record.name)
+      if (record.isBackend && record.taskType === 'upgrade') await backendsApi.upgrade(record.id || record.name)
+      else if (record.isBackend) await backendsApi.install(record.id || record.name)
       else await modelsApi.install(record.id || record.name)
       addToast?.(t('activity.startedAgain', { name: record.name }), 'info')
     } catch (err) {
@@ -162,30 +143,24 @@ export default function Activity() {
   else supporting = t('activity.summaryIdle')
 
   return (
-    <div className="page page--wide op-page activity-page">
-      <PageHeader
-        title={t('activity.title')}
-        supporting={supporting}
-        actions={history.length > 0 ? (
-          <button type="button" className="dk-btn dk-btn--ghost" onClick={clearHistory}>
-            {t('activity.clearHistory')}
-          </button>
-        ) : null}
+    <AdminPage
+      className="op-page activity-page"
+      title={t('activity.title')}
+      supporting={supporting}
+      action={history.length > 0 ? (
+        <Button variant="ghost" onClick={clearHistory}>
+          {t('activity.clearHistory')}
+        </Button>
+      ) : null}
+    >
+      <AdminFilterBar
+        chips={{
+          label: t('activity.filterLabel'),
+          value: filter,
+          onChange: setFilter,
+          options: FILTERS.map(entry => ({ id: entry.id, label: t(entry.labelKey) })),
+        }}
       />
-
-      <div className="activity-filters" role="group" aria-label={t('activity.filterLabel')}>
-        {FILTERS.map((entry) => (
-          <button
-            key={entry.id}
-            type="button"
-            className="dk-chip activity-chip"
-            aria-pressed={filter === entry.id}
-            onClick={() => setFilter(entry.id)}
-          >
-            {t(entry.labelKey)}
-          </button>
-        ))}
-      </div>
 
       {liveOps.length > 0 && (
         <section className="activity-section" aria-labelledby="activity-live">
@@ -218,6 +193,7 @@ export default function Activity() {
                 operation={op}
                 onDismiss={dismiss}
                 onRetry={isRetryable(op) ? retry : undefined}
+                onReview={isAddonInstallOp(op) ? reviewAddon : undefined}
               />
             ))}
           </div>
@@ -236,18 +212,16 @@ export default function Activity() {
                 <span className="activity-row__name">
                   {record.name}
                   <small>{recordSummary(record, t)}</small>
+                  {Array.isArray(record.warnings) && record.warnings.map((line) => (
+                    <small key={line} className="activity-row__warn" data-testid="activity-row-warning">{line}</small>
+                  ))}
                 </span>
                 <span className="activity-row__when">{timeOfDay(record.finishedAt)}</span>
                 <span className="activity-row__acts">
                   {record.outcome === 'cancelled' && record.taskType !== 'deletion' && record.taskType !== 'staging' && !record.isAddon && (
-                    <button
-                      type="button"
-                      className="dk-btn dk-btn--ghost dk-btn--sm activity-row__resume"
-                      title={t('activity.startAgainTitle')}
-                      onClick={() => startAgain(record)}
-                    >
+                    <Button variant="ghost" size="sm" className="activity-row__resume" title={t('activity.startAgainTitle')} onClick={() => startAgain(record)}>
                       {t('activity.startAgain')}
-                    </button>
+                    </Button>
                   )}
                   <Link className="dk-link activity-row__action" to={record.isAddon ? '/app/addons' : record.isBackend ? '/app/backends' : '/app/models'}>
                     {record.isAddon ? t('activity.viewInAddons') : record.isBackend ? t('activity.viewInBackends') : t('activity.viewInModels')}
@@ -265,20 +239,26 @@ export default function Activity() {
           the line above them counts those same three, is simply false. */}
       {liveOps.length === 0 && failing.length === 0 && records.length === 0 && (
         filter === 'all' ? (
-          <div className="dk-empty activity-empty">
-            <div className="dk-empty-icon"><Icon name="download" /></div>
-            <h2 className="dk-empty-title activity-empty__title">{t('activity.emptyTitle')}</h2>
-            <p className="dk-empty-text activity-empty__body">{t('activity.emptyBody')}</p>
-            <Link className="dk-btn dk-btn--primary" to="/app/models">{t('activity.browseModels')}</Link>
-          </div>
+          <EmptyState
+            variant="first-run"
+            icon="download"
+            title={t('activity.emptyTitle')}
+            body={t('activity.emptyBody')}
+            actions={<>
+              <Button variant="primary" to="/app/models">{t('activity.browseModels')}</Button>
+            </>}
+          />
         ) : (
-          <div className="dk-empty activity-empty activity-empty--filtered">
-            <div className="dk-empty-icon"><Icon name="filter" /></div>
-            <h2 className="dk-empty-title activity-empty__title">{t('activity.emptyFiltered')}</h2>
-            <button type="button" className="dk-btn dk-btn--secondary" onClick={() => setFilter('all')}>
+          <EmptyState
+            variant="no-results"
+            icon="filter"
+            title={t('activity.emptyFiltered')}
+            actions={<>
+              <Button variant="secondary" onClick={() => setFilter('all')}>
               {t('activity.showAll')}
-            </button>
-          </div>
+              </Button>
+            </>}
+          />
         )
       )}
 
@@ -294,6 +274,6 @@ export default function Activity() {
           onExpire={cancelling.commit}
         />
       )}
-    </div>
+    </AdminPage>
   )
 }

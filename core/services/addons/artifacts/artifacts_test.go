@@ -51,6 +51,26 @@ type accounts struct {
 	mu   sync.Mutex
 	bad  map[string]error
 	hook func()
+	// denied are the "user/add-on" pairs the per-user add-on check refuses.
+	denied map[string]bool
+}
+
+func (a *accounts) deny(user, addonID string, on bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.denied == nil {
+		a.denied = map[string]bool{}
+	}
+	a.denied[user+"/"+addonID] = on
+}
+
+func (a *accounts) access(_ context.Context, actor contract.Actor, addonID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.denied[actor.UserID+"/"+addonID] {
+		return gateway.ErrForbidden
+	}
+	return nil
 }
 
 func (a *accounts) check(_ context.Context, actor contract.Actor) error {
@@ -269,6 +289,15 @@ func (s *spyAuthority) Admit(ctx context.Context, a contract.Actor, k policy.Res
 	})
 }
 
+func (s *spyAuthority) AdmitAddon(ctx context.Context, a contract.Actor, addonID string, run func(context.Context) error) error {
+	return s.Authority.AdmitAddon(ctx, a, addonID, func(c context.Context) error {
+		s.mu.Lock()
+		s.runs[a.UserID+"/*"] = c
+		s.mu.Unlock()
+		return run(c)
+	})
+}
+
 func (s *spyAuthority) run(user, resource string) context.Context {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -317,6 +346,7 @@ func openFixture(dir string, previous *fixture, tune ...func(*Limits)) *fixture 
 	Expect(err).NotTo(HaveOccurred())
 	f.policy = policy.New(f.store, policy.Options{
 		Revalidate:      f.accounts.check,
+		Access:          f.accounts.access,
 		CreateAuthority: func(context.Context, contract.Actor, string) error { return nil },
 		DrainTimeout:    5 * time.Second,
 	})
@@ -363,6 +393,12 @@ func files(dir string) []string {
 	var out []string
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() {
+			// The lock file is byte-range-locked while a store holds it; on
+			// Windows that makes even same-process reads fail. It is a
+			// sentinel, not data: skip it.
+			if strings.HasSuffix(d.Name(), lockName) {
+				return nil
+			}
 			out = append(out, p)
 		}
 		return nil
@@ -420,12 +456,18 @@ var _ = Describe("private artifact ingestion", func() {
 		for _, d := range []string{root, filepath.Join(root, blobDir), filepath.Join(root, stagingDir), filepath.Join(root, metaDir)} {
 			info, err := os.Stat(d)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o700)), d)
+			// Windows has no POSIX bits; a 0700 dir reports 0777 there.
+			if runtime.GOOS != "windows" {
+				Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o700)), d)
+			}
 		}
 		for _, p := range files(root) {
 			info, err := os.Stat(p)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(info.Mode().Perm()&0o077).To(BeZero(), p)
+			// Windows has no POSIX bits; a 0600 file reports 0666 there.
+			if runtime.GOOS != "windows" {
+				Expect(info.Mode().Perm()&0o077).To(BeZero(), p)
+			}
 		}
 		staged := f.stagedFiles()
 		Expect(staged).To(HaveLen(1))
@@ -1589,7 +1631,10 @@ var _ = Describe("artifact safety helpers", func() {
 		Expect(keys).To(Equal([]string{id}))
 		info, err := os.Stat(filepath.Join(root, blobDir, id))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o600)))
+		// Windows has no POSIX bits; a 0600 file reports 0666 there.
+		if runtime.GOOS != "windows" {
+			Expect(info.Mode().Perm()).To(Equal(os.FileMode(0o600)))
+		}
 		// Keys that are not host identifiers never reach the file system.
 		for _, key := range []string{"../x", "a/b", "", id + "/..", "A" + strings.Repeat("5", 32), "a" + strings.Repeat("5", 31)} {
 			Expect(s.Put(ctx, key, strings.NewReader("x"))).To(MatchError(ErrNotFound), key)

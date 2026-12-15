@@ -18,6 +18,8 @@ type LocalModelManager struct {
 	automaticallyInstallBackend bool
 	requireBackendIntegrity     bool
 	artifactMaterializer        config.ArtifactMaterializer
+	// instance names this frontend in the install journal of a gallery file.
+	instance string
 }
 
 // NewLocalModelManager creates a LocalModelManager from the application config.
@@ -29,6 +31,7 @@ func NewLocalModelManager(appConfig *config.ApplicationConfig, ml *model.ModelLo
 		automaticallyInstallBackend: appConfig.AutoloadBackendGalleries,
 		requireBackendIntegrity:     appConfig.RequireBackendIntegrity,
 		artifactMaterializer:        appConfig.ModelArtifactMaterializer,
+		instance:                    appConfig.Distributed.InstanceID,
 	}
 }
 
@@ -43,7 +46,12 @@ func (m *LocalModelManager) DeleteModel(name string) error {
 	if err := m.modelLoader.ShutdownModel(name); err != nil {
 		xlog.Warn("Failed to unload model during deletion", "model", name, "error", err)
 	}
-	return gallery.DeleteModelFromSystem(m.systemState, name)
+	err := gallery.DeleteModelFromSystem(m.systemState, name)
+	// Also after a partial delete: the configuration is removed first, so the
+	// model is gone even when a later file failed, and a stale record would
+	// only keep a dead name in the usage file.
+	m.modelLoader.ForgetModelUsage(name)
+	return err
 }
 
 func (m *LocalModelManager) InstallModel(ctx context.Context, op *ManagementOp[gallery.GalleryModel, gallery.ModelConfig], progressCb ProgressCallback) error {
@@ -52,7 +60,11 @@ func (m *LocalModelManager) InstallModel(ctx context.Context, op *ManagementOp[g
 		installedModel, err := gallery.InstallModel(ctx, m.systemState, op.GalleryElement.Name,
 			op.GalleryElement, op.Req.Overrides, progressCb, m.enforcePredownloadScans,
 			gallery.WithArtifactMaterializer(m.artifactMaterializer),
-			gallery.WithBackendAvailability(op.BackendAvailability))
+			gallery.WithBackendAvailability(op.BackendAvailability),
+			gallery.WithSpaceReserver(op.SpaceReserver),
+			gallery.WithSpaceReserverGate(op.SpaceReserverGate),
+			gallery.WithInstance(m.instance),
+			gallery.WithModelLock(op.ModelLock))
 		if err != nil {
 			return err
 		}
@@ -66,6 +78,10 @@ func (m *LocalModelManager) InstallModel(ctx context.Context, op *ManagementOp[g
 		opts := []gallery.InstallOption{
 			gallery.WithArtifactMaterializer(m.artifactMaterializer),
 			gallery.WithBackendAvailability(op.BackendAvailability),
+			gallery.WithSpaceReserver(op.SpaceReserver),
+			gallery.WithSpaceReserverGate(op.SpaceReserverGate),
+			gallery.WithInstance(m.instance),
+			gallery.WithModelLock(op.ModelLock),
 		}
 		if op.Variant != "" {
 			opts = append(opts, gallery.WithVariant(op.Variant))
@@ -78,7 +94,10 @@ func (m *LocalModelManager) InstallModel(ctx context.Context, op *ManagementOp[g
 		return installModelFromRemoteConfig(ctx, m.systemState, m.modelLoader, op.Req,
 			progressCb, m.enforcePredownloadScans, m.automaticallyInstallBackend, op.BackendGalleries, m.requireBackendIntegrity,
 			gallery.WithArtifactMaterializer(m.artifactMaterializer),
-			gallery.WithBackendAvailability(op.BackendAvailability))
+			gallery.WithBackendAvailability(op.BackendAvailability),
+			gallery.WithSpaceReserver(op.SpaceReserver),
+			gallery.WithSpaceReserverGate(op.SpaceReserverGate),
+			gallery.WithModelLock(op.ModelLock))
 	}
 }
 
@@ -110,12 +129,20 @@ func (b *LocalBackendManager) ListBackends() (gallery.SystemBackends, error) {
 	return gallery.ListSystemBackends(b.systemState)
 }
 
-// UpgradeBackend ignores op.ID and op.TargetNodeID: a single-node install
-// reports progress through the local progressCb already, and there is only
-// one node to target. Both fields only matter for distributed per-node
-// streaming/scoping (see DistributedBackendManager.UpgradeBackend).
+// UpgradeBackend uses an empty op.ID to identify the UpgradeChecker's
+// background operation, which backs off instead of waiting when the same
+// backend is busy. A single-node upgrade reports progress through the local
+// progressCb already, and TargetNodeID only matters for distributed per-node
+// scoping.
 func (b *LocalBackendManager) UpgradeBackend(ctx context.Context, op *ManagementOp[gallery.GalleryBackend, any], progressCb ProgressCallback) error {
-	return gallery.UpgradeBackend(ctx, b.systemState, b.modelLoader, b.backendGalleries, op.GalleryElementName, progressCb, b.requireBackendIntegrity)
+	var opts []gallery.UpgradeOption
+	if op.ID == "" {
+		opts = append(opts, gallery.WithSkipIfBackendBusy())
+	}
+	return gallery.UpgradeBackend(
+		ctx, b.systemState, b.modelLoader, b.backendGalleries,
+		op.GalleryElementName, progressCb, b.requireBackendIntegrity, opts...,
+	)
 }
 
 func (b *LocalBackendManager) CheckUpgrades(ctx context.Context) (map[string]gallery.UpgradeInfo, error) {
@@ -123,15 +150,22 @@ func (b *LocalBackendManager) CheckUpgrades(ctx context.Context) (map[string]gal
 }
 
 func (b *LocalBackendManager) InstallBackend(ctx context.Context, op *ManagementOp[gallery.GalleryBackend, any], progressCb ProgressCallback) error {
+	// A forced install replaces a build that works. Keep that build until the
+	// new one starts, as an upgrade does. The check runs only when a build is
+	// replaced, so a first install starts nothing.
+	var opts []gallery.BackendInstallOption
+	if op.Force {
+		opts = append(opts, gallery.WithStartCheck(gallery.LoaderStartCheck(b.modelLoader, op.GalleryElementName)))
+	}
 	if op.ExternalURI != "" {
 		return InstallExternalBackend(ctx, b.backendGalleries, b.systemState, b.modelLoader,
-			progressCb, op.ExternalURI, op.ExternalName, op.ExternalAlias, op.Force, b.requireBackendIntegrity)
+			progressCb, op.ExternalURI, op.ExternalName, op.ExternalAlias, op.Force, b.requireBackendIntegrity, opts...)
 	}
 	// op.Force distinguishes an explicit reinstall from an idempotent
 	// "make sure it's installed" op; the latter must not re-download an
 	// already-runnable backend (supervisors apply on every boot).
 	return gallery.InstallBackendFromGallery(ctx, b.backendGalleries, b.systemState,
-		b.modelLoader, op.GalleryElementName, progressCb, op.Force, b.requireBackendIntegrity)
+		b.modelLoader, op.GalleryElementName, progressCb, op.Force, b.requireBackendIntegrity, opts...)
 }
 
 func (b *LocalBackendManager) IsDistributed() bool { return false }

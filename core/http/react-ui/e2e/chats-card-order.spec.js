@@ -33,7 +33,7 @@ async function stub(page, state) {
   })
   await mockChat(page)
   const detail = (running) => ({ id: 'c1', title: 'Notes', model: 'qwen3-8b', kind: 'chat', created: AT, updated: AT, running, last_turn: running ? 'running' : 'done', pending: [] })
-  await page.route('**/api/chats/notifications/events', route => route.abort())
+  await page.route('**/api/notifications/events', route => route.abort())
   await page.route('**/api/chats/c1/events', route => route.abort())
   await page.route(/\/api\/chats\/c1\/messages(\?.*)?$/, route => route.fulfill({ json: { messages: state.messages } }))
   await page.route('**/api/chats/c1', route => route.fulfill({ json: detail(state.running) }))
@@ -69,7 +69,9 @@ for (const [name, size] of [['desktop', { width: 1440, height: 900 }], ['phone',
       await page.screenshot({ path: `test-results/card-order-${name}-persisted.png` })
       const b = await boxes(page)
       expect(b.cards).toBe(1)
-      expect(b.texts).toHaveLength(2)
+      // The first message came before a call: it is a note under the fold of the
+      // turn, which starts folded, so the final text is the one prose on the page.
+      expect(b.texts).toHaveLength(1)
       expect(b.card.top).toBeGreaterThanOrEqual(b.lastText.bottom - 1)
     })
 

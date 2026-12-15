@@ -77,11 +77,16 @@ var capabilitiesNotDeclared = map[string]string{
 	"UI":        "the page entry and assets are served from the package receipt, not through the gateway",
 	"Connector": "the connector kinds are read from the manifest by ConnectorKinds, and no gateway call depends on them",
 	"Network":   "the apps list reads the declared network from the receipt's manifest, and no gateway call depends on it",
+	"Client":    "the client routes are read from the running incarnation by the client proxy, and no gateway call depends on them",
 }
 
 // fillNonZero sets every field of v, recursively, to a value that differs from
-// the zero value.
-func fillNonZero(v reflect.Value) {
+// the zero value. A struct type that holds itself (an event field holds its
+// nested fields) is filled once on each path, so the fill ends.
+func fillNonZero(v reflect.Value) { fillNonZeroOn(v, map[reflect.Type]bool{}) }
+
+func fillNonZeroOn(v reflect.Value, path map[reflect.Type]bool) {
+	fillNonZero := func(x reflect.Value) { fillNonZeroOn(x, path) }
 	switch v.Kind() {
 	case reflect.Bool:
 		v.SetBool(true)
@@ -104,6 +109,11 @@ func fillNonZero(v reflect.Value) {
 		fillNonZero(e)
 		v.SetMapIndex(k, e)
 	case reflect.Struct:
+		if path[v.Type()] {
+			return
+		}
+		path[v.Type()] = true
+		defer delete(path, v.Type())
 		for _, field := range v.Fields() {
 			if field.CanSet() {
 				fillNonZero(field)

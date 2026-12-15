@@ -93,13 +93,14 @@
     "model": "Model",
     "noModel": "No model set",
     "tools": "Tools",
-    "memory": "Memory",
+    "memory": "Knowledge",
     "skills": "Skills",
     "instructions": "Instructions",
     "record": "Record",
     "addons": "Add-ons",
     "connector": "MCP connector",
-    "folder": "Folder"
+    "folder": "Folder",
+    "toolsNone": "No add-ons or MCP servers"
   },
   "chips": {
     "none": "None",
@@ -112,16 +113,20 @@
   },
   "templates": {
     "researcher": {
-      "label": "Research assistant"
+      "label": "Research assistant",
+      "description": "Searches, reads sources and writes short briefs."
     },
     "reviewer": {
-      "label": "Code reviewer"
+      "label": "Code reviewer",
+      "description": "Reviews a change and lists what to fix first."
     },
     "digest": {
-      "label": "Daily digest"
+      "label": "Daily digest",
+      "description": "Collects what is new on a topic and summarises it."
     },
     "blank": {
-      "label": "Blank"
+      "label": "Blank",
+      "description": "Empty. Start from scratch."
     }
   },
   "agent": {
@@ -145,7 +150,18 @@
       "trigger": "Started by a trigger",
       "connector": "Started by a connector"
     },
-    "backToList": "Back to agents"
+    "backToList": "Back to agents",
+    "bindings": "Connections",
+    "bindingsAll": "All connections",
+    "noBindings": "No messaging app is connected to this agent.",
+    "noBindingsLink": "Add one in Add-ons.",
+    "bindingState": {
+      "ok": "Running",
+      "off": "Off",
+      "attention": "Needs attention"
+    },
+    "openSettings": "Open settings",
+    "openSettingsFor": "Open settings of {{name}}"
   },
   "create": {
     "titleCreate": "Create agent",
@@ -184,19 +200,21 @@
       "BasicInfo": "Basic info",
       "ModelSettings": "Model",
       "PromptsGoals": "Instructions",
-      "MemorySettings": "Memory",
+      "MemorySettings": "Knowledge",
       "Skills": "Skills",
       "Addons": "Add-ons",
       "MCP": "MCP servers",
       "export": "Export",
       "Files": "Files",
       "Tools": "Tools",
-      "Grants": "Permissions"
+      "Notes": "Memory",
+      "Connections": "Connections",
+      "Effective": "Effective view",
+      "Uses": "What it can use",
+      "Plugins": "Plugins",
+      "Ports": "Takes and gives",
+      "Runs": "Runs at once"
     },
-    "grantsHelp": "What the agent may do beyond its tools. With no permission ticked, the agent keeps the defaults it had before permissions existed. Once you tick any, only the ticked ones work.",
-    "grantsDefault": "Defaults",
-    "countGrants": "{{count}} granted",
-    "grantSensitive": "needs care",
     "grantsNoticeTitle": "Some messaging features will turn off.",
     "grantsNotice": "This agent had no permission list, so it kept these on its messaging connections: {{grants}}. They stop working until you tick them here.",
     "grantsAddMissing": "Add the missing permissions",
@@ -211,13 +229,13 @@
     "instructionsHelp": "What the agent always follows. Every chat with it starts from this text.",
     "collections": "Collections",
     "collectionsHint": "Collection name",
-    "collectionsHelp": "The memory collections a chat with this agent may search. The list is exact: an empty list grants none.",
+    "collectionsHelp": "The collections a chat with this agent may search. The list is exact: an empty list grants none.",
     "skillsHelp": "The skills a chat with this agent may read. The list is exact: an empty list grants none.",
     "noSkills": "No skills yet.",
     "manageSkills": "Write or manage skills",
     "addonsHelp": "The add-ons whose tools a chat with this agent may use.",
     "noAddons": "No add-on offers tools to a model.",
-    "mcpHelp": "The MCP servers of the fixed model and the MCP connectors a chat with this agent may use.",
+    "mcpHelp": "The MCP connectors you defined and the MCP servers of the fixed model. Switch on the ones a chat with this agent may use.",
     "mcpServers": "MCP servers",
     "mcpHint": "Server name",
     "mcpConnectors": "MCP connectors",
@@ -243,14 +261,357 @@
     "networkHelp": "When a trigger or a connector runs this agent, its commands reach this much of the network, up to the limit an administrator set. A run never asks: a host outside it is blocked. A chat you start with this agent starts with it too.",
     "networkPresets": {
       "off": "Off",
-      "registries": "Package registries",
+      "registries": "Custom",
       "all": "All public sites"
     },
     "toolsSummary": "{{on}} of {{total}} on",
-    "toolsHelp": "Choose what a chat with this agent can use. These are the same switches as the Tools menu of a chat. A tool that is off is never offered to the model, and a chat with this agent cannot switch it on.",
+    "toolsHelp": "Choose what a chat with this agent can use, from three sources: tools LocalAI serves, add-ons and MCP servers. A tool that is off is never offered to the model. With no option ticked, the agent keeps the defaults it had on its messaging connections; once you tick any, only the ticked ones work.",
     "toolsHeading": "Tools of this agent",
     "skillsLater": "A chat with this agent reads only the skills that are on.",
-    "skillsHeading": "Skills of this agent"
+    "skillsHeading": "Skills of this agent",
+    "grantNames": {
+      "triggers_propose": "Also propose from messaging apps",
+      "triggers_run": "Let triggers start from messaging apps",
+      "talkback_channels": "Reply on known channels",
+      "files_upload": "Receive files from messaging apps"
+    },
+    "memoryOffUser": "Memory is off in your settings, so this agent reads and saves no notes, whatever you set here.",
+    "memoryOffFix": "Settings, Memory",
+    "nav": {
+      "label": "Sections",
+      "identity": "Identity",
+      "capabilities": "Capabilities",
+      "memory": "Memory and knowledge",
+      "advanced": "Advanced",
+      "connections": "Connections",
+      "effective": "Effective view",
+      "automation": "In automations",
+      "runs": "Runs"
+    },
+    "lead": {
+      "identity": "Who the agent is and how it behaves.",
+      "capabilities": "What the agent may use and reach.",
+      "memory": "What the agent remembers and what it can look up.",
+      "advanced": "Extra servers and export.",
+      "connections": "Which connections this agent may use.",
+      "effective": "What this agent can do right now.",
+      "automation": "What the agent takes and gives when it is a step of an automation.",
+      "runs": "How many runs of this agent may go at the same time."
+    },
+    "header": {
+      "unnamed": "Unnamed agent",
+      "modeEdit": "Edit agent",
+      "modeCreate": "New agent",
+      "summary": "Summary of this agent",
+      "files": "Files",
+      "filesTitle": "Go to the files and folders of this agent"
+    },
+    "status": {
+      "clean": "No unsaved changes",
+      "new": "Not created yet",
+      "unsaved": "Unsaved changes ({{count}})"
+    },
+    "preset": {
+      "label": "Tool level",
+      "loading": "Loading the tool list",
+      "current": "Level: {{name}}. Change a switch below and it becomes a custom mix.",
+      "custom": "Custom mix of switches. Pick a level to replace it.",
+      "applied": "Applied the {{name}} level",
+      "appliedBody": "The switches below changed. Nothing is saved until you save.",
+      "readonly": {
+        "title": "Look only",
+        "body": "Searches the web and your collections. No files, no commands, no triggers."
+      },
+      "assistant": {
+        "title": "Assistant",
+        "body": "Adds saved agents, triggers and suggested changes. No files, no commands."
+      },
+      "full": {
+        "title": "Full",
+        "body": "Every tool the server lists. Sensitive rights stay off."
+      }
+    },
+    "tpl": {
+      "applied": "Started from {{name}}",
+      "appliedBody": "The name, description, instructions and tools changed. Nothing is saved until you save.",
+      "tools": "Tools: {{level}}",
+      "noTools": "Tools: as they are"
+    },
+    "undo": "Undo",
+    "keep": "Keep",
+    "modelCaps": "What this model can do",
+    "modelChat": "Chat",
+    "connections": {
+      "addonsTitle": "Add-ons that use a connection",
+      "addonsNone": "No add-on needs a connection.",
+      "messagingTitle": "Where this agent is connected",
+      "messagingNone": "No messaging connection uses this agent yet. Save the agent, then add one.",
+      "messagingHelp": "Messaging connections are set on their own page.",
+      "allows_one": "allows {{count}} right",
+      "allows_other": "allows {{count}} rights",
+      "open": "Open",
+      "addonOff": "off",
+      "noneYet": "No connection yet.",
+      "add": "Add a connection",
+      "groupLabel": "Connections for {{name}}",
+      "chosenHelp": "Chats of this agent may use only the ticked connections.",
+      "perChat": "None ticked: each chat chooses its own.",
+      "summary_one": "{{count}} connection",
+      "summary_other": "{{count}} connections"
+    },
+    "more": "More actions",
+    "eff": {
+      "summaryOk": "Nothing is blocked.",
+      "summaryBlocked_one": "{{count}} thing is blocked.",
+      "summaryBlocked_other": "{{count}} things are blocked.",
+      "unsaved": "This list follows the form as it is now, including changes you have not saved.",
+      "unsavedConn": "Tools, memory and knowledge follow the form as it is now. Connection lines come from the saved agent and the saved connection.",
+      "state": {
+        "allowed": "Can",
+        "asks": "Asks first",
+        "off": "Off",
+        "blocked": "Blocked",
+        "info": "Note"
+      },
+      "more_one": "and {{count}} more",
+      "more_other": "and {{count}} more",
+      "fixHere": "Fix it here",
+      "fixOpen": "Open the page that fixes it",
+      "model": {
+        "fixed": "Runs on {{model}}.",
+        "any": "Uses the model picked in each chat."
+      },
+      "tools": {
+        "none": "No tools are on. It can only answer from what it knows.",
+        "some_one": "Can use {{count}} tool: {{names}}.",
+        "some_other": "Can use {{count}} tools: {{names}}.",
+        "blocked": "{{name}} is on but cannot work now. {{reason}}"
+      },
+      "skills": {
+        "some_one": "Can use {{count}} skill: {{names}}.",
+        "some_other": "Can use {{count}} skills: {{names}}.",
+        "withAddons_one": "Can use {{count}} skill that comes with an add-on: {{names}}.",
+        "withAddons_other": "Can use {{count}} skills that come with add-ons: {{names}}.",
+        "addonOff": "The skill {{name}} is on, but its add-on {{addon}} is off, so it does nothing. Switch the add-on on."
+      },
+      "files": {
+        "all": "Can reach all your files.",
+        "folders_one": "Can reach only the {{count}} folder you chose.",
+        "folders_other": "Can reach only the {{count}} folders you chose.",
+        "none": "Cannot reach any of your files."
+      },
+      "grants": {
+        "parentOff": "{{name}} is allowed, but it cannot work while {{parent}} is off. Turn {{parent}} on.",
+        "connection": "{{name}} is allowed for the agent, but not on this connection: {{connection}}",
+        "some_one": "Has {{count}} extra right: {{names}}.",
+        "some_other": "Has {{count}} extra rights: {{names}}.",
+        "unattended_one": "When nobody is watching, it may use {{count}} right on its own: {{names}}.",
+        "unattended_other": "When nobody is watching, it may use {{count}} rights on its own: {{names}}."
+      },
+      "memory": {
+        "userOff": "Memory is off in your Settings, so this agent reads and saves no notes, whatever it chooses here.",
+        "none": "Memory is off for this agent. It reads and saves no notes.",
+        "mine_and_own": "Reads your notes and its own, and saves to its own.",
+        "own": "Reads and saves only its own notes.",
+        "mine": "Reads your notes and saves to them.",
+        "asBefore": "Memory works as before: it reads notes when an add-on names Memory.",
+        "level": {
+          "auto": "Saves notes at once.",
+          "ask": "Saves notes (asks first): each note waits for you to confirm it.",
+          "always": "Saves notes, but every note waits for you, and nothing loosens that.",
+          "never": "Reads notes but saves none: your save level is Never.",
+          "agentAuto": "Saves notes at once and tells you, with an Undo. This is the agent's own choice."
+        },
+        "readsOnly": "Reads notes but cannot save.",
+        "connectionLimit": "Notes are not saved on these messaging connections: {{names}}."
+      },
+      "knowledge": {
+        "some_one": "Can search {{count}} collection: {{names}}.",
+        "some_other": "Can search {{count}} collections: {{names}}.",
+        "none": "No knowledge collections to search."
+      },
+      "connections": {
+        "unsaved": "Not used in messaging apps yet. Save the agent, then add a connection.",
+        "none": "Not used in any messaging app.",
+        "loading": "Checking {{name}}...",
+        "error": "Could not check {{name}}. Open it to see its permissions.",
+        "summary": "{{name}}: {{allowed}} allowed, {{blocked}} not allowed.",
+        "blocked": "{{name}} cannot use {{capability}}. {{message}}"
+      },
+      "addons": {
+        "noConnection": "{{name}} is on but cannot work now: you have no account for it. Add one.",
+        "stale": "{{name}} is on but cannot work now: the accounts saved for it are gone. Pick an account.",
+        "pick": "{{name}} is on but cannot work now: no account is chosen. A run with nobody there gets none of its tools.",
+        "resourcesNone": "{{name}} is on but cannot work now: no {{noun}} is ticked.",
+        "account": "{{name}} uses {{names}}.",
+        "resources": "{{name}} may use {{n}} {{plural}} and change {{w}}.",
+        "resourcesRead": "{{name}} may read {{n}} {{plural}} and change none."
+      },
+      "mcp": {
+        "ignored": "{{name}} is in the agent's MCP servers, but nothing by that name is defined, so it is ignored. Remove it."
+      }
+    },
+    "try": {
+      "open": "Try it",
+      "title": "Try this agent",
+      "desc": "Send a message to a test chat that uses the settings in this form. Nothing is saved.",
+      "noModel": "No chat model is installed. Install or pick a model first.",
+      "defaultModel": "No model is set, so the test uses {{model}}.",
+      "skipped": "The test does not use: {{what}}. Those belong to a saved agent.",
+      "skip": {
+        "grants": "permissions",
+        "memory": "memory",
+        "knowledge": "knowledge collections",
+        "folders": "shared folders"
+      },
+      "empty": "Send a message to start.",
+      "role": {
+        "user": "You",
+        "assistant": "Agent",
+        "tool": "Tool"
+      },
+      "toolRan": "Used a tool: {{name}}",
+      "working": "Working...",
+      "label": "Message to the agent",
+      "placeholder": "Ask something this agent should handle",
+      "send": "Send",
+      "stop": "Stop",
+      "deleted": "The test chat is deleted when you close this panel.",
+      "chatTitle": "Test of {{name}}",
+      "failed": "The test failed: {{message}}",
+      "slow": "The agent is still working. Stop it or close the panel."
+    },
+    "uses": {
+      "presetNote": "A level sets the built-in tools and permissions only. Add-ons, accounts, MCP servers and skills stay as they are.",
+      "needsSummary_one": "{{count}} add-on cannot work yet",
+      "needsSummary_other": "{{count}} add-ons cannot work yet",
+      "builtins": {
+        "title": "Built-in tools",
+        "lead": "Served by LocalAI. Options sit under their switch."
+      },
+      "addons": {
+        "title": "Add-ons",
+        "lead": "One row each: switch it on, pick the account it uses, see what it offers.",
+        "none": "No add-on is installed.",
+        "gone": "Granted, but not installed or not available to you. Switch it off to remove it."
+      },
+      "mcp": {
+        "title": "MCP servers",
+        "lead": "Servers outside LocalAI. Their tools may cost money or reach other systems.",
+        "search": "Search MCP servers",
+        "none": "No MCP connector is defined yet. Add one on the MCP connectors page.",
+        "connector": "An MCP connector you defined.",
+        "server": "An MCP server of the model.",
+        "unknown": "Not defined: nothing by this name exists, so the agent ignores it.",
+        "unverified": "The model is chosen in each chat, so this name is checked there.",
+        "remove": "Remove {{name}}",
+        "noMatch": "No MCP server matches “{{query}}”.",
+        "removeShort": "Remove"
+      },
+      "account": {
+        "label": "Account it uses",
+        "group": "Accounts for {{name}}",
+        "none": "No account yet.",
+        "add": "Add an account",
+        "kept": "Kept for later"
+      },
+      "meta": {
+        "account": "needs an account",
+        "resources": "limited to the {{plural}} you tick"
+      },
+      "tools_one": "{{count}} tool",
+      "tools_other": "{{count}} tools",
+      "toolsSplit_one": "{{count}} tool ({{read}} read, {{write}} change data)",
+      "toolsSplit_other": "{{count}} tools ({{read}} read, {{write}} change data)",
+      "writes": "changes data",
+      "now": {
+        "label": "Right now:",
+        "off": "Off. Nothing from it is offered.",
+        "offKept": "Off. Nothing from it is offered. Accounts kept for later: {{names}}.",
+        "noAccountNeeded": "On. Offered: {{tools}}. It needs no account.",
+        "only": "On. Offered: {{tools}}, using {{names}}, your only account.",
+        "using": "On. Offered: {{tools}}, using {{names}}.",
+        "usingMany": "On. Offered: {{tools}}, using {{names}}. The model names the account in each call.",
+        "pick": "On, but no account is chosen. A chat asks you to pick one before it gets any tool; a run with nobody there gets none. Tick the account to use, above.",
+        "noConnection": "On, but you have no account for it yet, so none of its tools are offered. Add an account, above.",
+        "stale": "On, but the accounts saved for it are gone, so none of its tools are offered. Tick an account, above.",
+        "resourcesNone": "On, but no {{noun}} is ticked, so it can use none. Tick one, above.",
+        "resourcesRead": "On. Offered: {{tools}}, on {{n}} ticked {{plural}}, read only. Tools that change data cannot run.",
+        "resources": "On. Offered: {{tools}}, on {{n}} ticked {{plural}}; it may change {{w}}."
+      },
+      "res": {
+        "heading": "Which <n>{{plural}}</n> it may use",
+        "headingPlain": "Which {{plural}} it may use",
+        "loading": "Loading the list.",
+        "error": "The list could not be read.",
+        "empty": "You have no <n>{{plural}}</n> to give yet.",
+        "truncated": "The list is cut short.",
+        "gone": "not available",
+        "access": "Access to {{name}}",
+        "read": "Read",
+        "write": "Read and change",
+        "none": "None ticked: it can use no <n>{{noun}}</n>.",
+        "some": "Only the ticked ones. You still need your own access to each."
+      },
+      "skills": {
+        "summaryOff_one": "{{count}} skill turns on with it",
+        "summaryOff_other": "{{count}} skills turn on with it",
+        "summaryOn": "{{on}} of {{total}} skills on"
+      },
+      "addonOn": {
+        "title": "{{name}} switched on",
+        "body_one": "{{count}} skill turned on with it: {{names}}. Nothing is saved until you save.",
+        "body_other": "{{count}} skills turned on with it: {{names}}. Nothing is saved until you save."
+      },
+      "skillAddonOff": "Its add-on is off, so this skill does nothing.",
+      "memorySkills": {
+        "title": "Memory skills",
+        "from": "from {{slot}}",
+        "on": "On while memory is on.",
+        "off": "Off while this agent's memory is off.",
+        "offUser": "Off, because memory is off in your Settings."
+      },
+      "slot": {
+        "memory": "Memory"
+      }
+    },
+    "memoryLevelApplied": {
+      "title": "Memory: {{name}}",
+      "off": "It reads and saves no notes, and the right to remember things is off. Nothing is saved until you save.",
+      "reads": "The right to remember things is off, so it reads notes but cannot save any. Nothing is saved until you save.",
+      "saves": "The right to remember things is on. Nothing is saved until you save."
+    },
+    "sandboxProfile": "Sandbox profile",
+    "sandboxProfileDefault": "Default",
+    "sandboxProfileHelp": "Used by unattended runs and as the starting profile of its chats.",
+    "countPlugins_one": "{{count}} plugin",
+    "countPlugins_other": "{{count}} plugins",
+    "pluginsHelp": "The plugins a chat with this agent may use. The list is exact: an empty list grants none. A plugin also needs to be on for the person who chats.",
+    "pluginsNone": "No plugins are installed. Install one on the Plugins tab of the Add-ons page.",
+    "pluginOffForYou": "{{plugin}}, off for you",
+    "pluginGone": "This plugin is no longer installed.",
+    "pluginsLoadFailed": "Could not load the plugins.",
+    "runs": {
+      "label": "Runs at once",
+      "none": "No extra limit",
+      "max": "At most",
+      "unit": "at the same time",
+      "fewer": "One fewer",
+      "more": "One more",
+      "help": "How many runs of this agent may go at the same time. It counts every run: chats, triggers and add-ons.",
+      "cap_one": "The server allows up to {{count}} agent run at once.",
+      "cap_other": "The server allows up to {{count}} agent runs at once.",
+      "noneHelp": "This agent runs as many at once as the server allows: up to {{count}}.",
+      "atMax": "{{count}} is the most the server allows.",
+      "over": "The server allows up to {{count}}. Choose {{count}} or fewer, or ask an administrator to raise the limit in Settings.",
+      "loweredTitle": "The server now allows {{count}}.",
+      "loweredBody": "This agent is set to {{saved}}, so it runs at most {{count}} at once until an administrator raises the server limit or you lower this.",
+      "setTo": "Set to {{count}}",
+      "waitHelp": "Extra runs wait their turn and start when one ends. Up to {{count}} can wait; after that a new run is refused.",
+      "summaryNone": "No extra limit",
+      "summarySet_one": "At most {{count}} at once",
+      "summarySet_other": "At most {{count}} at once"
+    }
   },
   "status": {
     "title": "Status",
@@ -394,11 +755,11 @@
       "skipped": "Skipped"
     },
     "empty": {
-      "title": "No triggers yet",
-      "text": "A trigger starts a chat for you by itself: at a time, or when a file arrives in a folder. Each run is an ordinary chat that you can open.",
-      "step1": "Write what the chat should do.",
-      "step2": "Pick an agent, or a model, to run it.",
-      "step3": "Choose when it runs, or press Run now."
+      "title": "No automations yet",
+      "text": "An automation runs by itself when an add-on reports an event, a service calls its webhook address, or a set time comes. Then it runs its steps: an agent, an add-on action, a Filter, a message. You can open every run.",
+      "step1": "Choose what starts it: an event, a webhook call or a time.",
+      "step2": "Add the steps it runs, such as an agent, a Filter or a message.",
+      "step3": "Save it. From then on it runs by itself."
     },
     "task": {
       "back": "Triggers",
@@ -420,7 +781,9 @@
       "agent": "Agent",
       "cap": "Most runs a day",
       "watches": "Watches the folder {{folder}}",
-      "acts": "Permissions"
+      "acts": "Permissions",
+      "runLimit": "Time limit",
+      "project": "Project"
     },
     "edit": {
       "titleNew": "New trigger",
@@ -446,7 +809,8 @@
         "media": "Media sources",
         "webhooks": "Webhooks",
         "limits": "Limits",
-        "acts": "Permissions"
+        "acts": "Permissions",
+        "delivery": "Reports"
       },
       "summary": {
         "basics": "{{name}}, {{model}}",
@@ -457,7 +821,8 @@
         "cap": "Up to {{count}} runs a day",
         "capDefault": "Default limit",
         "acts_one": "May use {{count}} kind of action",
-        "acts_other": "May use {{count}} kinds of action"
+        "acts_other": "May use {{count}} kinds of action",
+        "runLimit": "{{limit}} a run at most"
       },
       "name": "Name",
       "namePlaceholder": "daily-digest",
@@ -483,10 +848,77 @@
       "loadingTask": "Loading trigger",
       "promptRequired": "Write what the trigger should do",
       "noAgent": "No agent",
-      "capHint": "The most chats this trigger may start in one day. Empty uses the default."
+      "capHint": "The most chats this trigger may start in one day. Empty uses the default.",
+      "watchNoFiles": "This agent has No files, so a run of this trigger is told that a file arrived but cannot open it. Give the agent file access in its editor, or choose another agent.",
+      "runLimitHint": "The longest one run may take, such as 30m or 2h (1 minute to 24 hours). Empty uses the default. The administrator's limit is the ceiling: a longer value is cut to it.",
+      "runLimitPlaceholder": "default",
+      "agentInProject": "{{name}} (project {{project}})",
+      "projectAgentHint": "This agent belongs to the project. A file trigger watches the project files by default.",
+      "folder": {
+        "choose": "Choose a folder",
+        "sub": "Folder inside it",
+        "subPlaceholder": "Optional: a folder inside it",
+        "hint": "One of the folders of this agent, and optionally a folder inside it.",
+        "empty": "Choose the folder to watch.",
+        "dots": "A folder name cannot contain \"..\".",
+        "outside": "This agent can only watch folders inside its own: {{folders}}.",
+        "noFolders": "This agent has no folder it can use. Choose a folder in the settings of the agent."
+      },
+      "delivery": {
+        "now": "Reports to now",
+        "where": "Where runs report",
+        "mode": "When to report",
+        "always": "Every run",
+        "keep": "Keep: {{place}}",
+        "origin": "The chat where it was proposed",
+        "hint": "Only the channels you approved on your connections are listed, on connections allowed to write in channels.",
+        "fromChat": "This trigger was proposed in a chat of a messaging app: its reports stay on that connection.",
+        "loadFailed": "The connections could not be read: {{message}}",
+        "unusable": "{{name}}: {{reason}}",
+        "reason": {
+          "off": "switched off",
+          "addon_off": "its add-on is not running",
+          "tool_only": "a service for tools, it cannot receive reports",
+          "talkback_off": "not allowed to write in channels",
+          "no_channel": "no approved channel"
+        }
+      }
     },
     "actionFailed": "The action failed: {{message}}",
-    "subtitle": "Start an agent on a schedule or when a file arrives. Every run is a chat you can open."
+    "subtitle": "Start an agent on a schedule or when a file arrives. Every run is a chat you can open.",
+    "projectFilter": {
+      "label": "Project",
+      "all": "All projects",
+      "none": "No project",
+      "empty": "No triggers for this choice."
+    },
+    "reports": {
+      "label": "Reports to",
+      "inbox": "Inbox",
+      "channel": "Channel {{channel}}",
+      "chat": "Chat {{chat}}",
+      "thread": "Thread in chat {{chat}}",
+      "problem": {
+        "off": "Connection is off",
+        "gone": "Connection deleted",
+        "unavailable": "Connection unavailable",
+        "no_channel": "Channel not approved",
+        "blocked": "Sending is not allowed"
+      },
+      "fallback": "Until this is fixed, reports go to the Inbox.",
+      "manage": "Manage connection",
+      "connections": "Open connections",
+      "mode": {
+        "on_change": "Only when the answer changes",
+        "on_problem": "Only when a run fails"
+      }
+    },
+    "wait": {
+      "agent": "Waiting: {{going}} of {{limit}} runs of this agent are active. Yours starts when one ends.",
+      "server": "Waiting: {{going}} of {{limit}} agent runs on this server are active. Yours starts when one ends.",
+      "next": "Next in line.",
+      "place": "Place {{place}} in line."
+    }
   },
   "run": {
     "workingLine": "Working"
@@ -681,7 +1113,11 @@
     "delete": "Delete",
     "deleted": "\"{{name}}\" deleted",
     "loadFailed": "Could not read the list: {{message}}",
-    "actionFailed": "That did not work: {{message}}"
+    "actionFailed": "That did not work: {{message}}",
+    "workflows": "Workflows ({{count}})",
+    "noneWorkflows": "No workflows.",
+    "steps_one": "{{count}} step",
+    "steps_other": "{{count}} steps"
   },
   "views": {
     "label": "Agents area",
@@ -707,7 +1143,7 @@
   },
   "folder": {
     "all": "All my files",
-    "one": "Chosen folders",
+    "one": "Only these folders",
     "scopeLabel": "Files this agent can reach",
     "allHelp": "Chats with this agent can reach all your files, as a chat without an agent can.",
     "choose": "Choose folder",
@@ -748,6 +1184,949 @@
     "effectiveRead": "Inside a folder that can only be read, so this one can only be read.",
     "effectiveWrite": "Inside a folder that can be changed, so this one can be changed too.",
     "notMounted": "{{n}} shared folders do not fit the access limit of a chat and are not mounted.",
-    "exportNoteMany": "The file names {{n}} folders. Where you import it, the agent gets the folders with those paths that exist, and asks you to choose the others."
+    "exportNoteMany": "The file names {{n}} folders. Where you import it, the agent gets the folders with those paths that exist, and asks you to choose the others.",
+    "none": "No files",
+    "noneHelp": "This agent cannot reach any of your files. Files you attach to a chat stay in that chat. Watching a folder needs file access, so a trigger that watches a folder still starts for this agent but cannot open the files that arrive."
+  },
+  "wizard": {
+    "title": "New agent",
+    "supporting": "Four short steps. Only a name and instructions are required.",
+    "stepsLabel": "Steps",
+    "back": "Back",
+    "next": "Continue",
+    "defaultTools": "Default tools",
+    "step": {
+      "purpose": "Purpose",
+      "abilities": "Abilities",
+      "where": "Where it works",
+      "review": "Review"
+    },
+    "purpose": {
+      "title": "What is this agent for?",
+      "lead": "Start from a template or write your own. You can change everything later.",
+      "needs": "A name and instructions are needed to continue.",
+      "modelLine": "Model: the one you pick in each chat.",
+      "modelChoose": "Choose a fixed model",
+      "modelEach": "The one I pick in each chat"
+    },
+    "abilities": {
+      "title": "How much may it do on its own?",
+      "lead": "Not sure? Leave it: the agent starts with the default tools. Or pick a level, which replaces them.",
+      "defaultNote": "No level is picked. The agent starts with the default tools.",
+      "files": "Which of your files can it see?",
+      "fine": "Fine-tune individual tools",
+      "templateHint": "This template suggests the level {{level}}.",
+      "templateUse": "Use {{level}}"
+    },
+    "where": {
+      "title": "Where should it work?",
+      "lead": "Optional. Pick the places this agent should work. Nothing is connected yet.",
+      "chat": "Chat apps",
+      "chatLead": "Apps where people can talk to this agent.",
+      "tools": "Tools and services",
+      "toolsLead": "Add-ons that give it new abilities.",
+      "notInstalled": "Not installed",
+      "generic": "Finish setting up {{title}}",
+      "loading": "Looking for apps",
+      "empty": "No apps are available yet.",
+      "note": "Choosing an app does not connect it. After you create the agent, a short checklist walks you through the setup of each one.",
+      "find": "Find add-ons"
+    },
+    "review": {
+      "title": "Ready to create",
+      "lead": "Check the summary. You can change all of this later.",
+      "named": "Has a name and instructions",
+      "tools": "Tools: {{level}}",
+      "modelFixed": "Model: {{model}}",
+      "modelEach": "Model: the one you pick in each chat",
+      "apps": "Apps to finish setting up after creating: {{count}}",
+      "filesTitle": "It can see all your files.",
+      "filesBody": "Anything you can open in Files, this agent can read. You can limit it to folders.",
+      "limit": "Limit to folders",
+      "setupNext": "After you create the agent, its page lists the setup steps for the apps you chose.",
+      "project": "Works in the project {{name}}.",
+      "projectUnnamed": "Works in the project you chose."
+    },
+    "rail": {
+      "title": "Your agent",
+      "unnamed": "Unnamed",
+      "abilities": "Abilities",
+      "modelEach": "Chosen in each chat",
+      "files": "Files",
+      "folders": "Only chosen folders ({{count}})",
+      "works": "Works in",
+      "thisApp": "This app"
+    }
+  },
+  "setup": {
+    "title": "Finish setup",
+    "count": "{{done}} of {{total}} done",
+    "dismiss": "Hide",
+    "progress": "Setup progress",
+    "done": "Done",
+    "stays": "The list stays on this page until every app is done, or until you hide it.",
+    "connect": "New connection",
+    "account": "Choose account",
+    "turnOn": "Turn on",
+    "find": "View in add-ons",
+    "actionFor": "{{action}}: {{title}}"
+  },
+  "share": {
+    "action": "Share",
+    "intro": "People you add chat with this agent as themselves, with their own files, collections and connections.",
+    "roles": {
+      "use": "Can use",
+      "useHelp": "They chat with the agent in their own chats and see what it needs.",
+      "viewer": "Can view",
+      "viewerHelp": "They can also read its instructions and tools."
+    },
+    "kind": {
+      "addon": "Add-on",
+      "collection": "Collection",
+      "skill": "Skill",
+      "folder": "Folder",
+      "connection": "Connection",
+      "addon-resource": "Add-on resource",
+      "mcp": "MCP server",
+      "builtin": "Built-in grant",
+      "network": "Network",
+      "tool-group": "Tool group"
+    },
+    "ownAccess": "They need access of their own",
+    "refsApplied_one": "Also shared {{count}} thing it uses.",
+    "refsApplied_other": "Also shared {{count}} things it uses.",
+    "refsFailed": "Could not share: {{names}}.",
+    "refsSkipped": "Not shared with everyone: {{names}}. Share these with each person.",
+    "failed": "Sharing could not open. {{message}}"
+  },
+  "shared": {
+    "readOnly": "You can chat with this agent. Only its owner can change it."
+  },
+  "needs": {
+    "title": "What this agent needs",
+    "intro": "The agent runs as you, with your own access.",
+    "none": "This agent uses nothing beyond the chat.",
+    "loadError": "Could not check what this agent needs.",
+    "state": {
+      "ok": "You have it",
+      "missing": "Not shared with you",
+      "unavailable": "Not available to you",
+      "ask": "Starts off in your chat"
+    },
+    "noticeTitle_one": "This agent needs {{count}} thing you do not have:",
+    "noticeTitle_other": "This agent needs {{count}} things you do not have:",
+    "noticeLink": "See what it needs",
+    "asksTitle_one": "This agent asks for {{count}} thing your chat starts without:",
+    "asksTitle_other": "This agent asks for {{count}} things your chat starts without:",
+    "asksHelp": "It runs as you. Turn them on in the chat only if you trust the agent and the person who shared it."
+  },
+  "project": {
+    "chip": "Project: {{name}}",
+    "deleted": "deleted project",
+    "files": "Project files",
+    "filesMode": "Files mode",
+    "canEdit": "Can edit",
+    "readOnly": "Read only",
+    "filesHelp": "The agent works only in the files folder of {{name}}. Shared folders and skills stay readable.",
+    "filesHelpNoName": "The agent works only in the files folder of its project. Shared folders and skills stay readable.",
+    "memory": "Project memory",
+    "memoryHelp": "The agent can save a note to the project memory only with the grant \"Remember things in the project\": it proposes a change and you confirm it. Without the grant, memory is read only.",
+    "limited": "Limited by the project",
+    "noShare": "Project agents cannot be shared.",
+    "exportHelp": "Export writes an agent file. Choosing a project happens when the file is imported.",
+    "paused": "This agent is paused because its project is {{reason}}.",
+    "reason": {
+      "archived": "archived",
+      "deleted": "deleted",
+      "changed": "changed"
+    },
+    "fix": {
+      "archived": "Open the project and restore it. The agent works again after that.",
+      "deleted": "The project is gone. Restore it from the Trash in Files, and the agent works again.",
+      "changed": "A project folder was replaced, renamed or moved. Reconnect the agent to link it to the project folders again.",
+      "deletedDetach": "The project is gone. Detach the agent from it to use the agent again, or restore the project from the Trash in Files."
+    },
+    "openProject": "Open project",
+    "reconnect": "Reconnect",
+    "reconnected": "{{name}} is connected to the project again.",
+    "reconnectFailed": "Could not reconnect the agent: {{message}}",
+    "unavailable": "Unavailable",
+    "listReason": {
+      "archived": "Its project is archived.",
+      "deleted": "Its project was deleted.",
+      "changed": "Its project folders changed. Open it to reconnect."
+    },
+    "fact": "Project",
+    "memoryFact": "Memory",
+    "memoryReadOnly": "Project memory, read only",
+    "runsPaused": "Runs resume when the project is active again."
+  },
+  "importProject": {
+    "title": "This agent belongs to a project",
+    "text": "Choose where to put it. Project agents work only inside their project. Shared folders and skills stay readable.",
+    "textNamed": "The file is for the agent \"{{agent}}\". Choose where to put it. Project agents work only inside their project. Shared folders and skills stay readable.",
+    "label": "Project",
+    "choose": "Choose a project",
+    "create": "Create a project named '{{name}}'",
+    "createUnnamed": "Create a new project for this agent",
+    "help": "Only your active projects are listed.",
+    "createHelp": "A new project named {{name}} is made, and the agent is added to it.",
+    "needsChoice": "Choose a project, or create one, to import this agent.",
+    "cancel": "Cancel",
+    "import": "Import"
+  },
+  "projectField": {
+    "title": "Project",
+    "leadNew": "Put the agent in a project, or leave it on its own.",
+    "leadEdit": "The project the agent works in. Moving it changes what it can reach.",
+    "label": "Project",
+    "none": "No project",
+    "choose": "Choose a project",
+    "archivedName": "{{name}} (archived)",
+    "create": "Create a new project...",
+    "help": "A project agent works only in the files and memory of its project. Only your active projects are listed.",
+    "helpEdit": "Pick another project, or No project, then choose Move.",
+    "saveFirst": "Save or discard your changes before you move the agent."
+  },
+  "move": {
+    "open": "Move...",
+    "title": "Move to {{name}}",
+    "leaveTitle": "Take the agent out of its project",
+    "detachTitle": "Detach from the project",
+    "text": "{{agent}} will work only in the files and memory of {{name}}. Check what changes before you confirm.",
+    "leaveText": "{{agent}} leaves {{name}}. Choose the files it keeps, then check what changes.",
+    "detachText": "The project of this agent was deleted. Choose the files the agent keeps, then detach it.",
+    "cancel": "Cancel",
+    "confirm": "Move agent",
+    "detach": "Detach from project",
+    "keepLabel": "Files the agent keeps",
+    "keepOne": "Only this folder",
+    "keepAll": "All my files",
+    "keepAllHelp": "The agent works on all your files, as an agent with no folder does.",
+    "keepNone": "No folder chosen.",
+    "effectsTitle": "What changes",
+    "pickFolder": "Choose a folder to see what changes.",
+    "checking": "Checking...",
+    "effect": {
+      "chats_one": "{{count}} chat of this agent stays readable but takes no new messages. Start a new chat to go on.",
+      "chats_other": "{{count}} chats of this agent stay readable but take no new messages. Start a new chat to go on.",
+      "loops_one": "{{count}} loop in those chats ends.",
+      "loops_other": "{{count}} loops in those chats end.",
+      "triggers_one": "{{count}} file trigger watches a folder outside the new folders: {{names}}.",
+      "triggers_other": "{{count}} file triggers watch a folder outside the new folders: {{names}}.",
+      "shares_one": "The agent is shared with {{count}} person.",
+      "shares_other": "The agent is shared with {{count}} people.",
+      "proposals_one": "{{count}} waiting note for the project memory is discarded.",
+      "proposals_other": "{{count}} waiting notes for the project memory are discarded.",
+      "dropped_one": "The limits of the new project take away {{count}} tool: {{names}}.",
+      "dropped_other": "The limits of the new project take away {{count}} tools: {{names}}.",
+      "grant": "The permission to write the project memory is removed. You can grant it again in the agent's settings.",
+      "notes": "The agent's own notes start empty. The old notes stay in your files, in Memory under Moved agent notes.",
+      "foldersInto": "The agent works only in the files and memory folders of {{name}}.",
+      "foldersOut": "The agent no longer belongs to a project.",
+      "attachedLost_one": "The old project attached {{count}} tool that no longer applies: {{names}}.",
+      "attachedLost_other": "The old project attached {{count}} tools that no longer apply: {{names}}.",
+      "attachedGained_one": "The new project attaches {{count}} tool that the agent gets: {{names}}.",
+      "attachedGained_other": "The new project attaches {{count}} tools that the agent gets: {{names}}.",
+      "projectSkills": "The skills of the old project stop applying, and those of the new project start."
+    },
+    "blocked": {
+      "busy": "A chat of this agent is running a turn. Stop it, then move the agent."
+    },
+    "revoke_one": "Stop sharing: this agent is shared with {{count}} person, and a project agent cannot be shared.",
+    "revoke_other": "Stop sharing: this agent is shared with {{count}} people, and a project agent cannot be shared.",
+    "disable_one": "Switch off {{count}} file trigger that watches a folder outside the new folders ({{names}}).",
+    "disable_other": "Switch off {{count}} file triggers that watch a folder outside the new folders ({{names}}).",
+    "done": "{{name}} moved to its new project.",
+    "doneOut": "{{name}} no longer belongs to a project."
+  },
+  "automations": {
+    "title": "Automations",
+    "subtitle": "When something happens, your agents handle it, and you stay in control.",
+    "new": "New automation",
+    "save": "Save automation",
+    "saved": "Saved.",
+    "catalogFailed": "Could not read what an automation can use",
+    "what": "What changes",
+    "advanced": "More settings",
+    "gap": "At least this many seconds between runs",
+    "prompt": "What should it do?",
+    "note": "Note (optional)",
+    "remindPrompt": "Remind me about this item.",
+    "autoName": "{{what}} when {{when}}",
+    "sentence": "When {{when}}, {{what}}.",
+    "sentenceIf": "When {{when}}, only if the conditions hold, {{what}}.",
+    "when": {
+      "something": "something changes",
+      "changes": "{{source}} changes",
+      "webhook": "a call arrives",
+      "schedule": "the time comes",
+      "file": "a file arrives in {{folder}}"
+    },
+    "doing": {
+      "agent": "ask {{agent}}",
+      "ask": "ask an agent",
+      "remind": "remind me ({{offset}})",
+      "flow": "run its steps"
+    },
+    "step": {
+      "when": "When it happens",
+      "data": "Data it receives",
+      "only": "Only when…",
+      "what": "What to do",
+      "takes": "Takes",
+      "takesNone": "This step takes no fields.",
+      "gives": "Gives",
+      "fixed": "Set in the step.",
+      "from": "from {{step}} › {{field}}",
+      "unlink": "Disconnect {{field}}",
+      "useField": "Use a field for {{field}}",
+      "useFieldShort": "Use a field from…",
+      "mismatch": "Gets {{from}}, takes {{to}}. Check the field.",
+      "after": "Runs after {{step}}",
+      "unthen": "Do not run after {{step}}",
+      "goesTo": "Goes to {{steps}}",
+      "before": "Before it runs",
+      "timeLimit": "Stop this step after",
+      "retries": "If it fails",
+      "test": "Test this step",
+      "testHint": "Runs only this step with the data of its last run, or the examples of its fields. A step that would change something only says what it would do.",
+      "testSkip": "Paths not taken: {{paths}}",
+      "remove": "Remove step",
+      "name": "Step name (optional)",
+      "nameHint": "Shown on the graph and in the runs. Leave it empty to use the name of what it runs.",
+      "retryNone": "Do not try again",
+      "retryTimes_one": "Try again once",
+      "retryTimes_other": "Try again up to {{count}} times",
+      "otherPathPick": "Another field…",
+      "otherPath": "Field of {{step}}",
+      "otherPathEg": "result.sender.address",
+      "otherPathUse": "Use",
+      "otherPathCancel": "Cancel",
+      "otherPathHint": "Write the path of the field with dots, such as result.sender.address. A field of the items of a list gives the list of those values. The step checks the value when it runs; a test run shows what a step gives."
+    },
+    "kind": {
+      "changes": {
+        "title": "Something changes",
+        "text": "An add-on that reports changes"
+      },
+      "webhook": {
+        "title": "A call arrives",
+        "text": "A service calls your address"
+      },
+      "schedule": {
+        "title": "A time",
+        "text": "At set times"
+      },
+      "file": {
+        "title": "A file arrives",
+        "text": "In a folder you choose"
+      }
+    },
+    "caller": {
+      "label": "Who will call this?",
+      "repohook": {
+        "title": "GitHub",
+        "text": "A repository webhook, signed by GitHub"
+      },
+      "bearer": {
+        "title": "A script or other service",
+        "text": "Sends the secret as a bearer token"
+      },
+      "signed": {
+        "title": "Something that signs with a timestamp",
+        "text": "HMAC of time and body"
+      }
+    },
+    "secret": {
+      "label": "Signing secret",
+      "generate": "Generate one for me",
+      "own": "Use a secret from the service",
+      "min": "At least {{count}} characters.",
+      "once": "Shown once, after saving."
+    },
+    "addressLater": "You get the address after saving.",
+    "reach": {
+      "localTitle": "This looks like a home-network address.",
+      "local": "A service on the public internet cannot call it. Give this server a public address (a tunnel or a reverse proxy with HTTPS), or send the calls from the same network.",
+      "public": "The sender must be able to reach this server. A service on the public internet cannot call a LocalAI that is only on your home network: that needs a public address, such as a tunnel or a reverse proxy."
+    },
+    "setup": {
+      "title": "Set up the caller",
+      "repo1": "In the repository: Settings, Webhooks, Add webhook.",
+      "repo2": "Payload URL: the address of this automation.",
+      "repo3": "Content type: application/json.",
+      "repo4": "Secret: the signing secret.",
+      "repo5": "Choose the events, keep Active on, and save.",
+      "repoNote": "GitHub signs each call with X-Hub-Signature-256.",
+      "example": "Example call",
+      "addressLater": "(address, after saving)",
+      "yourSecret": "(your secret)",
+      "clock": "The timestamp must be within 5 minutes of the server’s clock."
+    },
+    "data": {
+      "from": "Where the fields come from",
+      "paste": "Paste a sample",
+      "test": "Test request",
+      "hand": "By hand",
+      "sample": "Sample",
+      "sampleHint": "Paste what the sender will post. Fields are read from it.",
+      "read": "Read fields",
+      "testLater": "Available after saving, when there is an address to call.",
+      "none": "No fields yet.",
+      "path": "Field path",
+      "type": "Type",
+      "required": "Required",
+      "add": "Add field",
+      "remove": "Remove field {{path}}",
+      "example": "e.g. {{value}}",
+      "pickFirst": "Choose what happens first, and its data appears here.",
+      "error": {
+        "json": "This sample cannot be read yet.",
+        "object": "Use an object with at least one field."
+      }
+    },
+    "types": {
+      "text": "text",
+      "number": "number",
+      "time": "time",
+      "yesno": "yes/no",
+      "list": "list",
+      "record": "record",
+      "any": "Any"
+    },
+    "only": {
+      "add": "Add condition",
+      "field": "Field",
+      "operator": "Operator",
+      "value": "Value",
+      "pattern": "Pattern",
+      "remove": "Remove condition",
+      "ignoreCase": "Ignore case",
+      "isNot": "“is not” also needs the field to be there.",
+      "help": "Decides whether it runs at all. Empty: every time.",
+      "none": "Schedules and files run every time."
+    },
+    "ops": {
+      "is": "is",
+      "is_not": "is not",
+      "contains": "contains",
+      "starts_with": "starts with",
+      "matches": "matches pattern",
+      "eq": "=",
+      "ne": "≠",
+      "gt": ">",
+      "ge": "≥",
+      "lt": "<",
+      "le": "≤",
+      "is_yes": "is yes",
+      "is_no": "is no",
+      "before": "before",
+      "after": "after",
+      "within_last": "within the last",
+      "within_next": "within the next",
+      "empty": "is empty",
+      "exists": "exists",
+      "not_exists": "does not exist"
+    },
+    "verdict": {
+      "empty": "Write a pattern.",
+      "invalid": "Not a valid pattern.",
+      "unsupported": "Lookaround and back references are not supported (RE2).",
+      "noSample": "Valid. There is no sample to test.",
+      "matches": "Matches the sample.",
+      "noMatch": "Does not match the sample."
+    },
+    "do": {
+      "ask": {
+        "title": "Ask an agent",
+        "text": "It works and reports back"
+      },
+      "remind": {
+        "title": "Remind me",
+        "text": "A note before the item",
+        "unavailable": "For changes of items with a time"
+      },
+      "flow": {
+        "title": "Run several steps",
+        "text": "Build it as a graph: agents, add-on tools, paths and messages."
+      }
+    },
+    "problem": {
+      "source": "Choose what changes.",
+      "oneType": "Choose one change.",
+      "secret": "The secret needs at least {{count}} characters.",
+      "prompt": "Say what it should do.",
+      "pickType": "Choose one event: this add-on is checked for one at a time.",
+      "setup": "Choose {{name}}."
+    },
+    "plan": {
+      "reads": "What a run reads",
+      "writes": "File it writes",
+      "widget": "Home widget that shows it"
+    },
+    "created": {
+      "on": "It is on. Here is where to call it.",
+      "off": "Saved, not on. Here is where to call it.",
+      "address": "Address",
+      "shownOnce": "Shown once. Store it now.",
+      "offNote": "It is off, so calls are refused. Turn it on to receive a call.",
+      "wait": "Wait for a test request",
+      "waiting": "Waiting for a request at this address. It is kept and starts no run.",
+      "stop": "Stop",
+      "received": "Test request received. Its fields:",
+      "keep": "Keep these fields",
+      "kept": "Fields kept"
+    },
+    "list": {
+      "filter": "Filter by status",
+      "noneWithStatus": "No automation has this status.",
+      "shape": "A start, then {{what}}",
+      "on": "On",
+      "off": "Off",
+      "acts": "Can change things on its own",
+      "steps": "Several steps",
+      "stepCount_one": "{{count}} step",
+      "stepCount_other": "{{count}} steps",
+      "byHand": "Runs when you start it.",
+      "byHandShort": "By hand",
+      "problems_one": "{{count}} problem",
+      "problems_other": "{{count}} problems",
+      "edit": "Edit",
+      "runs": "Runs",
+      "hasProblems": "{{name}} has problems. Open it to fix them.",
+      "approvalsOff": "Runs without asking"
+    },
+    "does": {
+      "ask": "an agent",
+      "remind": "a reminder",
+      "flow": "several steps"
+    },
+    "status": {
+      "all": "All",
+      "on": "On",
+      "paused": "Paused",
+      "needs_attention": "Needs attention"
+    },
+    "untitled": "Untitled automation",
+    "flow": {
+      "prompt": "Runs the steps of this automation.",
+      "note": "After you save, the editor opens with the start and the first step. Add more steps there. It stays off until you turn it on.",
+      "agent": "First step: an agent (optional)",
+      "instructions": "What should the first agent do? (optional)"
+    },
+    "groups": {
+      "limits": "How often it may run",
+      "limitsHint": "Stops an automation that starts too often.",
+      "cap": "At most this many runs a day",
+      "runLimit": "Stop each run after",
+      "limitsMore": "Leave a box empty to use the default.",
+      "acts": "What it may do on its own",
+      "actsHint": "Without these, it can only read and answer. Give only what it needs.",
+      "answer": "Where the answer goes",
+      "answerHint": "Your Inbox, or a channel you approved.",
+      "files": "Files and Home widget",
+      "filesHint": "Optional: what it reads, where it writes, and what your Home shows.",
+      "readsPlaceholder": "/Notes/inbox.md",
+      "writesPlaceholder": "/Reports/daily.md",
+      "widgetPlaceholder": "/Reports/daily.md"
+    },
+    "kinds": {
+      "start": "Start",
+      "agent": "Agent",
+      "addon": "Add-on",
+      "paths": "Paths",
+      "send": "Send message",
+      "inbox": "Send to Inbox",
+      "remind": "Remind me",
+      "unknown": "Step",
+      "filter": "Filter"
+    },
+    "add": {
+      "agent": "One of your agents works on the data",
+      "addon": "A tool of an add-on reads or changes something",
+      "paths": "Go one way or another, by conditions",
+      "send": "A message to a channel you approved",
+      "inbox": "A row in your Inbox",
+      "filter": "Go on only when conditions hold, or keep the matching items of a list"
+    },
+    "agent": {
+      "which": "Which agent",
+      "pick": "Choose an agent",
+      "instructions": "More instructions (optional)",
+      "promptHint": "The agent gets this with the data of each run.",
+      "placeholderHint": "Write {name} to put a field in the text. Each one becomes a field this step takes.",
+      "send": "Can send messages itself",
+      "sendTo": "It may send to: {{channels}}.",
+      "sendNone": "You have no approved channel yet. Approve one in the connection of a chat app.",
+      "outsideTitle": "Text from outside reaches this agent",
+      "outside": "It reads content that other people write, such as mail, webhook calls or the add-ons it uses. Text in them could steer what the agent sends. A Send message step is safer.",
+      "addonsTitle": "What it may do through its add-ons",
+      "addonAct": "Act through {{addon}}",
+      "addonsHint": "Without it the agent only reads. With it, each call that may send or delete waits for an approval."
+    },
+    "addon": {
+      "tool": "Tool",
+      "pick": "Choose a tool",
+      "none": "No installed add-on has a tool an automation can use.",
+      "reads": "This tool only reads.",
+      "changes": "This tool can change, send or delete things. The automation needs permission for it.",
+      "args": "Arguments",
+      "argsHint": "Type a value to set it in the step. Put {name} in a text to fill it from a field of an earlier step, for example “Hello {name}”. Leave it empty to connect a field of an earlier step to it.",
+      "fromStep": "From an earlier step",
+      "fromStepEg": "From an earlier step, e.g. {{value}}",
+      "yes": "Yes",
+      "no": "No",
+      "badJson": "Check the brackets and the quotes of this value.",
+      "badNumber": "Write a number."
+    },
+    "paths": {
+      "label": "Path {{n}}",
+      "labelName": "Name of path {{n}}",
+      "remove": "Remove path {{n}}",
+      "match": "Which conditions must hold",
+      "all": "All",
+      "any": "Any",
+      "add": "Add path",
+      "else": "Anything else: a path when no other matches",
+      "elseShort": "Anything else",
+      "every": "Follow every path that matches",
+      "everyHint": "By default the run follows only the first path that matches.",
+      "help": "Each path passes what came in to the steps you join to it."
+    },
+    "send": {
+      "to": "Send to",
+      "pick": "Choose a channel",
+      "gone": "{{channel}} (no longer approved)",
+      "approved": "Only channels you approved are listed.",
+      "noChannels": "You have no approved channel yet. Approve one in the connection of a chat app.",
+      "text": "Message",
+      "textPlaceholder": "New booking from {name}"
+    },
+    "inbox": {
+      "title": "Title",
+      "titlePlaceholder": "New booking: {kind}",
+      "message": "Message (optional)"
+    },
+    "each": {
+      "on": "Run once for each item",
+      "list": "List",
+      "pick": "Choose a list",
+      "cap": "At most",
+      "parallel": "At a time",
+      "onFail": "If one item fails",
+      "stop": "Stop the run",
+      "continue": "Go on with the other items"
+    },
+    "graph": {
+      "label": "Steps of the automation",
+      "add": "Add step",
+      "tidy": "Tidy up",
+      "then": "Then: drag to run another step after this one",
+      "unlinked": "Not connected",
+      "each": "For each {{field}}",
+      "problems_one": "{{count}} problem",
+      "problems_other": "{{count}} problems",
+      "refused": {
+        "start": "The start takes nothing. Connect it to the step that comes after it.",
+        "self": "A step cannot follow itself.",
+        "loop": "That would make a loop. A run never goes back to an earlier step.",
+        "same": "These steps are already connected that way.",
+        "missing": "That step is gone."
+      },
+      "zoomIn": "Zoom in",
+      "zoomOut": "Zoom out",
+      "fit": "Fit the steps in view",
+      "approval_asks": "Asks you first",
+      "approval_skipped": "Nobody is asked"
+    },
+    "problems": {
+      "heading": "Problems",
+      "none": "No problems.",
+      "title_one": "{{count}} problem",
+      "title_other": "{{count}} problems"
+    },
+    "problemCodes": {
+      "local_unconnected": "is not connected to an earlier step.",
+      "local_no_agent": "has no agent.",
+      "local_agent_gone": "uses an agent that no longer exists.",
+      "local_no_tool": "has no tool.",
+      "local_input_unlinked": "needs a value for {{field}}.",
+      "local_no_prompt": "needs instructions: what should it do?",
+      "local_secret": "Your own secret must be at least 16 characters.",
+      "local_folder": "The folder is not one the agent may use.",
+      "graph_loop": "The steps make a loop.",
+      "step_bad_config": "has a setting that is not valid.",
+      "link_type": "gets a field of another type in {{field}}.",
+      "link_no_input": "needs a value for {{field}}.",
+      "link_unknown_field": "reads a field the step before it does not give.",
+      "link_unknown_input": "gets a field it does not take.",
+      "link_input_twice": "gets {{field}} from two steps.",
+      "each_no_field": "runs for each item but has no list.",
+      "each_unlinked": "runs for each item of a list that is not connected.",
+      "start_unknown": "The start is gone.",
+      "start_unavailable": "The add-on of the start is not available.",
+      "paths_none": "has no path.",
+      "paths_no_condition": "has a path with no condition.",
+      "paths_bad_condition": "has a condition that is not valid.",
+      "send_no_connection": "has no channel to send to.",
+      "inbox_no_title": "needs a title.",
+      "local_one_type": "Choose one change.",
+      "local_pick_type": "Choose one event for the start.",
+      "local_setup": "Choose {{field}} for the start.",
+      "step_bad_retry": "“{{step}}” is tried again more often than the server allows. Choose fewer tries.",
+      "filter_no_condition": "has no condition.",
+      "filter_bad_condition": "has a condition that is not valid.",
+      "filter_bad_items": "names its list with a path that is not valid.",
+      "filter_too_many": "has more than 20 conditions."
+    },
+    "about": {
+      "description": "Description (optional)",
+      "permissions": "What it may do on its own",
+      "noActs": "Nothing: it only reads and answers.",
+      "actSend": "Send messages to channels you approved",
+      "actAddon": "Change things with {{addon}}",
+      "actsHint": "These follow from its steps. You give them when you turn it on.",
+      "runs": "Runs",
+      "keep": "Keep the details of each run",
+      "keep0": "Do not keep",
+      "keep86400": "For 24 hours",
+      "keep604800": "For a week",
+      "keep2592000": "For 30 days",
+      "keepHint": "The details are what each step got and gave. The list of runs stays.",
+      "timeout": "Stop a run after",
+      "parallel": "Steps at the same time",
+      "timeoutHint": "A run that is still going then stops, and counts as failed.",
+      "parallelDefault": "Default ({{value}})",
+      "parallelHint": "Steps on different paths, and the items of a step that runs once for each item, run side by side up to this number.",
+      "project": "Project",
+      "noProject": "No project",
+      "projectHint": "The project page lists the automation, and a step can ask the members of the project before it runs.",
+      "approvalsOff_one": "Approvals are off on this server: 1 step runs without asking anyone.",
+      "approvalsOff_other": "Approvals are off on this server: {{count}} steps run without asking anyone."
+    },
+    "form": {
+      "editInGraph": "Edit in graph",
+      "moreSteps": "Add more steps in the graph"
+    },
+    "editor": {
+      "tabs": "Edit or runs",
+      "edit": "Edit",
+      "runs": "Runs",
+      "views": "View",
+      "graph": "Graph",
+      "form": "Form",
+      "more": "More actions",
+      "about": "About this automation",
+      "delete": "Delete",
+      "deleteTitle": "Delete this automation?",
+      "deleteBody": "\"{{name}}\" and its runs will be deleted. This cannot be undone.",
+      "deleted": "Automation deleted.",
+      "testRun": "Test run",
+      "save": "Save",
+      "saved": "Saved.",
+      "started": "Started. Its run appears in Runs.",
+      "on": "On",
+      "off": "Off",
+      "draft": "Draft",
+      "turnOn": "Turn on",
+      "turnOff": "Turn off",
+      "watch": "Watch",
+      "reminders": "Reminders",
+      "byHand": "This workflow has no start: it runs only when you start it with Test run.",
+      "byHandTitle": "By hand",
+      "becomesWorkflow": "When you save, this automation gets several steps. It stays off until you turn it on.",
+      "becomesWorkflowOn": "When you save, this automation gets several steps and stays on. If a step has a problem, nothing changes until you fix it.",
+      "skipping": "The steps are off, so each start is skipped. Turn the automation on, or fix its problems.",
+      "hasProblems": "Fix the problems first.",
+      "conflict": "Someone changed this automation since you opened it. Reload the page to see the new version.",
+      "loadFailed": "Could not open this automation",
+      "missingTitle": "Automation not found",
+      "missing": "It may have been deleted. Go back to the list of automations.",
+      "export": "Export",
+      "exported": "Exported. Secrets, sample data and run history are not in the file. Read it before you share it.",
+      "fixFirst": "This automation is on. Fix the problems of its steps first: until then it keeps working as it was."
+    },
+    "runs": {
+      "list": "Runs",
+      "failed": "Could not read the runs",
+      "noneTitle": "No runs yet",
+      "none": "Press Test run to try it now.",
+      "byHand": "Started by you",
+      "byStart": "Started by its start",
+      "view": "Show the run as",
+      "graph": "Graph",
+      "table": "Table",
+      "stop": "Stop",
+      "again": "Run again",
+      "waiting": "This run is waiting for you. Answer it in your Inbox.",
+      "waitingStep": "Waiting for you.",
+      "step": "Step",
+      "what": "What happened",
+      "statusCol": "Status",
+      "when": "When",
+      "items_one": "{{count}} item",
+      "items_other": "{{count}} items",
+      "skipped": "Paths not taken: {{paths}}",
+      "notReached": "The run did not reach this step.",
+      "stepFailed": "This step failed",
+      "openChat": "Open the agent's chat",
+      "input": "Got",
+      "output": "Gave",
+      "noDetails": "The details of this run are not kept.",
+      "what_done": "Done.",
+      "what_running": "Running…",
+      "what_queued": "Waiting to start.",
+      "what_waiting": "Waiting for you.",
+      "what_skipped": "Skipped.",
+      "what_stopped": "Stopped.",
+      "status": {
+        "queued": "Queued",
+        "running": "Running",
+        "waiting": "Waiting for you",
+        "done": "Done",
+        "failed": "Failed",
+        "skipped": "Skipped",
+        "stopped": "Stopped",
+        "inline": "Waiting"
+      }
+    },
+    "sender": {
+      "title": "Name the sender (optional)",
+      "hint": "Optional labels for the calls to this address. Leave them empty for a plain webhook.",
+      "name": "Sender name",
+      "type": "Event type"
+    },
+    "approvalsOff": {
+      "title": "Approvals are off on this server.",
+      "body": "An administrator turned off the approvals: automations send and delete without asking anyone first. Each step that runs this way is in the log of its run."
+    },
+    "duration": {
+      "default": "Default ({{value}})",
+      "seconds_one": "{{count}} second",
+      "seconds_other": "{{count}} seconds",
+      "minutes_one": "{{count}} minute",
+      "minutes_other": "{{count}} minutes",
+      "hours_one": "{{count}} hour",
+      "hours_other": "{{count}} hours"
+    },
+    "eventSetup": {
+      "optional": "(optional)",
+      "loading": "Reading the list…",
+      "pick": "Choose…",
+      "connectionFirst": "Choose a connection first.",
+      "noConnection": "You have no connection for this yet.",
+      "addConnection": "Add a connection",
+      "describeFailed": "Could not read the choices: {{message}}",
+      "retry": "Try again"
+    },
+    "import": {
+      "openDialog": "Import",
+      "title": "Import an automation",
+      "file": "Or choose a file",
+      "paste": "Paste the file contents",
+      "unreadable": "This is not an automation file.",
+      "note": "It arrives turned off. Secrets, permissions and connections are not in the file; give them again.",
+      "run": "Import",
+      "done": "Imported. It is turned off.",
+      "open": "Open it",
+      "close": "Close",
+      "missingAgents": "Agents not on this server: {{names}}. Choose others before you turn it on.",
+      "missingAddons": "Add-ons not installed: {{names}}.",
+      "webhook": "A webhook gets a new address and secret.",
+      "summary_one": "{{name}}: {{count}} step",
+      "summary_other": "{{name}}: {{count}} steps",
+      "problems_one": "{{count}} thing needs attention before you can turn it on.",
+      "problems_other": "{{count}} things need attention before you can turn it on."
+    },
+    "ask": {
+      "on": "Ask before it runs",
+      "stepCan": "This step can send or delete.",
+      "agentCan": "This agent can send or delete through its add-ons.",
+      "who": "Ask",
+      "whoOwner": "You",
+      "whoProject": "Anyone in the project",
+      "whoOwnerHint": "Only you can answer.",
+      "whoProjectHint": "You and everyone who can write in the project. The first answer is enough.",
+      "noProject": "To ask the people of a project, choose the project in About this automation.",
+      "wait": "Wait",
+      "wait3600": "1 hour",
+      "wait14400": "4 hours",
+      "wait86400": "1 day",
+      "wait259200": "3 days",
+      "late": "If nobody answers",
+      "lateSkip": "Don’t run it",
+      "lateStop": "Stop the run and tell me",
+      "message": "Message",
+      "messageHint": "What to check before you approve",
+      "canEdit": "Can edit before approving",
+      "onReject": "If rejected, send my reason on (an “if rejected” output)",
+      "rejectedPort": "if rejected",
+      "waits": "The request waits in your Inbox. You see what the step will do before it runs.",
+      "agentWaits": "Each call that sends or deletes waits in your Inbox, with what the agent wants to do. A rejection ends the step.",
+      "skipped": "Approvals are off on this server: this step runs without asking anyone.",
+      "off": "Off: the step runs without asking anyone. Turn it on to approve each run of this step first.",
+      "outsideTitle": "Outside text can reach a step that sends or deletes",
+      "outside": "This step can send or delete, and it may read what other people write, such as mail, webhook calls or add-on data. It runs without asking first. Add a Filter step before it, or turn on its approval."
+    },
+    "filter": {
+      "mode": "What it filters",
+      "modeRun": "The run",
+      "modeItems": "Items of a list",
+      "list": "List",
+      "listHint": "The path of the list, such as result.messages. The conditions then test each item, with paths inside the item; use value for a list of texts or numbers.",
+      "helpRun": "When the conditions hold, the run goes on and passes what came in. When they do not, the steps after this one are skipped.",
+      "helpItems": "The step gives the matching items and their count. When no item matches, the steps after this one are skipped."
+    },
+    "start": {
+      "remindersKept": "The reminders that the watch set keep working as before.",
+      "insteadOfChat": "A new item runs these steps instead of a chat with the model.",
+      "moved": "Also run when only the time moves",
+      "movedHint": "When an item only moves to another time, the watch moves its reminder with no model run. With this on, the steps also run."
+    },
+    "templates": {
+      "title": "Or start from a template",
+      "use": "Use this",
+      "morning": {
+        "name": "Morning plan",
+        "text": "Each weekday at 08:00, an agent writes your plan for the day.",
+        "prompt": "Look at what I have today and write a short plan for my day, most important first."
+      },
+      "files": {
+        "name": "Sort new files",
+        "text": "When a file arrives in a folder, an agent reads it and tells you what it is.",
+        "prompt": "Read the new file. Tell me in two lines what it is and what I should do with it."
+      },
+      "intake": {
+        "name": "Requests from a form",
+        "text": "A call arrives at a web address; steps check it, an agent handles it, and you get a line in your Inbox.",
+        "prompt": "Read the request and write a short answer that I can check."
+      }
+    }
+  },
+  "ports": {
+    "takes": "Takes",
+    "gives": "Gives",
+    "takesHint": "Each field is an input of the step, which a field of an earlier step fills. Without any, the step takes the {name} placeholders of its instructions.",
+    "givesHint": "The agent answers with each field, and the next steps can use them. Without any, it gives one text, answer.",
+    "name": "Name",
+    "namePh": "topic",
+    "type": "Type",
+    "items": "Type of the items",
+    "label": "Label",
+    "labelPh": "What it holds (optional)",
+    "remove": "Remove {{name}}",
+    "add": "Add field",
+    "summary": "Takes {{takes}}, gives {{gives}}",
+    "summaryNone": "Its placeholders, and one answer"
+  },
+  "usedBy": {
+    "title": "Used by automations",
+    "none": "No automation has a step of this agent.",
+    "step": "A step of this automation",
+    "deleteTitle": "Delete {{name}}?",
+    "deleteAsk_one": "This automation uses the agent. Its next run fails until you choose another agent in it:",
+    "deleteAsk_other": "These {{count}} automations use the agent. Their next runs fail until you choose another agent in them:",
+    "deleteAnyway": "Delete anyway"
   }
 }

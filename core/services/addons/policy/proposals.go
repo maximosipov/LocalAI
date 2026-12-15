@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"github.com/mudler/LocalAI/core/services/addons/gateway"
+	"github.com/mudler/LocalAI/core/services/addons/hostops"
 	addonruntime "github.com/mudler/LocalAI/core/services/addons/runtime"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
+	"github.com/mudler/xlog"
 )
 
 // Proposal is the public view of a stored proposal.
@@ -91,19 +93,27 @@ var (
 // proposalRecord is the durable form. The proposer's credential stays here and
 // never reaches the public view.
 type proposalRecord struct {
-	ID         string                  `json:"id"`
-	Actor      contract.Actor          `json:"actor"`
-	AddonID    string                  `json:"addonId"`
-	ResourceID string                  `json:"resourceId"`
-	Generation uint64                  `json:"generation"`
-	Action     string                  `json:"action"`
-	Arguments  json.RawMessage         `json:"arguments"`
-	Revision   contract.Revision       `json:"revision"`
-	Digest     string                  `json:"digest"`
-	Effects    gateway.ProposalEffects `json:"effects"`
-	State      ProposalState           `json:"state"`
-	Reason     string                  `json:"reason,omitempty"`
-	CreatedAt  time.Time               `json:"createdAt"`
+	ChatOutputs bool `json:"chatOutputs,omitempty"`
+	// ChatFiles is set for a write tool that declares chatFiles, from the
+	// manifest of the proposal's generation. Its apply may save files into
+	// the folder of Chat, and only when Chat is set.
+	ChatFiles bool `json:"chatFiles,omitempty"`
+	// BrowserDelivery is pending until the originating chat acknowledges its entry.
+	BrowserDelivery bool                    `json:"browserDelivery,omitempty"`
+	Chat            hostops.Binding         `json:"chat,omitzero"`
+	ID              string                  `json:"id"`
+	Actor           contract.Actor          `json:"actor"`
+	AddonID         string                  `json:"addonId"`
+	ResourceID      string                  `json:"resourceId"`
+	Generation      uint64                  `json:"generation"`
+	Action          string                  `json:"action"`
+	Arguments       json.RawMessage         `json:"arguments"`
+	Revision        contract.Revision       `json:"revision"`
+	Digest          string                  `json:"digest"`
+	Effects         gateway.ProposalEffects `json:"effects"`
+	State           ProposalState           `json:"state"`
+	Reason          string                  `json:"reason,omitempty"`
+	CreatedAt       time.Time               `json:"createdAt"`
 	// UpdatedAt is when the state last changed. Retention counts from it.
 	UpdatedAt time.Time         `json:"updatedAt,omitempty"`
 	ExpiresAt time.Time         `json:"expiresAt"`
@@ -124,6 +134,13 @@ type proposalRecord struct {
 	// confirm.
 	Credentialed bool `json:"credentialed,omitempty"`
 	Await        bool `json:"await,omitempty"`
+	// Hold says why Await is set: write_mode_propose or approval_always.
+	Hold string `json:"hold,omitempty"`
+	// Relaxed marks a proposal whose tool declares approval "always" but that
+	// the person's own setting let run without a confirmation (see
+	// BrokerOptions.RelaxApproval). The apply asks the setting again, and
+	// every such run leaves an audit line.
+	Relaxed bool `json:"relaxed,omitempty"`
 	// ConnectionID and ConnectionName are the connection the preview used. The
 	// apply uses the same one and is refused when it is gone.
 	ConnectionID   string `json:"connectionId,omitempty"`
@@ -241,7 +258,26 @@ func openProposalStore(dir string) (*proposalStore, error) {
 		_ = lock.Close()
 		return nil, err
 	}
-	return &proposalStore{dir: dir, lock: lock, doc: d, invalidations: map[string]uint64{}, now: time.Now}, nil
+	s := &proposalStore{dir: dir, lock: lock, doc: d, invalidations: map[string]uint64{}, now: time.Now}
+	// Drop transient fields from opted-in receipts
+	// under the store lock, using the same atomic replacement as settlement.
+	changed := false
+	for _, r := range d.Proposals {
+		if r.ChatOutputs && r.Receipt != nil {
+			facts := outputReceiptFacts(*r.Receipt, true)
+			if !bytes.Equal(facts.Result.Payload, r.Receipt.Result.Payload) || len(r.Receipt.Result.Outputs) > 0 {
+				r.Receipt = &facts
+				changed = true
+			}
+		}
+	}
+	if changed {
+		if err := s.mutate(func(*proposalDocument) error { return nil }); err != nil {
+			_ = lock.Close()
+			return nil, err
+		}
+	}
+	return s, nil
 }
 
 func (s *proposalStore) get(id string) (proposalRecord, bool) {
@@ -344,6 +380,15 @@ func (s *proposalStore) Close() error {
 
 // BrokerOptions are the host-supplied dependencies of a Broker.
 type BrokerOptions struct {
+	// DeliverOutput appends one browser-approved result to the original chat, keyed by operation.
+	DeliverOutput func(context.Context, contract.Actor, hostops.Binding, string, string, string, string, json.RawMessage) error
+	// NoteApplied tells the chat that made a held plain write that the person
+	// confirmed it in the browser, keyed by operation. Best effort: its error
+	// never changes the receipt.
+	NoteApplied func(context.Context, contract.Actor, hostops.Binding, string, string, string, string, json.RawMessage) error
+	// SaveOutput publishes a verified stream into the originally bound chat.
+	SaveOutput func(context.Context, contract.Actor, hostops.Binding, contract.OutputDescription, io.Reader) (string, error)
+
 	// Runtime resolves the current ready runtime of an addon. Without it the
 	// broker is unavailable.
 	Runtime gateway.CurrentRuntime
@@ -386,16 +431,41 @@ type BrokerOptions struct {
 	// surface, as opposed to a chat turn. A proposal that awaits a person is
 	// confirmed only by such a credential. The default is ConfirmCredential.
 	ConfirmPerson func(contract.Actor) bool
+	// RelaxApproval says whether the person's own setting lets the call run
+	// without a confirmation, for a tool that declares approval "always" and
+	// approvalOverridable. The context belongs to the call: the host decides
+	// from the chat it binds (who owns it, who sent the message) and never
+	// from an argument. It is asked at the preview and again at the apply.
+	// Without it, or on any doubt, the answer is no and the proposal waits
+	// for a person.
+	RelaxApproval func(ctx context.Context, actor contract.Actor, addonID, tool string) bool
+	// OnRelaxedRun is called after a proposal that ran without a confirmation
+	// ended, with the outcome. It carries the names of the tool and of the
+	// connection and never the arguments, so a typed text or a key sequence is
+	// not in it. The broker writes its own audit line before it.
+	OnRelaxedRun func(ctx context.Context, run RelaxedRun)
+}
+
+// RelaxedRun describes one run of a tool without a confirmation.
+type RelaxedRun struct {
+	AddonID, Tool string
+	UserID        string
+	// ConnectionID and ConnectionName say which connection acted.
+	ConnectionID, ConnectionName string
+	// Outcome is "applied", "rejected", "unknown" (the add-on did not report)
+	// or "not_run" (the host stopped the call before the add-on saw it).
+	Outcome string
 }
 
 // Broker is the owner-held proposal state machine. A data or schema mutation
 // is stored first, shown to a human with its exact effects, and executed only
 // by an explicit confirmation of that stored operation.
 type Broker struct {
-	store  *proposalStore
-	opts   BrokerOptions
-	mu     sync.Mutex
-	policy *Policy
+	createProgress sync.Map // createProgressKey -> provider operation, only during preview/apply
+	store          *proposalStore
+	opts           BrokerOptions
+	mu             sync.Mutex
+	policy         *Policy
 	// live holds proposals whose Apply this process is running. A receipt
 	// lookup must not call such a proposal unknown.
 	live map[string]struct{}
@@ -642,10 +712,14 @@ func effects(summary json.RawMessage) (gateway.ProposalEffects, error) {
 }
 
 func (b *Broker) view(r proposalRecord) Proposal {
-	p := Proposal{ID: r.ID, OperationID: r.ID, AddonID: r.AddonID, ResourceID: r.ResourceID, Generation: r.Generation, Action: r.Action,
+	p := Proposal{ChatOutputs: r.ChatOutputs, ID: r.ID, OperationID: r.ID, AddonID: r.AddonID, ResourceID: r.ResourceID, Generation: r.Generation, Action: r.Action,
 		Arguments: r.Arguments, Revision: r.Revision, Digest: r.Digest, Effects: r.Effects, State: r.State, ExpiresAt: r.ExpiresAt,
-		CreatedAt: r.CreatedAt, Receipt: r.Receipt, Reason: r.Reason, Resolution: r.Resolution, AwaitsPerson: r.Await,
+		CreatedAt: r.CreatedAt, Receipt: r.Receipt, Reason: r.Reason, Resolution: r.Resolution, AwaitsPerson: r.Await, Hold: r.Hold,
 		ConnectionID: r.ConnectionID, ConnectionName: r.ConnectionName}
+	if r.ChatOutputs && p.Receipt != nil {
+		rc := outputReceiptFacts(*p.Receipt, false)
+		p.Receipt = &rc
+	}
 	if r.State == gateway.ProposalPending {
 		p.Blocked = b.blockedBy(r.ResourceID, r.ID) != ""
 	}
@@ -778,6 +852,13 @@ func (b *Broker) credentialOf(ctx context.Context, addonID string, generation ui
 		return credentialTool{}, false, ErrForbidden
 	}
 	if len(caps.Credentials) == 0 {
+		// No credential: the definition still comes back, so the caller can
+		// read the approval of the tool. The answer stays "not credentialed".
+		for _, d := range caps.ToolDefinitions {
+			if d.Name == tool {
+				return credentialTool{def: d}, false, nil
+			}
+		}
 		return credentialTool{}, false, nil
 	}
 	for _, d := range caps.ToolDefinitions {
@@ -797,10 +878,11 @@ func (b *Broker) credentialFor(ctx context.Context, actor contract.Actor, addonI
 		return gateway.CredentialGrant{}, ErrUnavailable
 	}
 	key, _, err := ct.slot.CredentialResource(ct.def, args)
-	if err != nil {
+	omitted := errors.Is(err, contract.ErrResourceOmitted)
+	if err != nil && !omitted {
 		return gateway.CredentialGrant{}, fmt.Errorf("%w: %w", gateway.ErrInvalidRequest, contract.ErrRefused)
 	}
-	grant, err := b.opts.Credentials.Credential(ctx, actor, addonID, key)
+	grant, err := gateway.CredentialFor(ctx, b.opts.Credentials, actor, addonID, key, omitted)
 	if err != nil {
 		var refusal *gateway.CredentialRefusal
 		if errors.As(err, &refusal) {
@@ -815,6 +897,19 @@ func (b *Broker) credentialFor(ctx context.Context, actor contract.Actor, addonI
 		return gateway.CredentialGrant{}, &gateway.CredentialRefusal{Code: gateway.CodeWriteNotAllowed}
 	}
 	return grant, nil
+}
+
+// HoldWriteModePropose is the Hold of a proposal that waits only because the
+// write mode of its connection is the one that asks first.
+const HoldWriteModePropose = "write_mode_propose"
+
+// chatMayConfirm says whether the host took the confirmation of r from a
+// paired sender in a messaging chat, and the proposal is of a kind that such a
+// sender may confirm: one that waits because the connection asks first. A tool
+// that always asks (approval_always) waits for a person at a host surface
+// whatever a chat says.
+func chatMayConfirm(ctx context.Context, r proposalRecord) bool {
+	return gateway.ChatConfirmed(ctx) && r.Credentialed && r.Hold == HoldWriteModePropose
 }
 
 // confirmPerson says whether the credential stands for a person at a host
@@ -848,6 +943,11 @@ func (b *Broker) runtime(ctx context.Context, addonID string) (addonruntime.Inst
 func (b *Broker) Propose(ctx context.Context, actor contract.Actor, request contract.Request) (Proposal, error) {
 	p, err := b.attached()
 	if err != nil {
+		return Proposal{}, err
+	}
+	// The add-on is checked before its tools, credentials or resources are
+	// looked up, so a refused add-on answers as an unknown one.
+	if err = p.currentAddon(ctx, actor, request.AddonID); err != nil {
 		return Proposal{}, err
 	}
 	if request.Action == createAction {
@@ -898,7 +998,11 @@ func (b *Broker) Propose(ctx context.Context, actor contract.Actor, request cont
 	key := ResourceKey{AddonID: request.AddonID, ResourceID: request.ResourceID}
 	admit := func(run func(context.Context) error) error { return p.Admit(ctx, actor, key, action, run) }
 	if credentialed {
-		admit = func(run func(context.Context) error) error { return p.AdmitAddon(ctx, actor, request.AddonID, run) }
+		// A binding shared with the actor holds the preview as admitted work
+		// of its share (grant.Use), so a revocation cancels it.
+		admit = func(run func(context.Context) error) error {
+			return grant.Use(ctx, func(ctx context.Context) error { return p.AdmitAddon(ctx, actor, request.AddonID, run) })
+		}
 	} else {
 		if key, err = p.Resolve(ctx, actor, request); err != nil {
 			return Proposal{}, err
@@ -927,15 +1031,27 @@ func (b *Broker) Propose(ctx context.Context, actor contract.Actor, request cont
 		if instance.Generation != request.Generation {
 			return ErrProposalStale
 		}
-		wire := request
-		if credentialed {
-			wire.Credential, wire.ResourceKey = grant.Credential, grant.ResourceKey
+		var preview contract.Preview
+		run := func(cg gateway.CredentialGrant) error {
+			wire := request
+			if credentialed {
+				cg.SetOn(&wire)
+			}
+			env := contract.Envelope{Request: wire, Authority: contract.Authority{Actor: actor, Scope: "preview", ExpiresAt: b.opts.Now().Add(b.opts.Limits.PreviewTimeout)}}
+			var err error
+			preview, err = instance.Client.Preview(rctx, env)
+			return err
 		}
-		env := contract.Envelope{Request: wire, Authority: contract.Authority{Actor: actor, Scope: "preview", ExpiresAt: b.opts.Now().Add(b.opts.Limits.PreviewTimeout)}}
-		preview, e := instance.Client.Preview(rctx, env)
+		// A preview changes nothing, so a rejected OAuth token is renewed and
+		// the preview tried once more. Without a credential the grant is the
+		// zero value, whose version zero WithRenewal never renews.
+		e = gateway.WithRenewal(rctx, b.opts.Credentials, actor, request.AddonID, grant, run)
 		if e != nil {
 			if rctx.Err() != nil {
 				return rctx.Err()
+			}
+			if refusal := credentialRefusal(e); refusal != nil {
+				return refusal
 			}
 			if refusal := previewRefusal(e); refusal != nil {
 				// The add-on judged the request invalid. A preview changes
@@ -958,10 +1074,28 @@ func (b *Broker) Propose(ctx context.Context, actor contract.Actor, request cont
 		}
 		rec := &proposalRecord{ID: request.OperationID, Actor: actor, AddonID: key.AddonID, ResourceID: key.ResourceID, Generation: request.Generation,
 			Action: string(action), Arguments: args, Revision: preview.Revision, Effects: eff, State: gateway.ProposalPending, CreatedAt: created, ExpiresAt: expires}
+		rec.ChatOutputs = ct.def.ChatOutputs
+		rec.ChatFiles = ct.def.ChatFiles && ct.def.Kind == contract.ToolKindWrite
+		// The chat of the preview is kept for every proposal, not only for
+		// chat outputs: the apply runs later, often from a browser confirm
+		// that carries no chat, and must keep the workspace access of the
+		// chat that proposed it.
+		rec.Chat, _ = hostops.BindingOf(ctx)
 		if credentialed {
 			rec.Credentialed = true
 			rec.ConnectionID, rec.ConnectionName = grant.BindingID, grant.BindingName
-			rec.Await = grant.WriteMode != gateway.WriteAuto || ct.def.Approval == contract.ApprovalAlways
+			rec.Relaxed = b.relaxed(ctx, actor, request.AddonID, ct.def)
+			rec.Await = !rec.Relaxed && (grant.WriteMode != gateway.WriteAuto || ct.def.HardApproval())
+			if rec.Await && grant.WriteMode != gateway.WriteAuto {
+				rec.Hold = "write_mode_propose"
+			} else if rec.Await {
+				rec.Hold = "approval_always"
+			}
+		} else if ct.def.Approval == contract.ApprovalAlways {
+			// A tool that always asks waits for a person with or without a
+			// credential. Only a credential can relax it.
+			rec.Await = true
+			rec.Hold = "approval_always"
 		}
 		rec.Digest = digestOf(rec)
 		if rctx.Err() != nil {
@@ -974,6 +1108,71 @@ func (b *Broker) Propose(ctx context.Context, actor contract.Actor, request cont
 		return e
 	})
 	return out, err
+}
+
+// withProposalChat binds the apply to the chat that proposed the change. The
+// host operations of the add-on then act with that chat's access, as the
+// preview did, whoever confirms and from where. The stored chat wins over one
+// the confirming caller carries. A proposal that no chat made runs unbound.
+func withProposalChat(ctx context.Context, chat hostops.Binding) context.Context {
+	if !chat.Valid() {
+		return ctx
+	}
+	return hostops.WithBinding(ctx, chat)
+}
+
+// withApplyChat is withProposalChat for the apply of r. The apply of a write
+// tool that declares chatFiles is also marked, so it may save files into the
+// folder of the chat that proposed it (hostops.WithChatFiles). Without a
+// stored chat it gets no mark: a change that no chat made saves no file.
+func withApplyChat(ctx context.Context, r proposalRecord) context.Context {
+	ctx = withProposalChat(ctx, r.Chat)
+	if r.ChatFiles && r.Chat.Valid() {
+		ctx = hostops.WithChatFiles(ctx)
+	}
+	return ctx
+}
+
+// credentialRefusal is the credential source's refusal after a rejected
+// token, such as reconnect_needed, or nil for any other error.
+func credentialRefusal(err error) error {
+	var refusal *gateway.CredentialRefusal
+	if errors.As(err, &refusal) {
+		return refusal
+	}
+	return nil
+}
+
+// relaxed says whether the person's setting lets this call run without a
+// confirmation. Only a tool that the manifest marks approvalOverridable can
+// be relaxed, and only down from "always"; the answer is no without the
+// option.
+func (b *Broker) relaxed(ctx context.Context, actor contract.Actor, addonID string, def contract.ToolDefinition) bool {
+	if b.opts.RelaxApproval == nil || !def.ApprovalOverridable || def.Approval != contract.ApprovalAlways {
+		return false
+	}
+	return b.opts.RelaxApproval(ctx, actor, addonID, def.Name)
+}
+
+// auditRelaxed writes the audit line of a run without a confirmation: which
+// tool, which connection and how it ended. The arguments are never in it.
+func (b *Broker) auditRelaxed(ctx context.Context, actor contract.Actor, r proposalRecord, receipt contract.Receipt, err error) {
+	tool, _ := gateway.NamedTool(r.Arguments)
+	var unknown *gateway.OutcomeUnknown
+	outcome := "not_run"
+	switch {
+	case err == nil && receipt.State == contract.ReceiptCommitted:
+		outcome = "applied"
+	case err == nil, errors.Is(err, ErrProposalConflict):
+		outcome = "rejected"
+	case errors.As(err, &unknown):
+		outcome = "unknown"
+	}
+	xlog.Info("addons: tool call without a confirmation", "addon", r.AddonID, "tool", tool, "connection", r.ConnectionName,
+		"connectionId", r.ConnectionID, "user", actor.UserID, "outcome", outcome)
+	if b.opts.OnRelaxedRun != nil {
+		b.opts.OnRelaxedRun(ctx, RelaxedRun{AddonID: r.AddonID, Tool: tool, UserID: actor.UserID, ConnectionID: r.ConnectionID, ConnectionName: r.ConnectionName, Outcome: outcome})
+	}
 }
 
 // previewRefusal types a failed preview that is the add-on's definite answer
@@ -1063,7 +1262,10 @@ func (b *Broker) proposeCreate(ctx context.Context, p *Policy, actor contract.Ac
 		Request:   contract.Request{AddonID: key.AddonID, ResourceID: key.ResourceID, OperationID: rec.wireOperation(), Generation: request.Generation, Action: rec.wireAction(), Arguments: args},
 		Authority: contract.Authority{Actor: actor, Scope: "preview", ExpiresAt: b.opts.Now().Add(b.opts.Limits.PreviewTimeout)},
 	}
-	preview, err := instance.Client.Preview(ctx, env)
+	preview, err := func() (contract.Preview, error) {
+		defer b.trackCreateProgress(actor, rec)()
+		return instance.Client.Preview(ctx, env)
+	}()
 	if err != nil {
 		// A preview creates nothing, so the reservation is dropped.
 		_ = p.dropReservation(key)
@@ -1306,7 +1508,8 @@ func (b *Broker) expire(r proposalRecord) (proposalRecord, bool) {
 	return n, true
 }
 
-// Get returns the actor's proposal.
+// Get returns the actor's proposal. One of an add-on the actor may not use is
+// refused like an unknown one.
 func (b *Broker) Get(ctx context.Context, actor contract.Actor, id string) (Proposal, error) {
 	p, err := b.attached()
 	if err != nil {
@@ -1319,14 +1522,18 @@ func (b *Broker) Get(ctx context.Context, actor contract.Actor, id string) (Prop
 	if err != nil {
 		return Proposal{}, err
 	}
+	if err = p.allowed(ctx, actor, r.AddonID); err != nil {
+		return Proposal{}, err
+	}
 	r, _ = b.expire(r)
 	return b.view(r), nil
 }
 
 // Pending lists the actor's own proposals that still wait for a decision,
 // newest first and bounded by gateway.MaxPendingListed. A proposal that ran
-// out of time is recorded as expired and left out. It reads only: it needs a
-// current identity and applies nothing.
+// out of time is recorded as expired and left out, and so is one of an add-on
+// the actor may not use (it stays stored). It reads only: it needs a current
+// identity and applies nothing.
 func (b *Broker) Pending(ctx context.Context, actor contract.Actor) ([]Proposal, error) {
 	p, err := b.attached()
 	if err != nil {
@@ -1347,6 +1554,24 @@ func (b *Broker) Pending(ctx context.Context, actor contract.Actor) ([]Proposal,
 		mine = append(mine, cur)
 	}
 	sort.SliceStable(mine, func(i, j int) bool { return mine[i].CreatedAt.After(mine[j].CreatedAt) })
+	// Asked once per add-on of this call, after the store was read, and before
+	// the bound so that left-out proposals take no room.
+	answers := map[string]error{}
+	var shown []proposalRecord
+	for _, r := range mine {
+		answer, asked := answers[r.AddonID]
+		if !asked {
+			answer = p.allowed(ctx, actor, r.AddonID)
+			answers[r.AddonID] = answer
+		}
+		switch {
+		case answer == nil:
+			shown = append(shown, r)
+		case !errors.Is(answer, ErrForbidden):
+			return nil, answer
+		}
+	}
+	mine = shown
 	if len(mine) > gateway.MaxPendingListed {
 		mine = mine[:gateway.MaxPendingListed]
 	}
@@ -1357,14 +1582,17 @@ func (b *Broker) Pending(ctx context.Context, actor contract.Actor) ([]Proposal,
 	return out, nil
 }
 
-// Cancel withdraws a pending proposal. It needs only a current identity: a
-// user whose write authority was lowered can still withdraw.
+// Cancel withdraws a pending proposal. It needs a current identity and access
+// to the add-on, no resource role: a user whose write authority was lowered
+// can still withdraw.
 func (b *Broker) Cancel(ctx context.Context, actor contract.Actor, id string) error {
-	_, err := b.cancel(ctx, actor, id)
+	_, err := b.cancel(ctx, actor, id, true)
 	return err
 }
 
-func (b *Broker) cancel(ctx context.Context, actor contract.Actor, id string) (proposalRecord, error) {
+// cancel withdraws the actor's own pending proposal. checkAccess is false only
+// for Withdraw, which gives nothing of the proposal back.
+func (b *Broker) cancel(ctx context.Context, actor contract.Actor, id string, checkAccess bool) (proposalRecord, error) {
 	p, err := b.attached()
 	if err != nil {
 		return proposalRecord{}, err
@@ -1375,6 +1603,13 @@ func (b *Broker) cancel(ctx context.Context, actor contract.Actor, id string) (p
 	r, err := b.own(actor, id)
 	if err != nil {
 		return proposalRecord{}, err
+	}
+	// The answer carries the whole proposal, so a refused user gets none. It
+	// expires by itself.
+	if checkAccess {
+		if err = p.allowed(ctx, actor, r.AddonID); err != nil {
+			return proposalRecord{}, err
+		}
 	}
 	if r.State == gateway.ProposalCancelled {
 		return r, nil
@@ -1414,6 +1649,11 @@ func (b *Broker) ConfirmBound(ctx context.Context, actor contract.Actor, proposa
 	if err != nil {
 		return contract.Receipt{}, err
 	}
+	// Before the state: a settled or unknown proposal answers with its receipt,
+	// redelivers output or asks the add-on, all without an admission.
+	if err = p.allowed(ctx, actor, r.AddonID); err != nil {
+		return contract.Receipt{}, err
+	}
 	// What is stored must still be what was shown: a record changed at rest
 	// never runs, whatever digest the caller names.
 	if digestOf(&r) != r.Digest || (digest != "" && digest != r.Digest) {
@@ -1425,7 +1665,15 @@ func (b *Broker) ConfirmBound(ctx context.Context, actor contract.Actor, proposa
 		// A creation whose reservation was not settled yet is settled now.
 		b.settleCreates()
 		if r.Receipt != nil {
-			return *r.Receipt, nil
+			if r.BrowserDelivery {
+				if err := b.deliverBrowserOutput(ctx, r, *r.Receipt); err != nil {
+					return contract.Receipt{}, err
+				}
+				if _, err = b.store.transition(r.ID, []ProposalState{gateway.ProposalApplied}, func(x *proposalRecord) { x.BrowserDelivery = false }); err != nil {
+					return contract.Receipt{}, err
+				}
+			}
+			return outputDelivery(ctx, r, *r.Receipt, false), nil
 		}
 		return contract.Receipt{}, ErrProposalClosed
 	case gateway.ProposalExecuting, gateway.ProposalOutcomeUnknown, gateway.ProposalAbandoned:
@@ -1444,9 +1692,16 @@ func (b *Broker) ConfirmBound(ctx context.Context, actor contract.Actor, proposa
 	if err = b.authorizeTool(ctx, r.AddonID, r.Generation, r.Arguments); err != nil {
 		return contract.Receipt{}, err
 	}
-	if r.Await && !b.confirmPerson(p, actor) {
+	if r.Await && !b.confirmPerson(p, actor) && !chatMayConfirm(ctx, r) {
 		// Only a person at a host surface applies it: a chat turn or an agent
 		// that proposed it cannot.
+		return contract.Receipt{}, ErrForbidden
+	}
+	if r.Await && !r.Credentialed && (gateway.IsChatTurn(ctx) || gateway.ChatConfirmed(ctx)) {
+		// Without a credential the marks of the call are the only sign that a
+		// chat, not the browser, asks for the apply. A paired messaging sender
+		// may confirm only a credentialed proposal that waits for the write
+		// mode, so no mark lifts this hold.
 		return contract.Receipt{}, ErrForbidden
 	}
 	key := ResourceKey{AddonID: r.AddonID, ResourceID: r.ResourceID}
@@ -1454,6 +1709,9 @@ func (b *Broker) ConfirmBound(ctx context.Context, actor contract.Actor, proposa
 	var outcome error
 	run := func(rctx context.Context) error {
 		receipt, outcome = b.execute(rctx, actor, r.ID)
+		if r.Relaxed {
+			b.auditRelaxed(rctx, actor, r, receipt, outcome)
+		}
 		return outcome
 	}
 	if r.Credentialed {
@@ -1468,7 +1726,7 @@ func (b *Broker) ConfirmBound(ctx context.Context, actor contract.Actor, proposa
 	if err != nil {
 		return contract.Receipt{}, err
 	}
-	return receipt, nil
+	return outputDelivery(ctx, r, receipt, true), nil
 }
 
 // resolveForConfirm answers a repeated confirmation of an unresolved proposal
@@ -1476,7 +1734,7 @@ func (b *Broker) ConfirmBound(ctx context.Context, actor contract.Actor, proposa
 func (b *Broker) resolveForConfirm(ctx context.Context, r proposalRecord) (contract.Receipt, error) {
 	receipt, err := b.Reconcile(ctx, r.ID)
 	if err == nil && (receipt.State == contract.ReceiptCommitted || receipt.State == contract.ReceiptRejected) {
-		return receipt, nil
+		return outputDelivery(ctx, r, receipt, false), nil
 	}
 	return contract.Receipt{}, &gateway.OutcomeUnknown{OperationID: r.ID}
 }
@@ -1543,21 +1801,36 @@ func (b *Broker) execute(ctx context.Context, actor contract.Actor, id string) (
 		// A proposal that waits for a person is confirmed at a host surface,
 		// never from a chat turn: in local-owner mode the credential of a
 		// chat turn is the browser's, so the mark of the call decides.
-		if (r.Await || grant.WriteMode != gateway.WriteAuto) && (gateway.IsChatTurn(ctx) || !b.confirmPerson(b.policy, actor)) {
+		// A run without a confirmation is asked again: the person may have
+		// switched the setting back, or the chat may no longer qualify.
+		stillRelaxed := r.Relaxed && b.relaxed(ctx, actor, r.AddonID, ct.def)
+		if r.Relaxed && !stillRelaxed && (gateway.IsChatTurn(ctx) || !b.confirmPerson(b.policy, actor)) {
+			return contract.Receipt{}, ErrForbidden
+		}
+		if (r.Await || (grant.WriteMode != gateway.WriteAuto && !stillRelaxed)) && (gateway.IsChatTurn(ctx) || !b.confirmPerson(b.policy, actor)) && !chatMayConfirm(ctx, r) {
 			return contract.Receipt{}, ErrForbidden
 		}
 	}
+	_, bound := hostops.BindingOf(ctx)
+	r.BrowserDelivery = r.ChatOutputs && r.Chat.Valid() && !bound && !gateway.ChatConfirmed(ctx) && !gateway.IsChatTurn(ctx)
+	// Claim this ID before making Executing observable. Only the owner of the
+	// claim releases it, including when the durable transition itself fails.
+	b.mu.Lock()
+	if _, claimed := b.live[id]; claimed {
+		b.mu.Unlock()
+		return contract.Receipt{}, ErrProposalClosed
+	}
+	b.live[id] = struct{}{}
+	b.mu.Unlock()
+	defer func() { b.mu.Lock(); delete(b.live, id); b.mu.Unlock() }()
 	if _, err = b.store.transition(id, []ProposalState{gateway.ProposalPending}, func(x *proposalRecord) {
+		x.BrowserDelivery = r.BrowserDelivery
 		x.State = gateway.ProposalExecuting
 		x.Reason = ""
 		x.UnknownSince = b.opts.Now()
 	}); err != nil {
 		return contract.Receipt{}, err
 	}
-	b.mu.Lock()
-	b.live[id] = struct{}{}
-	b.mu.Unlock()
-	defer func() { b.mu.Lock(); delete(b.live, id); b.mu.Unlock() }()
 	if b.hooks.afterExecuting != nil {
 		b.hooks.afterExecuting(id)
 	}
@@ -1570,14 +1843,55 @@ func (b *Broker) execute(ctx context.Context, actor contract.Actor, id string) (
 		return contract.Receipt{}, ErrForbidden
 	}
 	wire := contract.Request{AddonID: r.AddonID, ResourceID: r.ResourceID, OperationID: r.wireOperation(), Generation: r.Generation, Action: r.wireAction(), Arguments: r.Arguments}
-	if r.Credentialed {
-		wire.Credential, wire.ResourceKey = grant.Credential, grant.ResourceKey
+	var receipt contract.Receipt
+	// applyCtx is the context of the hold of the grant while the apply runs.
+	applyCtx := ctx
+	apply := func(cg gateway.CredentialGrant) error {
+		w := wire
+		if r.Credentialed {
+			cg.SetOn(&w)
+		}
+		env := contract.Envelope{
+			Request:   w,
+			Authority: contract.Authority{Actor: actor, Scope: "apply", ExpiresAt: b.opts.Now().Add(b.opts.Limits.ApplyTimeout)},
+		}
+		var err error
+		if r.Action == createAction {
+			defer b.trackCreateProgress(actor, &r)()
+		}
+		receipt, err = instance.Client.Apply(withApplyChat(applyCtx, r), env, r.Revision)
+		if err == nil && r.ChatOutputs && receipt.State == contract.ReceiptCommitted {
+			env.Request = wire
+			env.Authority.Scope = "output"
+			b.publishOutputs(applyCtx, instance.Client, r.Chat, env, &receipt.Result)
+		}
+		return err
 	}
-	env := contract.Envelope{
-		Request:   wire,
-		Authority: contract.Authority{Actor: actor, Scope: "apply", ExpiresAt: b.opts.Now().Add(b.opts.Limits.ApplyTimeout)},
+	// The apply of a binding shared with the actor runs inside the hold of
+	// its share. A hold that refuses never called the add-on. The add-on
+	// answers credential_rejected only when the service refused the token and
+	// nothing changed, so the apply may run again with a renewed one. Without
+	// a credential the grant is the zero value, which WithRenewal never
+	// renews.
+	sent, lowered := false, false
+	held := grant.Use(ctx, func(hctx context.Context) error {
+		sent = true
+		applyCtx = hctx
+		err = gateway.WithRenewal(hctx, b.opts.Credentials, actor, r.AddonID, grant, apply)
+		lowered = hctx.Err() != nil && ctx.Err() == nil
+		return nil
+	})
+	if !sent {
+		_, _ = b.store.transition(id, []ProposalState{gateway.ProposalExecuting}, func(x *proposalRecord) {
+			x.State = gateway.ProposalPending
+			x.Reason = ""
+			x.UnknownSince = time.Time{}
+		})
+		if held == nil || errors.Is(held, ErrUnavailable) {
+			return contract.Receipt{}, ErrUnavailable
+		}
+		return contract.Receipt{}, ErrForbidden
 	}
-	receipt, err := instance.Client.Apply(ctx, env, r.Revision)
 	if b.hooks.afterApply != nil {
 		b.hooks.afterApply(id)
 	}
@@ -1594,6 +1908,19 @@ func (b *Broker) execute(ctx context.Context, actor contract.Actor, id string) (
 		b.settle(id, gateway.ProposalRejected, nil, "refused by the addon as a conflict")
 		return contract.Receipt{}, ErrProposalConflict
 	}
+	if typed := credentialRefusal(err); r.Credentialed && (typed != nil || errors.Is(err, contract.ErrCredentialRejected)) {
+		// The service refused the token and nothing was applied: the proposal
+		// waits again, for the person to reconnect or to retry later.
+		if typed == nil {
+			typed = ErrUnavailable
+		}
+		_, _ = b.store.transition(id, []ProposalState{gateway.ProposalExecuting}, func(x *proposalRecord) {
+			x.State = gateway.ProposalPending
+			x.Reason = ""
+			x.UnknownSince = time.Time{}
+		})
+		return contract.Receipt{}, typed
+	}
 	if errors.Is(err, addonruntime.ErrNotSent) {
 		// The request never reached the wire, so the add-on cannot have seen it
 		// and no outcome is unknown. A hold or lowered authority that cancelled
@@ -1601,7 +1928,7 @@ func (b *Broker) execute(ctx context.Context, actor contract.Actor, id string) (
 		// withdrawn client, an envelope that failed validation) returns it to
 		// pending so the same confirmation can run again (R34, R29).
 		state, reason, answer := gateway.ProposalPending, "", err
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || lowered {
 			state, reason, answer = gateway.ProposalCancelled, "authority lowered before dispatch", ErrForbidden
 		}
 		_, _ = b.store.transition(id, []ProposalState{gateway.ProposalExecuting}, func(x *proposalRecord) {
@@ -1618,9 +1945,16 @@ func (b *Broker) execute(ctx context.Context, actor contract.Actor, id string) (
 	}
 	switch receipt.State {
 	case contract.ReceiptCommitted:
-		b.settle(id, gateway.ProposalApplied, &receipt, "")
-		return receipt, nil
+		// Deliver before settlement: if the response is lost, the operation ID
+		// suppresses duplicate chat entries. Never repeat the remote command.
+		deliveryErr := b.deliverBrowserOutput(ctx, r, receipt)
+		b.settleReceipt(id, gateway.ProposalApplied, &receipt, "", deliveryErr == nil)
+		b.noteAppliedInChat(ctx, r, receipt)
+		return receipt, deliveryErr
 	case contract.ReceiptRejected:
+		if r.ChatOutputs {
+			receipt.Result = contract.Result{}
+		}
 		b.settle(id, gateway.ProposalRejected, &receipt, "rejected by the addon")
 		return receipt, nil
 	}
@@ -1631,11 +1965,20 @@ func (b *Broker) execute(ctx context.Context, actor contract.Actor, id string) (
 // settle records the end state of an executed proposal. A failed write leaves
 // the durable executing state, which reconciliation resolves later.
 func (b *Broker) settle(id string, state ProposalState, receipt *contract.Receipt, reason string) {
+	b.settleReceipt(id, state, receipt, reason, false)
+}
+func (b *Broker) settleReceipt(id string, state ProposalState, receipt *contract.Receipt, reason string, delivered bool) {
 	_, _ = b.store.transition(id, []ProposalState{gateway.ProposalExecuting, gateway.ProposalOutcomeUnknown, gateway.ProposalAbandoned}, func(x *proposalRecord) {
+		if delivered {
+			x.BrowserDelivery = false
+		}
 		x.State = state
 		x.Reason = reason
 		if receipt != nil {
 			c := *receipt
+			if x.ChatOutputs {
+				c = outputReceiptFacts(c, true)
+			}
 			x.Receipt = &c
 		}
 	})
@@ -1673,7 +2016,8 @@ func (g gatewayBroker) Confirm(ctx context.Context, a contract.Actor, id, digest
 		// A confirmation names what the human saw; an unbound one is refused.
 		return Proposal{}, ErrProposalChanged
 	}
-	if _, err := g.b.ConfirmBound(ctx, a, id, digest); err != nil {
+	receipt, err := g.b.ConfirmBound(ctx, a, id, digest)
+	if err != nil {
 		return Proposal{}, g.byState(a, id, err)
 	}
 	// The confirmation already proved the caller's identity and ownership of
@@ -1683,15 +2027,28 @@ func (g gatewayBroker) Confirm(ctx context.Context, a contract.Actor, id, digest
 	if !ok {
 		return Proposal{}, ErrUnavailable
 	}
-	return g.b.view(r), nil
+	p := g.b.view(r)
+	if r.ChatOutputs {
+		p.Receipt = &receipt
+	}
+	return p, nil
 }
 
 func (g gatewayBroker) Cancel(ctx context.Context, a contract.Actor, id string) (Proposal, error) {
-	r, err := g.b.cancel(ctx, a, id)
+	r, err := g.b.cancel(ctx, a, id, true)
 	if err != nil {
 		return Proposal{}, g.byState(a, id, err)
 	}
 	return g.b.view(r), nil
+}
+
+// Withdraw is the host's cancel of a proposal it has just stored (see
+// gateway.WithdrawProposal).
+func (g gatewayBroker) Withdraw(ctx context.Context, a contract.Actor, id string) error {
+	if _, err := g.b.cancel(ctx, a, id, false); err != nil {
+		return g.byState(a, id, err)
+	}
+	return nil
 }
 
 func (g gatewayBroker) Get(ctx context.Context, a contract.Actor, id string) (Proposal, error) {

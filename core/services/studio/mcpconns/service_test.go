@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -26,13 +27,34 @@ import (
 
 // TestMain lets the test binary act as a stdio MCP server.
 func TestMain(m *testing.M) {
-	if os.Getenv("MCPCONNS_HELPER") == "1" {
-		srv := mcp.NewServer(&mcp.Implementation{Name: "helper", Version: "1"}, nil)
-		addEcho(srv, "local_echo")
-		_ = srv.Run(context.Background(), &mcp.StdioTransport{})
+	if mode := os.Getenv("MCPCONNS_HELPER"); mode != "" {
+		runHelper(mode)
 		return
 	}
 	os.Exit(m.Run())
+}
+
+// runHelper is the stdio server of the tests. Mode "1" is a healthy server,
+// "fail-start" writes to its error stream and exits before it answers, and
+// "die-on-call" writes to its error stream and exits when a tool is called.
+func runHelper(mode string) {
+	if mode == "fail-start" {
+		fmt.Fprintln(os.Stderr, "fatal: cannot open the database with key "+os.Getenv("HELPER_KEY"))
+		os.Exit(1)
+	}
+	if mode == "die-on-call" {
+		fmt.Fprintln(os.Stderr, "note: ready")
+	}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "helper", Version: "1"}, nil)
+	addEcho(srv, "local_echo")
+	if mode == "die-on-call" {
+		mcp.AddTool(srv, &mcp.Tool{Name: "crash", Description: "exits"}, func(context.Context, *mcp.CallToolRequest, echoIn) (*mcp.CallToolResult, any, error) {
+			fmt.Fprintln(os.Stderr, "panic: out of memory, key "+os.Getenv("HELPER_KEY"))
+			os.Exit(3)
+			return nil, nil, nil
+		})
+	}
+	_ = srv.Run(context.Background(), &mcp.StdioTransport{})
 }
 
 type echoIn struct {
@@ -434,6 +456,37 @@ var _ = Describe("Service", func() {
 		tools, missing = e.svc.Resolve(ctx, "u1", []string{d.ID, "gone"}, false)
 		Expect(tools).To(BeEmpty(), "disabled or deleted")
 		Expect(missing).To(HaveLen(2), "disabled or deleted")
+	})
+
+	It("leaves a connector for agents only out of the whole set but serves it by id", func() {
+		e := newEnv()
+		ctx := specCtx()
+		f := newFakeServer(0)
+		plain, _ := e.svc.Create(ctx, "u1", httpInput("Docs", f.URL))
+		in := httpInput("Finance", f.URL)
+		in.AgentsOnly = true
+		fin, err := e.svc.Create(ctx, "u1", in)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(fin.AgentsOnly).To(BeTrue())
+		Expect(fin.Enabled).To(BeTrue(), "agents-only does not switch a connector off")
+
+		tools, missing := e.svc.Resolve(ctx, "u1", nil, true)
+		Expect(missing).To(BeEmpty())
+		Expect(tools).NotTo(BeEmpty())
+		for _, t := range tools {
+			Expect(t.ConnectorID).To(Equal(plain.ID), "the whole set holds a tool of the agents-only connector")
+		}
+		tools, missing = e.svc.Resolve(ctx, "u1", []string{fin.ID}, false)
+		Expect(missing).To(BeEmpty(), "an agent naming the connector must still use it")
+		Expect(tools).NotTo(BeEmpty(), "an agent naming the connector must still use it")
+		for _, t := range tools {
+			Expect(t.ConnectorID).To(Equal(fin.ID))
+		}
+
+		// An update replaces every field, as it does for Enabled.
+		got, err := e.svc.Update(ctx, "u1", fin.ID, httpInput("Finance", f.URL))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.AgentsOnly).To(BeFalse(), "an update without the mark clears it")
 	})
 
 	It("times out a call that takes too long", func() {

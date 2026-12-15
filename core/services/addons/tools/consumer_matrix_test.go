@@ -142,7 +142,7 @@ var _ = Describe("Tool consumer matrix", func() {
 	})
 
 	It("keeps the table of the Tables documentation in step with the matrix", func() {
-		f, err := os.Open(filepath.Join(root, "docs/content/features/tables.md"))
+		f, err := os.Open(filepath.Join(root, "docs/content/addons/tables-reference.md"))
 		Expect(err).NotTo(HaveOccurred())
 		defer func() { _ = f.Close() }()
 		row := regexp.MustCompile("^\\| `([a-z0-9-]+)` \\| (route|reject) \\|")
@@ -165,30 +165,47 @@ var _ = Describe("Tool consumer matrix", func() {
 			return strings.Contains(text, `"github.com/mudler/LocalAI/core/services/addons/tools"`) && !strings.HasPrefix(path, "core/services/addons/tools/")
 		})
 		Expect(importers).To(ConsistOf(
-			"core/application/addon_gateway.go",      // builds the provider from the owner gateway
-			"core/application/execution_binding.go",  // validates the selected qualified identity
-			"core/services/studio/addontools.go",     // formats unavailable stand-in identities
-			"core/services/studio/capabilities.go",   // parses stand-in identities without dispatch
-			"core/http/endpoints/mcp/addon_tools.go", // the one executor of the namespace
-			"core/http/endpoints/mcp/tools.go",       // refuses the namespace in MCP sessions
+			"core/application/addon_gateway.go",         // builds the provider from the owner gateway
+			"core/application/execution_binding.go",     // validates the selected qualified identity
+			"core/application/studio_workflow_addon.go", // runs the add-on step of a workflow as its owner
+			"core/services/studio/actgate.go",           // records a call the unattended-run policy stopped
+			"core/services/studio/addonholds.go",        // asks for a held write in a messaging chat
+			"core/services/studio/addonoutcome.go",      // logs how a call ended
+			"core/services/studio/addonrun.go",          // parses tool names for the list the person ticks, without dispatch
+			"core/services/studio/addontools.go",        // formats unavailable stand-in identities
+			"core/services/studio/capabilities.go",      // parses stand-in identities without dispatch
+			"core/services/studio/service.go",           // binds display-only progress to the invoking tool
+			"core/services/studio/workflowcalls.go",     // records a call of an agent step that waits for approval
+			"core/http/endpoints/mcp/addon_tools.go",    // the one executor of the namespace
+			"core/http/endpoints/mcp/tools.go",          // refuses the namespace in MCP sessions
 		))
 	})
 
 	It("has no add-on tool and no add-on route in the admin assistant catalog", func() {
-		files := sourceFiles(root, func(path, _ string) bool { return strings.HasPrefix(path, "pkg/mcp/localaitools/") })
+		files := sourceFiles(root, func(path, _ string) bool { return strings.HasPrefix(path, "core/services/localaitools/") })
 		Expect(files).NotTo(BeEmpty())
 		for _, path := range files {
 			b, err := os.ReadFile(filepath.Join(root, path))
 			Expect(err).NotTo(HaveOccurred())
 			text := strings.ToLower(string(b))
 			Expect(text).NotTo(ContainSubstring("/api/addons"), path)
+			// Sharing of the other resource kinds is never a tool either.
+			Expect(text).NotTo(ContainSubstring("/api/shares"), path)
 			Expect(text).NotTo(ContainSubstring("addon__"), path)
 		}
 		// Tool constants hold no add-on lifecycle or approval name.
-		b, err := os.ReadFile(filepath.Join(root, "pkg/mcp/localaitools/tools.go"))
+		b, err := os.ReadFile(filepath.Join(root, "core/services/localaitools/tools.go"))
 		Expect(err).NotTo(HaveOccurred())
 		constant := regexp.MustCompile(`Tool\w+\s*=\s*"([a-z_]+)"`)
+		// These match by name only. Each needs its reason here.
+		exempt := map[string]string{
+			"list_user_addons": "per-user access setting of an account, no add-on dispatch",
+			"set_user_addons":  "per-user access setting of an account, no add-on dispatch",
+		}
 		for _, m := range constant.FindAllStringSubmatch(string(b), -1) {
+			if exempt[m[1]] != "" {
+				continue
+			}
 			Expect(m[1]).NotTo(MatchRegexp(`addon|proposal|confirm|approve`), m[1])
 		}
 	})

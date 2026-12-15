@@ -1,0 +1,24 @@
+{{- /* The search index of the theme, with one change: the front matter keywords join the tags, so a page is found by a word that is in its keywords. Tags weigh more than the body text. */}}
+{{- $pages := slice }}
+{{- range site.Pages }}
+  {{- if hasPrefix .Path "/_relearn" }}
+  {{- else if and .Title .RelPermalink (or (ne site.Params.disableSearchHiddenPages true) (not (partialCached "_relearn/pageIsHiddenSelfOrAncestor.gotmpl" (dict "page" . "to" site.Home) .Path site.Home.Path) ) ) }}
+    {{- $tags := slice }}
+    {{- range .GetTerms "tags" }}
+      {{- $tags = $tags | append (partialCached "title.gotmpl" (dict "page" .Page "linkTitle" true) .Page.Path "linkTitle" | plainify) }}
+    {{- end }}
+    {{- range .Params.keywords }}
+      {{- $tags = $tags | append . }}
+    {{- end }}
+    {{- $parentPath := "" }}{{ with .Parent }}{{ $parentPath = .Path }}{{ end }}
+    {{- $pages = $pages | append (dict
+      "uri" (partial "permalink.gotmpl" (dict "to" .))
+      "title" (partial "title.gotmpl" (dict "page" .) | plainify)
+      "tags" $tags
+      "breadcrumb" (partialCached "_relearn/pageBreadcrumb.gotmpl" . $parentPath)
+      "description" (trim (or .Description .Summary | plainify | htmlUnescape | replaceRE `\r` " ") "\n\r\t " )
+      "content" (trim (.Plain | htmlUnescape | replaceRE `\r` " ") "\n\r\t ")
+    ) }}
+  {{- end }}
+{{- end -}}
+{{ $pages | jsonify (dict "indent" "  ") }}

@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/mudler/LocalAI/core/services/addons"
 	"github.com/mudler/LocalAI/core/services/addons/packages"
 	"github.com/mudler/LocalAI/core/services/storage"
+	"github.com/mudler/LocalAI/core/services/studio/adminskills"
 	"github.com/mudler/LocalAI/core/services/studio/builtinskills"
 	"github.com/mudler/LocalAI/core/services/studio/files"
 	"github.com/mudler/LocalAI/core/services/studio/textindex"
@@ -100,20 +102,33 @@ func (a *Application) initStudioFilesWithS3(newS3 func(context.Context, storage.
 	}
 
 	var blobs blob.Store
+	var spool blob.Spool
 	if objects != nil {
 		blobs = blob.NewObjectStore(objects, filepath.Join(root, "blobcache"))
+		spool = blob.NewObjectSpool(objects, filepath.Join(root, "spoolcache"))
 	} else {
 		blobs, err = blob.NewFS(filepath.Join(root, "blobs"))
+		// Inside the blob folder: that is what the nodes of a cluster mount.
+		spool = blob.NewFSSpool(filepath.Join(root, "blobs", "spool"))
 	}
 	if err != nil {
 		return stop("workspace blob store", err, "Files are off: their storage could not be opened.")
 	}
 	a.transfers().UseBlobs(blobs)
+	a.transfers().UseSpool(spool)
 	ws, closer, err := a.openWorkspaceIndex(root, blobs)
 	if err != nil {
+		if !strict && errors.Is(err, gormstore.ErrBackendMismatch) {
+			// One node on SQLite: the other files stay usable and the server
+			// starts, as before the backend was recorded, but the reason
+			// must be easy to find.
+			xlog.Error("Files disabled: the blob storage is not the one the database was set up with", "error", err)
+			a.studioFiles = files.Disabled("Files are off: the file storage is not the one they were set up with. See the server log.")
+			return nil
+		}
 		return stop("workspace index", err, "Files are off: the workspace could not be started.")
 	}
-	f := files.New(ws, files.WithBlobs(blobs), files.WithMaxFileSize(a.studioUploadLimit()))
+	f := files.New(ws, files.WithBlobs(blobs), files.WithSpool(spool), files.WithMaxFileSize(a.studioUploadLimit()), files.WithAddonAccess(a.studioFilesAddonAccess()))
 	if err := f.EnsureShared(context.Background()); err != nil {
 		if closer != nil {
 			_ = closer.Close()
@@ -122,12 +137,21 @@ func (a *Application) initStudioFilesWithS3(newS3 func(context.Context, storage.
 	}
 	// The office skills ship with the server. A copy that fails leaves the
 	// chats as they are: the skills are help, not a need.
-	if err := f.SyncBuiltin(context.Background(), builtinskills.FS()); err != nil {
+	if err := f.SyncBuiltin(context.Background(), adminskills.With(builtinskills.FS())); err != nil {
 		xlog.Warn("Could not write the built-in skills", "error", err)
+	}
+	// A project's old .skills folder loaded for every chat of its owner. The
+	// project layer replaces it, so each skill is copied there once. The
+	// source stays; a failed copy leaves the chats as they are.
+	if _, err := f.MigrateProjectSkills(context.Background()); err != nil {
+		xlog.Warn("Could not copy the .skills folders of projects to their skills folders", "error", err)
 	}
 	a.studioFiles, a.studioFilesIndex = f, closer
 	a.initStudioTextIndex(f, root)
 	a.syncAddonSkills(f)
+	if ctx := a.applicationConfig.Context; ctx != nil {
+		go f.RunStagedSweep(ctx)
+	}
 	return nil
 }
 
@@ -160,7 +184,13 @@ func (a *Application) initStudioTextIndex(f *files.Service, root string) {
 	if cfg.Distributed.ChatWorker {
 		return
 	}
-	go ix.Run(a.backgroundContext())
+	ctx, cancel := context.WithCancel(a.backgroundContext())
+	done := make(chan struct{})
+	a.studioTextIndexStop = func() { cancel(); <-done }
+	go func() {
+		defer close(done)
+		ix.Run(ctx)
+	}()
 }
 
 // syncAddonSkills lets the add-on owner keep the add-on skill layer in step
@@ -216,12 +246,14 @@ func addonSkillSync(f *files.Service) addons.SkillSync {
 // application itself.
 func (a *Application) openWorkspaceIndex(root string, blobs blob.Store) (workspace.Store, io.Closer, error) {
 	if a.authDB != nil {
-		ws, err := gormstore.New(a.authDB, blobs, gormstore.Options{Admin: files.AdminPrincipal, MaxFileSize: studioMaxFileSize})
+		ws, err := gormstore.New(a.authDB, blobs, gormstore.Options{Admin: files.AdminPrincipal, MaxFileSize: studioMaxFileSize, AcceptBlobBackend: a.applicationConfig.Distributed.StorageAcceptBlobBackend,
+			Gate: files.AddonSkillsGate(a.studioFilesAddonAccess())})
 		if err != nil {
 			return nil, nil, err
 		}
-		// Without S3, nodes that share the database must share the blob
-		// folder too; a volume that is not shared loses files silently.
+		// Every node that shares the database must use the same blob backend
+		// (S3 or filesystem) and, without S3 on PostgreSQL, mount the same
+		// blob folder; otherwise files are split or lost without a word.
 		if err := ws.VerifyBlobVolume(context.Background()); err != nil {
 			_ = ws.Close()
 			return nil, nil, err

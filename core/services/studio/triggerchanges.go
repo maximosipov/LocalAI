@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/mudler/LocalAI/core/services/studio/triggers"
+	"github.com/mudler/LocalAI/core/services/studio/workflows/fields"
 )
 
 // A model in a chat can ask to edit, pause, resume or delete a trigger of the
@@ -82,7 +85,7 @@ type ChangeView struct {
 	// HasAfter is false for a delete.
 	HasAfter bool
 	// Fields are the fields the change sets: name, prompt, when, time_zone,
-	// daily_cap, enabled, reads, writes, widget, estimated_tokens.
+	// daily_cap, run_limit, enabled, reads, writes, widget, estimated_tokens.
 	Fields []string
 	// At is when the change was answered; zero while it waits.
 	At time.Time
@@ -96,6 +99,9 @@ type ChangeView struct {
 	UndoBlocked string
 	// LastRun is the newest run of the trigger, if any.
 	LastRun *triggers.Run
+	// Reminder is set on a change of a reminder of a watch; Before is then
+	// the watch, and After and Fields are empty.
+	Reminder *ReminderChange
 }
 
 // TriggerRef is the short reference of a trigger that list_triggers gives a
@@ -150,15 +156,59 @@ func stamp(t triggers.Trigger) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%q|%q|%t|%s|%q|%q|%q|%d|%d|%q|%q|%d|%q|%q|%q|%d", t.Name, t.Prompt, t.Enabled, t.Kind, t.Schedule, t.TZ,
 		t.Folder, t.Quiet, t.DailyCap, t.AgentID, t.Model, t.MinGap, t.Reads, t.Writes, t.Widget, t.EstTokens)
+	// The acts and the delivery are in the fingerprint only when they are not
+	// the default, so a fingerprint taken before they were part of it holds.
+	if acts := slices.Sorted(slices.Values(t.Acts)); len(acts) > 0 {
+		_, _ = fmt.Fprintf(h, "|acts:%q", acts)
+	}
+	if t.RunLimit > 0 {
+		_, _ = fmt.Fprintf(h, "|run_limit:%d", t.RunLimit)
+	}
+	if d := deliveryKey(t); d != defaultDeliveryKey {
+		_, _ = fmt.Fprintf(h, "|delivery:%q", d)
+	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
+// defaultDeliveryKey is the deliveryKey of a trigger that reports to the Inbox.
+const defaultDeliveryKey = triggers.TargetInbox + "|" + triggers.ModeAlways + "|"
+
+// deliveryKey is where the runs of a trigger report, as one comparable text.
+func deliveryKey(t triggers.Trigger) string {
+	k := t.Route.TargetOrDefault() + "|" + t.Route.ModeOrDefault() + "|" + t.Route.Channel
+	if t.Route.Connection != "" {
+		// Added only when set, so the fingerprint of a trigger made before the
+		// connection existed does not change.
+		k += "|" + t.Route.Connection
+	}
+	return k
+}
+
 // withDefinition returns dst with the definition of src: what a run does and
-// when. The ID, owner, state and source chat of dst stay.
+// when, the acts and the delivery. The ID, owner, state and source chat of dst
+// stay. A change record made before the acts and the delivery were part of the
+// definition has no connector place in its route and leaves the route of dst.
 func withDefinition(dst, src triggers.Trigger) triggers.Trigger {
 	dst.Name, dst.Prompt, dst.Kind, dst.Schedule, dst.TZ = src.Name, src.Prompt, src.Kind, src.Schedule, src.TZ
 	dst.Folder, dst.Quiet, dst.DailyCap, dst.AgentID, dst.Model = src.Folder, src.Quiet, src.DailyCap, src.AgentID, src.Model
+	dst.RunLimit = src.RunLimit
 	dst.MinGap, dst.Reads, dst.Writes, dst.Widget, dst.EstTokens = src.MinGap, src.Reads, src.Writes, src.Widget, src.EstTokens
+	dst.Acts = src.Acts
+	dst.Source, dst.EventType, dst.Matches = src.Source, src.EventType, src.Matches
+	// A record stored before records kept the reminder rule has none: the
+	// rule of dst stays, as long as it is still an event trigger.
+	switch {
+	case dst.Kind != triggers.KindEvent:
+		dst.Watch = nil
+	case src.Watch != nil:
+		w := *src.Watch
+		w.Types = slices.Clone(w.Types)
+		dst.Watch = &w
+	}
+	dst.Conditions, dst.Fields = src.Conditions, src.Fields
+	if src.Route.FromConnector() || src.Route.Connection != "" || dst.Route.Connection != "" {
+		dst.Route = src.Route
+	}
 	return dst
 }
 
@@ -173,14 +223,18 @@ func changedFields(a, b triggers.Trigger) []string {
 	}
 	add("name", a.Name != b.Name)
 	add("prompt", a.Prompt != b.Prompt)
-	add("when", a.Kind != b.Kind || a.Schedule != b.Schedule || a.Folder != b.Folder)
+	add("when", a.Kind != b.Kind || a.Schedule != b.Schedule || a.Folder != b.Folder || a.Source != b.Source || a.EventType != b.EventType || !slices.Equal(a.Matches, b.Matches) ||
+		!slices.Equal(a.Conditions, b.Conditions))
 	add("time_zone", a.TZ != b.TZ)
 	add("daily_cap", a.DailyCap != b.DailyCap)
+	add("run_limit", a.RunLimit != b.RunLimit)
 	add("enabled", a.Enabled != b.Enabled)
 	add("reads", a.Reads != b.Reads)
 	add("writes", a.Writes != b.Writes)
 	add("widget", a.Widget != b.Widget)
 	add("estimated_tokens", a.EstTokens != b.EstTokens)
+	add("acts", !sameActs(a.Acts, b.Acts))
+	add("delivery", deliveryKey(a) != deliveryKey(b))
 	add("agent", a.AgentID != b.AgentID)
 	add("model", a.Model != b.Model)
 	return out
@@ -190,8 +244,10 @@ func changedFields(a, b triggers.Trigger) []string {
 // owner's home.
 func (h *Triggers) inputOf(t triggers.Trigger) TriggerInput {
 	return TriggerInput{Name: t.Name, Prompt: t.Prompt, Kind: t.Kind, Schedule: t.Schedule, TZ: t.TZ, Folder: h.RelFolder(t),
-		Quiet: t.Quiet, DailyCap: t.DailyCap, AgentID: t.AgentID, Model: t.Model, SourceChatID: t.SourceChatID, Enabled: t.Enabled,
-		MinGap: t.MinGap, Reads: t.Reads, Writes: t.Writes, Widget: t.Widget, EstTokens: t.EstTokens, Acts: t.Acts}
+		Quiet: t.Quiet, DailyCap: t.DailyCap, RunLimit: t.RunLimit, AgentID: t.AgentID, Model: t.Model, SourceChatID: t.SourceChatID, Enabled: t.Enabled,
+		MinGap: t.MinGap, Reads: t.Reads, Writes: t.Writes, Widget: t.Widget, EstTokens: t.EstTokens, Acts: t.Acts, Route: t.Route,
+		Source: t.Source, EventType: t.EventType, Matches: t.Matches, Watch: t.Watch,
+		Conditions: t.Conditions, Fields: t.Fields}
 }
 
 // TriggerPatch is what a model asks to change in a trigger. A nil field, and
@@ -204,10 +260,28 @@ type TriggerPatch struct {
 	Schedule, Folder string
 	TZ               *string
 	DailyCap         *int
-	Enabled          *bool
-	Reads, Writes    *string
-	Widget           *string
-	EstTokens        *int
+	// RunLimit is the new time limit of a run; zero sets the default.
+	RunLimit      *time.Duration
+	Enabled       *bool
+	Reads, Writes *string
+	Widget        *string
+	EstTokens     *int
+	// Acts replaces the acts of the trigger; an empty list takes them all
+	// away, nil leaves them. The caller has checked them as a proposal's.
+	Acts *[]string
+	// Delivery changes where the runs report; the caller has checked it as a
+	// proposal's.
+	Delivery *DeliveryPatch
+}
+
+// DeliveryPatch is a change of the delivery of a trigger. An empty Target or Mode stays as it is; Channel is the ID of an
+// approved channel and is set with the target channel.
+type DeliveryPatch struct {
+	Target, Mode, Channel string
+	// Connection is the binding that a trigger made in Studio reports to; it
+	// is set with the target channel and checked against the owner's own
+	// bindings by the caller.
+	Connection string
 }
 
 func (p TriggerPatch) apply(in TriggerInput, oldKind triggers.Kind) TriggerInput {
@@ -222,6 +296,10 @@ func (p TriggerPatch) apply(in TriggerInput, oldKind triggers.Kind) TriggerInput
 	set(&in.Reads, p.Reads)
 	set(&in.Writes, p.Writes)
 	set(&in.Widget, p.Widget)
+	if p.Kind != "" {
+		in.Source, in.EventType, in.Matches, in.Watch = "", "", nil, nil // the event fields end with the kind
+		in.Conditions, in.Fields = []fields.Condition{}, []triggers.DataField{}
+	}
 	switch p.Kind {
 	case triggers.KindSchedule:
 		in.Kind, in.Schedule, in.Folder = triggers.KindSchedule, p.Schedule, ""
@@ -234,26 +312,69 @@ func (p TriggerPatch) apply(in TriggerInput, oldKind triggers.Kind) TriggerInput
 	if p.DailyCap != nil {
 		in.DailyCap = *p.DailyCap
 	}
+	if p.RunLimit != nil {
+		in.RunLimit = *p.RunLimit
+	}
 	if p.EstTokens != nil {
 		in.EstTokens = *p.EstTokens
 	}
 	if p.Enabled != nil {
 		in.Enabled = *p.Enabled
 	}
+	if p.Acts != nil {
+		in.Acts = slices.Clone(*p.Acts)
+		if in.Acts == nil {
+			in.Acts = []string{}
+		}
+	}
+	if p.Delivery != nil {
+		in.Route = p.Delivery.applyTo(in.Route)
+	}
 	return in
+}
+
+// applyTo gives the route r with the delivery changed as d says.
+func (d DeliveryPatch) applyTo(r triggers.Route) triggers.Route {
+	if d.Target != "" {
+		r.Target = d.Target
+		if d.Target != triggers.TargetChannel {
+			r.Channel, r.Connection = "", ""
+		}
+	}
+	if d.Mode != "" {
+		r.Mode = d.Mode
+	}
+	if d.Channel != "" {
+		r.Channel = d.Channel
+	}
+	if d.Connection != "" {
+		r.Connection = d.Connection
+	}
+	return r
 }
 
 // ProposeChange asks for a change of the trigger target of the user, from the
 // chat chatID. A change of the definition waits for the person's answer and
 // applied is false. A change that only switches the trigger off or on applies
 // at once, applied is true, and the person can undo it. It is checked as a
-// proposal is: a schedule that changes runs at most once an hour.
+// proposal is: a schedule that changes runs at most once every MinCadence.
 func (h *Triggers) ProposeChange(ctx context.Context, user, chatID string, target triggers.Trigger, p TriggerPatch) (rec triggers.Trigger, applied bool, err error) {
+	return h.proposeChange(ctx, user, chatID, target, p, nil)
+}
+
+// changeAsk is the place in a messaging app where a change waits for the
+// owner's answer: with it, even a pause or a resume waits, and the record gets
+// a code and a time to lapse.
+type changeAsk struct{ Binding, Chat, Thread string }
+
+func (h *Triggers) proposeChange(ctx context.Context, user, chatID string, target triggers.Trigger, p TriggerPatch, ask *changeAsk) (rec triggers.Trigger, applied bool, err error) {
 	owner := principal(user)
 	if target.Owner != owner || target.Proposed {
 		return triggers.Trigger{}, false, triggers.ErrNotFound
 	}
 	in := p.apply(h.inputOf(target), target.Kind)
+	// Pausing a watch stays possible without its add-on.
+	in.keepSource = p.Enabled != nil && !*p.Enabled && reflect.DeepEqual(p, TriggerPatch{Enabled: p.Enabled})
 	after, err := h.build(ctx, owner, in)
 	if err != nil {
 		return triggers.Trigger{}, false, err
@@ -267,32 +388,46 @@ func (h *Triggers) ProposeChange(ctx context.Context, user, chatID string, targe
 	if len(fields) == 0 {
 		return triggers.Trigger{}, false, bad("nothing changes: the trigger already has these values")
 	}
+	op := triggers.ChangeUpdate
 	if len(fields) == 1 && fields[0] == "enabled" {
-		rec, err := h.switchByChange(ctx, user, chatID, target.ID, after.Enabled)
-		return rec, err == nil, err
+		if ask == nil {
+			rec, err := h.switchByChange(ctx, user, chatID, target.ID, after.Enabled)
+			return rec, err == nil, err
+		}
+		op = triggers.ChangePause
+		if after.Enabled {
+			op = triggers.ChangeResume
+		}
 	}
 	rec = after
 	rec.SourceChatID = target.SourceChatID
-	rec.Change = triggers.Change{Op: triggers.ChangeUpdate, Target: target.ID, Stamp: stamp(target), On: after.Enabled, Chat: chatID}
-	rec, err = h.keepChange(ctx, owner, rec)
+	rec.Change = triggers.Change{Op: op, Target: target.ID, Stamp: stamp(target), On: after.Enabled, Chat: chatID}
+	rec, err = h.keepChange(ctx, owner, rec, ask)
 	return rec, false, err
 }
 
 // ProposeDelete asks for the deletion of the trigger target of the user, from
 // the chat chatID. Nothing is deleted until the person answers.
 func (h *Triggers) ProposeDelete(ctx context.Context, user, chatID string, target triggers.Trigger) (triggers.Trigger, error) {
+	return h.proposeDelete(ctx, user, chatID, target, nil)
+}
+
+// proposeDelete is ProposeDelete that can wait for the answer in a messaging
+// app (ask) and, only then, can be about a proposal that still waits: the
+// answer withdraws it.
+func (h *Triggers) proposeDelete(ctx context.Context, user, chatID string, target triggers.Trigger, ask *changeAsk) (triggers.Trigger, error) {
 	owner := principal(user)
-	if target.Owner != owner || target.Proposed {
+	if target.Owner != owner || (target.Proposed && ask == nil) {
 		return triggers.Trigger{}, triggers.ErrNotFound
 	}
 	rec := withDefinition(triggers.Trigger{Owner: owner, SourceChatID: target.SourceChatID}, target)
 	rec.Change = triggers.Change{Op: triggers.ChangeDelete, Target: target.ID, Stamp: stamp(target), On: target.Enabled, Chat: chatID}
-	return h.keepChange(ctx, owner, rec)
+	return h.keepChange(ctx, owner, rec, ask)
 }
 
 // keepChange stores a waiting change record. The same change of the same
 // trigger asked again returns the one that waits.
-func (h *Triggers) keepChange(ctx context.Context, owner string, rec triggers.Trigger) (triggers.Trigger, error) {
+func (h *Triggers) keepChange(ctx context.Context, owner string, rec triggers.Trigger, ask *changeAsk) (triggers.Trigger, error) {
 	rec.Enabled = false // the record never runs; Change.On says what the change wants
 	h.wmu.Lock()
 	defer h.wmu.Unlock()
@@ -307,7 +442,7 @@ func (h *Triggers) keepChange(ctx context.Context, owner string, rec triggers.Tr
 			continue
 		}
 		if m.Change.Op == rec.Change.Op && m.Change.Target == rec.Change.Target && m.Change.Stamp == rec.Change.Stamp &&
-			m.Change.On == rec.Change.On && stamp(m) == stamp(rec) {
+			m.Change.On == rec.Change.On && stamp(m) == stamp(rec) && reminderStamp(m) == reminderStamp(rec) {
 			return m, nil
 		}
 		pending++
@@ -317,6 +452,12 @@ func (h *Triggers) keepChange(ctx context.Context, owner string, rec triggers.Tr
 	}
 	rec.ID, rec.Owner, rec.Proposed, rec.Enabled = newID(), owner, true, false
 	rec.Outcome, rec.OutcomeAt, rec.Touched, rec.Since = "", time.Time{}, false, time.Time{}
+	if ask != nil {
+		now := h.o.Clock().UTC()
+		rec.Change.Binding, rec.Change.Place, rec.Change.Thread = ask.Binding, ask.Chat, ask.Thread
+		rec.Change.Code = freshCode(mine, ask.Binding)
+		rec.Change.Expires = now.Add(ProposalTTL).Unix()
+	}
 	if err := h.o.Store.PutTrigger(ctx, rec); err != nil {
 		return triggers.Trigger{}, err
 	}
@@ -344,6 +485,14 @@ func (h *Triggers) switchByChange(ctx context.Context, user, chatID, id string, 
 	live, err := h.owned(ctx, user, id)
 	if err != nil {
 		return triggers.Trigger{}, err
+	}
+	if on && !live.Enabled {
+		if err := h.checkWatchAccess(ctx, live); err != nil {
+			return triggers.Trigger{}, err
+		}
+		if err := h.checkProjectAvailable(ctx, live.Owner, live.AgentID); err != nil {
+			return triggers.Trigger{}, err
+		}
 	}
 	t := live
 	t.Enabled = on
@@ -403,6 +552,9 @@ func (h *Triggers) ChangeStatus(ctx context.Context, user, id string) (ChangeVie
 	rec, err := h.ownedChange(ctx, user, id)
 	if err != nil {
 		return ChangeView{}, err
+	}
+	if isReminderChange(rec) {
+		return h.reminderChangeStatus(ctx, user, rec)
 	}
 	v := ChangeView{State: changeStateOf(rec), Op: rec.Change.Op, ID: rec.ID, Target: rec.Change.Target, At: rec.OutcomeAt}
 	live, lerr := h.owned(ctx, user, rec.Change.Target)
@@ -467,7 +619,7 @@ func (h *Triggers) changeUndoBlock(ctx context.Context, rec, live triggers.Trigg
 		if has {
 			return UndoEdited // a trigger with its ID is back
 		}
-		if mine, err := h.o.Store.ListTriggers(ctx, rec.Owner); err != nil || countLive(mine) >= maxTriggersPerUser {
+		if mine, err := h.o.Store.ListTriggers(ctx, rec.Owner); err != nil || countLive(mine) >= h.Limits().MaxPerUser {
 			return UndoFull
 		}
 		return ""
@@ -499,6 +651,10 @@ func (h *Triggers) ApplyChange(ctx context.Context, user, id string) (triggers.T
 		h.wmu.Unlock()
 		return triggers.Trigger{}, err
 	}
+	if isReminderChange(rec) {
+		h.wmu.Unlock()
+		return h.applyReminderChange(ctx, user, id)
+	}
 	if rec.Outcome != "" {
 		h.wmu.Unlock()
 		return triggers.Trigger{}, ErrProposalAnswered
@@ -527,6 +683,9 @@ func (h *Triggers) ApplyChange(ctx context.Context, user, id string) (triggers.T
 		kept := withDefinition(rec, live)
 		kept.SourceChatID = live.SourceChatID
 		kept.Change.On, kept.Change.Stamp = live.Enabled, stamp(live)
+		// The copy that undoes a delete brings the secret back, so a device
+		// client keeps working; no view of a change shows it.
+		kept.Secret = live.Secret
 		kept.Outcome, kept.OutcomeAt = triggers.OutcomeAccepted, at
 		err := h.o.Store.PutTrigger(ctx, kept)
 		if err != nil {
@@ -535,7 +694,7 @@ func (h *Triggers) ApplyChange(ctx context.Context, user, id string) (triggers.T
 			return triggers.Trigger{}, err
 		}
 		h.wmu.Unlock()
-		if err := h.DeleteTrigger(ctx, user, live.ID); err != nil {
+		if err := h.deleteTrigger(ctx, user, live.ID); err != nil {
 			h.wmu.Lock()
 			if perr := h.o.Store.PutTrigger(ctx, rec); perr != nil {
 				h.log.Warn("studio: could not put a trigger change back", "change", rec.ID, "error", perr)
@@ -548,12 +707,41 @@ func (h *Triggers) ApplyChange(ctx context.Context, user, id string) (triggers.T
 	defer h.wmu.Unlock()
 	in := h.inputOf(rec)
 	in.Enabled, in.SourceChatID = rec.Change.On, live.SourceChatID
+	// The connector place stays the trigger's own; the delivery is the one the
+	// change holds. A record made before the delivery was part of a change has
+	// no connector place and leaves the delivery as it is.
+	// A chat cannot change the reminder rule, so the trigger's own one holds.
+	if live.Watch != nil && in.Kind == triggers.KindEvent {
+		in.Watch = live.Watch
+	}
+	in.keepSource = rec.Change.Op == triggers.ChangePause
+	in.Route = live.Route
+	if rec.Route.FromConnector() || rec.Route.Connection != "" || live.Route.Connection != "" {
+		in.Route.Target, in.Route.Mode, in.Route.Channel, in.Route.Connection = rec.Route.Target, rec.Route.Mode, rec.Route.Channel, rec.Route.Connection
+	}
 	t, err := h.build(ctx, live.Owner, in)
 	if err != nil {
 		h.releaseChange(ctx, rec, triggers.OutcomeAccepted)
 		return triggers.Trigger{}, err
 	}
+	// The person may answer a day after the change was asked for: the
+	// connection may be off since, or the channel no longer approved. Only a
+	// change that moves the destination is checked: a rename or a pause must
+	// stay possible when the connection is gone.
+	if !sameDestination(live.Route, t.Route) {
+		if err := h.checkLiveConnection(ctx, t); err != nil {
+			h.releaseChange(ctx, rec, triggers.OutcomeAccepted)
+			return triggers.Trigger{}, err
+		}
+	}
 	t.ID = live.ID
+	// A change never carries a secret: the one the trigger has now stays, also
+	// when it was rotated after the change was asked for.
+	if t.Kind == triggers.KindEvent {
+		if t.Secret = live.Secret; live.Kind != triggers.KindEvent || t.Secret == "" {
+			t.Secret = newEventSecret() // a trigger that becomes an event trigger needs one
+		}
+	}
 	t.Outcome, t.OutcomeAt, t.Touched = live.Outcome, live.OutcomeAt, live.Touched || live.Outcome != ""
 	t = triggers.Arm(&live, t, h.o.Clock())
 	if err := h.o.Store.PutTrigger(ctx, t); err != nil {
@@ -561,6 +749,11 @@ func (h *Triggers) ApplyChange(ctx context.Context, user, id string) (triggers.T
 		return triggers.Trigger{}, err
 	}
 	kept := withDefinition(rec, live)
+	if live.Kind == triggers.KindEvent && t.Kind != triggers.KindEvent {
+		// An undo makes it an event trigger again, so it needs its secret. The
+		// record holds it only until the change is answered.
+		kept.Secret = live.Secret
+	}
 	kept.Change.On, kept.Change.Stamp = live.Enabled, stamp(t)
 	kept.Outcome, kept.OutcomeAt = triggers.OutcomeAccepted, at
 	if err := h.o.Store.PutTrigger(ctx, kept); err != nil {
@@ -626,6 +819,9 @@ func (h *Triggers) DismissChange(ctx context.Context, user, id string) error {
 // ErrCannotUndo once the time is over or the trigger changed since, and with
 // ErrProposalAnswered when it was undone already, on any frontend.
 func (h *Triggers) UndoChange(ctx context.Context, user, id string) (triggers.Trigger, error) {
+	if rec, err := h.ownedChange(ctx, user, id); err == nil && isReminderChange(rec) {
+		return h.undoReminderChange(ctx, user, id)
+	}
 	h.wmu.Lock()
 	defer h.wmu.Unlock()
 	rec, err := h.ownedChange(ctx, user, id)
@@ -641,20 +837,52 @@ func (h *Triggers) UndoChange(ctx context.Context, user, id string) (triggers.Tr
 	}
 	if block := h.changeUndoBlock(ctx, rec, live, lerr == nil); block != "" {
 		if block == UndoFull {
-			return triggers.Trigger{}, ErrTooManyTriggers
+			return triggers.Trigger{}, h.errTooMany()
 		}
 		return triggers.Trigger{}, fmt.Errorf("%w: %s", ErrCannotUndo, changeUndoText[block])
 	}
 	var t triggers.Trigger
 	if rec.Change.Op == triggers.ChangeDelete {
-		t = triggers.Arm(nil, asTrigger(rec), h.o.Clock())
+		t = asTrigger(rec)
+		t.Secret = rec.Secret
+		t = triggers.Arm(nil, t, h.o.Clock())
 	} else {
 		t = withDefinition(live, rec)
+		// The rule may have been edited since: an undo does not take it back.
+		if t.Kind == triggers.KindEvent && live.Watch != nil {
+			t.Watch = live.Watch
+		}
 		t.Enabled = rec.Change.On
+		if t.Kind != triggers.KindEvent {
+			t.Secret = ""
+		} else if live.Kind != triggers.KindEvent {
+			t.Secret = rec.Secret
+		}
 		t = triggers.Arm(&live, t, h.o.Clock())
+	}
+	if t.Kind == triggers.KindEvent && t.Secret == "" {
+		t.Secret = newEventSecret() // a restored event trigger is never without one
 	}
 	if err := t.Validate(); err != nil {
 		return triggers.Trigger{}, bad("%v", err)
+	}
+	// An undo that brings back a different destination stores it only while
+	// the connection and the channel are still usable; otherwise the trigger
+	// stays as it is. An undo that leaves the destination alone is not checked.
+	if !sameDestination(live.Route, t.Route) {
+		if err := h.checkLiveConnection(ctx, t); err != nil {
+			return triggers.Trigger{}, err
+		}
+	}
+	// An undo that brings back a trigger that is on is a switch on: refused
+	// while the project of its agent is not available.
+	if t.Enabled && !live.Enabled {
+		if err := h.checkRestored(ctx, live, t); err != nil {
+			return triggers.Trigger{}, err
+		}
+		if err := h.checkProjectAvailable(ctx, t.Owner, t.AgentID); err != nil {
+			return triggers.Trigger{}, err
+		}
 	}
 	at := h.o.Clock().UTC()
 	if err := h.claimChange(ctx, rec, triggers.OutcomeAccepted, triggers.OutcomeUndone, at); err != nil {
@@ -668,6 +896,7 @@ func (h *Triggers) UndoChange(ctx context.Context, user, id string) (triggers.Tr
 		rec = withDefinition(rec, live)
 		rec.Change.On = live.Enabled
 	}
+	rec.Secret = "" // the change is answered: the record no longer holds the key
 	rec.Outcome, rec.OutcomeAt = triggers.OutcomeUndone, at
 	if err := h.o.Store.PutTrigger(ctx, rec); err != nil {
 		h.log.Warn("studio: could not mark a trigger change undone", "change", rec.ID, "error", err)
@@ -678,6 +907,9 @@ func (h *Triggers) UndoChange(ctx context.Context, user, id string) (triggers.Tr
 
 // changeNote is how the model hears of a change it asked for in a chat.
 func changeNote(t triggers.Trigger, name string) string {
+	if isReminderChange(t) {
+		return reminderChangeNote(t)
+	}
 	switch t.Change.Op + "/" + t.Outcome {
 	case triggers.ChangeUpdate + "/" + triggers.OutcomeAccepted:
 		return fmt.Sprintf("the change to %q applied by the user", name)
@@ -696,4 +928,10 @@ func changeNote(t triggers.Trigger, name string) string {
 		return fmt.Sprintf("the %s of %q undone by the user", t.Change.Op, name)
 	}
 	return ""
+}
+
+// sameDestination reports whether two routes report to the same place: the
+// same target, connection and channel. The mode does not count.
+func sameDestination(a, b triggers.Route) bool {
+	return a.TargetOrDefault() == b.TargetOrDefault() && a.Connection == b.Connection && a.Channel == b.Channel
 }

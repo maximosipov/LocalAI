@@ -93,11 +93,11 @@ var _ = Describe("utils/path tests", func() {
 
 	Describe("InTrustedRoot", func() {
 		It("accepts a strict descendant of the trusted root", func() {
-			Expect(InTrustedRoot("/srv/models/file", "/srv/models")).To(Succeed())
+			Expect(InTrustedRoot(filepath.FromSlash("/srv/models/file"), filepath.FromSlash("/srv/models"))).To(Succeed())
 		})
 
 		It("accepts a deeply nested descendant", func() {
-			Expect(InTrustedRoot("/srv/models/a/b/c/file", "/srv/models")).To(Succeed())
+			Expect(InTrustedRoot(filepath.FromSlash("/srv/models/a/b/c/file"), filepath.FromSlash("/srv/models"))).To(Succeed())
 		})
 
 		It("rejects the trusted root itself", func() {
@@ -188,5 +188,33 @@ var _ = Describe("utils/path tests", func() {
 
 			Expect(GenerateUniqueFileName(tmpDir, "README", "")).To(Equal("README_2"))
 		})
+	})
+})
+
+var _ = Describe("RemoveIntermediateFiles", func() {
+	It("keeps only the file that was sent", func() {
+		dir := GinkgoT().TempDir()
+		original := filepath.Join(dir, "tts.wav")
+		resampled := filepath.Join(dir, "tts_16000hz.wav")
+		converted := filepath.Join(dir, "tts_16000hz.mp3")
+		for _, p := range []string{original, resampled, converted} {
+			Expect(os.WriteFile(p, []byte("x"), 0o600)).To(Succeed())
+		}
+
+		RemoveIntermediateFiles(converted, original, resampled, converted, filepath.Join(dir, "missing.wav"), "")
+
+		Expect(original).NotTo(BeAnExistingFile())
+		Expect(resampled).NotTo(BeAnExistingFile())
+		Expect(converted).To(BeAnExistingFile())
+	})
+
+	It("removes every file of a failed answer", func() {
+		dir := GinkgoT().TempDir()
+		original := filepath.Join(dir, "tts.wav")
+		Expect(os.WriteFile(original, []byte("x"), 0o600)).To(Succeed())
+
+		RemoveIntermediateFiles("", original)
+
+		Expect(original).NotTo(BeAnExistingFile())
 	})
 })

@@ -25,11 +25,13 @@ test('the settings sheet saves the system prompt and sampling of the chat, and t
   const sheet = page.getByTestId('chat-settings')
   await expect(sheet).toBeVisible()
   await sheet.getByLabel('System prompt').fill('Answer in one line.')
-  await sheet.getByLabel('Temperature').fill('3')
+  await sheet.getByTestId('chat-set-temperature-input').fill('3')
   await expect(sheet.getByText('Use a number from 0 to 2.')).toBeVisible()
   await expect(sheet.getByTestId('chat-settings-save')).toBeDisabled()
-  await sheet.getByLabel('Temperature').fill('0.3')
+  await sheet.getByTestId('chat-set-temperature-input').fill('0.3')
+  // The effort applies at once, as the chip of the composer does.
   await sheet.getByRole('button', { name: 'Low' }).click()
+  await expect(page.getByTestId('chat-effort-button')).toContainText('Effort: Low')
   await sheet.getByTestId('chat-settings-save').click()
   await expect(sheet.getByRole('status')).toContainText('Saved')
   await page.screenshot({ path: 'test-results/wiring-settings.png' })
@@ -147,14 +149,16 @@ test('the context meter shows what the last request used', async ({ page }) => {
 })
 
 test('a file attached while a turn runs waits with its message', async ({ page }) => {
-  const id = await startChat(page, 'MOCK_LONG_STREAM MOCK_LONG_STREAM_SHORT working')
+  // Leave time for the Home hand-off, file selection and send on a busy runner.
+  const id = await startChat(page, 'MOCK_LONG_STREAM MOCK_LONG_STREAM_MEDIUM working')
   await expect.poll(async () => (await api(page.request, `/api/chats/${id}`)).running).toBe(true)
   await page.getByTestId('chat-file-input').setInputFiles({ name: 'later.txt', mimeType: 'text/plain', buffer: Buffer.from('later') })
   await composer(page).fill('with a file')
-  await page.getByRole('button', { name: /send|queue/i }).first().click()
-  await expect.poll(async () => (await api(page.request, `/api/chats/${id}`)).pending?.length || 0).toBeGreaterThan(0)
+  await page.getByTestId('chat-send').click()
+  const withFile = { text: 'with a file', attachments: [{ name: 'later.txt' }] }
+  await expect.poll(async () => (await api(page.request, `/api/chats/${id}`)).pending).toMatchObject([withFile])
   await settled(page, id)
-  await expect.poll(async () => (await api(page.request, `/api/chats/${id}/messages`)).messages.some(m => m.role === 'user' && /with a file/.test(m.text)), { timeout: 20_000 }).toBe(true)
+  await expect.poll(async () => (await api(page.request, `/api/chats/${id}/messages`)).messages.find(m => m.role === 'user' && m.text === withFile.text), { timeout: 20_000 }).toMatchObject(withFile)
 })
 
 test('a trigger the model proposes shows a card that creates it', async ({ page }) => {
@@ -173,7 +177,7 @@ test('a trigger the model proposes shows a card that creates it', async ({ page 
   await card.getByRole('button', { name: 'Save' }).click()
   await expect.poll(async () => (await api(page.request, '/api/chats/triggers/proposals')).triggers.find(t => t.id === proposal.id)?.schedule).toBe('weekdays 09:30')
   await page.screenshot({ path: 'test-results/wiring-proposal.png' })
-  await card.getByRole('button', { name: 'Create trigger' }).click()
+  await card.getByRole('button', { name: 'Approve' }).click()
   // The card turns into a receipt in place, and the server keeps the answer.
   await expect(card).toHaveAttribute('data-state', 'accepted')
   await expect(card).toContainText('Scheduled:')
@@ -195,7 +199,7 @@ test('a trigger the model proposes shows a card that creates it', async ({ page 
   await expect(page.getByTestId('trigger-proposal').first()).toHaveAttribute('data-state', 'proposed')
 
   // Once the trigger has run or been edited, the server refuses the undo.
-  await page.getByTestId('trigger-proposal').first().getByRole('button', { name: 'Create trigger' }).click()
+  await page.getByTestId('trigger-proposal').first().getByRole('button', { name: 'Approve' }).click()
   await expect(page.getByTestId('trigger-proposal').first()).toHaveAttribute('data-state', 'accepted')
   const cur = (await api(page.request, '/api/chats/triggers')).triggers.find(t => t.id === proposal.id)
   const edited = await page.request.put(`/api/chats/triggers/${proposal.id}`, { data: { ...cur, name: `${name} edited`, enabled: true } })

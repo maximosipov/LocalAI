@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/mudler/LocalAI/core/services/addons/apps"
@@ -88,6 +87,27 @@ var _ = Describe("apps and stale lifecycle generations", func() {
 		got, e := m.InstalledIDs(ctx)
 		Expect(e).NotTo(HaveOccurred())
 		Expect(got).To(Equal([]string{"off", "on"}))
+	})
+
+	It("summarises the installed addons for administration, disabled ones included", func() {
+		cfg, c, i := fixture()
+		m := open(cfg, c, i)
+		_, e := m.Submit(ctx, actor, command("install", "install"))
+		Expect(e).NotTo(HaveOccurred())
+		st := m.journal.Addons["sample"]
+		Expect(st.DesiredEnabled).To(BeFalse(), "the installed add-on is disabled")
+		// Each of these fails exactly one of the two conditions.
+		removed := st
+		removed.AddonID, removed.Installed = "removed", false
+		m.journal.Addons["removed"] = removed
+		lost := st
+		lost.AddonID, lost.Generation = "no-receipt", st.Generation+1
+		m.journal.Addons["no-receipt"] = lost
+		got, e := m.InstalledSummaries(ctx)
+		Expect(e).NotTo(HaveOccurred())
+		Expect(got).To(HaveLen(1))
+		Expect(got[0].ID).To(Equal("sample"))
+		Expect(got[0].Title).NotTo(BeEmpty())
 	})
 
 	It("refuses to list installed identifiers while recovery is required", func() {
@@ -175,6 +195,35 @@ var _ = Describe("apps and stale lifecycle generations", func() {
 		Expect(e).To(MatchError(ErrRecoveryRequired))
 		_, e = m.AppIcon(ctx, user, "on", 2)
 		Expect(e).To(MatchError(ErrRecoveryRequired))
+	})
+
+	It("serves a glyph under the rules of the icon, only when the receipt verified the declared one", func() {
+		cfg, c, i := fixture()
+		m := open(cfg, c, i)
+		v := contract.VersionRange{Min: 1, Max: 1}
+		ui := &contract.UI{Entry: "ui.js", SDK: v, Pages: []string{"home"}, MainPage: "home", Icon: "icon.png", Glyph: "glyph.png"}
+		receipt := func(id string, glyph *packages.PackageIcon) packages.PackageReceipt {
+			return packages.PackageReceipt{Directory: GinkgoT().TempDir(), Glyph: glyph, Manifest: contract.Manifest{SchemaVersion: 1, ID: id, Version: "1.0.0", Executable: "bin/x", OS: "linux", Arch: "amd64", Host: v, API: contract.VersionRange{Min: 2, Max: 2}, Protocol: v, DataFormat: v, FeatureLevel: 14, Capabilities: contract.Capabilities{Service: true, UI: ui}}}
+		}
+		verified := &packages.PackageIcon{Path: "glyph.png", Digest: "sha256:00", Size: 1, MediaType: "image/png"}
+		for id, r := range map[string]packages.PackageReceipt{
+			"on":    receipt("on", verified),
+			"plain": receipt("plain", nil),
+			"other": receipt("other", &packages.PackageIcon{Path: "icon.png", Digest: "sha256:00", Size: 1, MediaType: "image/png"}),
+		} {
+			m.journal.Addons[id] = Status{AddonID: id, Installed: true, DesiredEnabled: true, Generation: 1, Generations: []Generation{{Number: 1, Receipt: r}}}
+		}
+		got, e := m.AppGlyph(ctx, user, "on", 1)
+		Expect(e).NotTo(HaveOccurred())
+		Expect(got.Glyph).To(Equal(verified))
+		for _, id := range []string{"plain", "other", "missing"} {
+			_, e = m.AppGlyph(ctx, user, id, 1)
+			Expect(e).To(MatchError(ErrForbidden), id)
+		}
+		_, e = m.AppGlyph(ctx, user, "on", 2)
+		Expect(e).To(MatchError(ErrForbidden), "stale generation")
+		_, e = m.AppIcon(ctx, user, "on", 1)
+		Expect(e).To(MatchError(ErrForbidden), "a glyph is not an icon")
 	})
 })
 
@@ -266,7 +315,11 @@ var _ = Describe("apps observation", func() {
 		// The replacement never becomes ready, so it stays starting until the
 		// readiness bound; the test then lets the next launch succeed.
 		Expect(os.WriteFile(filepath.Join(dir, "fixture.json"), []byte(`{"mode":"never-ready"}`), 0600)).To(Succeed())
-		Expect(syscall.Kill(old.PID, syscall.SIGKILL)).To(Succeed())
+		// An abrupt kill on every platform: os.FindProcess + Kill is the
+		// cross-platform form of SIGKILL (TerminateProcess on Windows).
+		p, e := os.FindProcess(old.PID)
+		Expect(e).NotTo(HaveOccurred())
+		Expect(p.Kill()).To(Succeed())
 		Eventually(state, 3*time.Second, 5*time.Millisecond).Should(Equal("failed"), "the child died and the restart waits for its backoff")
 		Eventually(state, 3*time.Second, 5*time.Millisecond).Should(Equal("starting"))
 		Expect(os.WriteFile(filepath.Join(dir, "fixture.json"), []byte(`{"mode":"normal"}`), 0600)).To(Succeed())

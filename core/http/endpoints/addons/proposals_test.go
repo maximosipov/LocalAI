@@ -201,6 +201,7 @@ func (s *ownerStack) frontend(g *gateway.Gateway) *echo.Echo {
 	group.GET("/artifacts/:id/download", DownloadArtifact(g, s.db, mode))
 	group.GET("/apps", ListApps(g, s.db, mode))
 	group.GET("/apps/:id/icon", GetAppIcon(g, s.db, mode))
+	group.GET("/apps/:id/glyph", GetAppGlyph(g, s.db, mode))
 	group.POST("/apps/:id/start", StartApp(g, s.db, mode))
 	group.POST("/apps/:id/stop", StopApp(g, s.db, mode))
 	group.GET("/:id/update", GetUpdate(g, s.db, mode))
@@ -213,6 +214,13 @@ func (s *ownerStack) frontend(g *gateway.Gateway) *echo.Echo {
 // forwardingFrontends serves the same routes as two other frontends that reach
 // the owner gateway only through the signed, pinned carrier.
 func (s *ownerStack) forwardingFrontends(owner *gateway.Gateway) (*echo.Echo, *echo.Echo) {
+	a, b, _ := s.forwardingGateways(owner)
+	return s.frontend(a), s.frontend(b)
+}
+
+// forwardingGateways are the gateways of two frontends that forward to owner,
+// and the owner's carrier server, which a spec closes to cut the owner off.
+func (s *ownerStack) forwardingGateways(owner *gateway.Gateway) (*gateway.Gateway, *gateway.Gateway, *httptest.Server) {
 	certs, roots := certificates()
 	pins := map[string][32]byte{}
 	keys := map[string]ed25519.PublicKey{}
@@ -237,9 +245,8 @@ func (s *ownerStack) forwardingFrontends(owner *gateway.Gateway) (*echo.Echo, *e
 	server.StartTLS()
 	DeferCleanup(server.Close)
 	revalidate := auth.AddonRevalidate(s.db, s.mode)
-	a := s.frontend(&gateway.Gateway{Forward: carriers["front-a"], Revalidate: revalidate})
-	b := s.frontend(&gateway.Gateway{Forward: carriers["front-b"], Revalidate: revalidate})
-	return a, b
+	return &gateway.Gateway{Forward: carriers["front-a"], Revalidate: revalidate},
+		&gateway.Gateway{Forward: carriers["front-b"], Revalidate: revalidate}, server
 }
 
 // stubBroker answers every proposal call with a fixed error, as an owner
@@ -673,6 +680,33 @@ var _ = Describe("proposal routes", Label("proposals"), func() {
 			Expect(send(e, "GET", "/api/addons/proposals?state=all", "", bearerOf(s.tokens["alice"])).code).To(Equal(400), name)
 			Expect(send(e, "GET", "/api/addons/proposals?state=pending", "", nil).code).To(BeElementOf(401, 403), name)
 		}
+
+		// The web UI lists these on the Add-ons page (utils/waitingChanges.js);
+		// its unit test reads this same response, so the page cannot again
+		// expect a form the route does not send. UPDATE_FIXTURES=1 writes it
+		// anew; otherwise the fields of the list and of an entry must match.
+		got := send(own, "GET", "/api/addons/proposals?state=pending", "", bearerOf(s.tokens["alice"]))
+		const fixture = "../../react-ui/tests/unit/fixtures/pending-proposals.json"
+		if os.Getenv("UPDATE_FIXTURES") != "" {
+			raw, err := json.MarshalIndent(got.body, "", "  ")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(os.WriteFile(fixture, append(raw, '\n'), 0o644)).To(Succeed())
+		}
+		raw, err := os.ReadFile(fixture)
+		Expect(err).ToNot(HaveOccurred())
+		var want map[string]any
+		Expect(json.Unmarshal(raw, &want)).To(Succeed())
+		keys := func(m map[string]any) []string {
+			out := []string{}
+			for k := range m {
+				out = append(out, k)
+			}
+			return out
+		}
+		Expect(keys(got.body)).To(ConsistOf(keys(want)), "the pending list changed form: run with UPDATE_FIXTURES=1 and check the Add-ons page still lists it")
+		gotEntry := got.body["proposals"].([]any)[0].(map[string]any)
+		wantEntry := want["proposals"].([]any)[0].(map[string]any)
+		Expect(keys(gotEntry)).To(ConsistOf(keys(wantEntry)), "a pending entry changed form: run with UPDATE_FIXTURES=1")
 	})
 
 	It("tells an editor of a blocked write only that it is denied", func() {

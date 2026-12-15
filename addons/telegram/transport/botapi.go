@@ -215,8 +215,9 @@ type tgMessage struct {
 	// only the start of a reply chain.
 	Topic bool `json:"is_topic_message"`
 	Chat  struct {
-		ID   int64  `json:"id"`
-		Type string `json:"type"`
+		ID    int64  `json:"id"`
+		Type  string `json:"type"`
+		Title string `json:"title"`
 	} `json:"chat"`
 	From struct {
 		ID        int64  `json:"id"`
@@ -236,12 +237,91 @@ type tgMessage struct {
 	Audio      *tgFile   `json:"audio"`
 	VideoNote  *tgFile   `json:"video_note"`
 	Document   *tgFile   `json:"document"`
-	ReplyTo    *struct {
-		ID   int64 `json:"message_id"`
-		From struct {
-			ID int64 `json:"id"`
-		} `json:"from"`
-	} `json:"reply_to_message"`
+	// ReplyTo is the message this one answers. Telegram leaves out most of
+	// it when that message was deleted, and has no text in it for a file.
+	ReplyTo *tgReply `json:"reply_to_message"`
+}
+
+// tgReply is the quoted message of a reply.
+type tgReply struct {
+	ID   int64 `json:"message_id"`
+	From struct {
+		ID        int64  `json:"id"`
+		FirstName string `json:"first_name"`
+		LastName  string `json:"last_name"`
+		Username  string `json:"username"`
+	} `json:"from"`
+	// SenderChat names a channel or an anonymous admin that wrote it.
+	SenderChat struct {
+		Title string `json:"title"`
+	} `json:"sender_chat"`
+	Text string `json:"text"`
+	// A quoted file has a caption (its entities add nothing to a quote: the
+	// quote is plain text, so they are not read).
+	Caption   string          `json:"caption"`
+	Photo     []tgPhoto       `json:"photo"`
+	Voice     *tgFile         `json:"voice"`
+	Audio     *tgFile         `json:"audio"`
+	VideoNote *tgFile         `json:"video_note"`
+	Document  *tgFile         `json:"document"`
+	Video     json.RawMessage `json:"video"`
+	Sticker   json.RawMessage `json:"sticker"`
+}
+
+// maxQuoteRunes caps the quoted text that goes to the model.
+const maxQuoteRunes = 1000
+
+// quote renders the quoted message as "> " lines, or "" when there is nothing
+// to show (the message was deleted or is too old: Telegram sends no content).
+func (r *tgReply) quote() string {
+	if r == nil {
+		return ""
+	}
+	body := strings.TrimSpace(r.Text)
+	if body == "" {
+		body = strings.TrimSpace(r.Caption)
+	}
+	label := ""
+	switch {
+	case len(r.Photo) > 0:
+		label = "[photo]"
+	case r.Voice != nil:
+		label = "[voice message]"
+	case r.Audio != nil:
+		label = "[audio]"
+	case r.VideoNote != nil:
+		label = "[video message]"
+	case r.Document != nil:
+		label = "[file]"
+	case len(r.Video) > 0:
+		label = "[video]"
+	case len(r.Sticker) > 0:
+		label = "[sticker]"
+	}
+	if body == "" && label == "" {
+		return ""
+	}
+	if body == "" {
+		body = label
+	} else if label != "" {
+		body = label + " " + body
+	}
+	if rs := []rune(body); len(rs) > maxQuoteRunes {
+		body = string(rs[:maxQuoteRunes]) + "… [quote truncated]"
+	}
+	who := strings.TrimSpace(r.From.FirstName + " " + r.From.LastName)
+	if who == "" {
+		who = r.From.Username
+	}
+	if who == "" {
+		who = r.SenderChat.Title
+	}
+	head := "> Replying to"
+	if who != "" {
+		head += " " + who
+	}
+	head += ":\n"
+	return head + "> " + strings.ReplaceAll(body, "\n", "\n> ") + "\n\n"
 }
 
 type tgEntity struct {
@@ -291,16 +371,21 @@ func (t *API) Updates(ctx context.Context, token string, offset int64, timeoutSe
 
 func (t *API) updates(ctx context.Context, token string, offset int64, timeoutSeconds int) ([]update, error) {
 	var raw []struct {
-		ID      int64           `json:"update_id"`
-		Message json.RawMessage `json:"message"`
+		ID       int64           `json:"update_id"`
+		Message  json.RawMessage `json:"message"`
+		Callback *tgCallback     `json:"callback_query"`
 	}
-	params := map[string]any{"offset": offset, "timeout": timeoutSeconds, "allowed_updates": []string{"message"}}
+	params := map[string]any{"offset": offset, "timeout": timeoutSeconds, "allowed_updates": []string{"message", "callback_query"}}
 	if err := t.call(ctx, token, "getUpdates", params, time.Duration(timeoutSeconds)*time.Second, &raw); err != nil {
 		return nil, err
 	}
 	out := make([]update, 0, len(raw))
 	for _, r := range raw {
 		u := contract.ConnectorMessage{Cursor: r.ID}
+		if r.Callback != nil {
+			out = append(out, update{ConnectorMessage: t.tapped(ctx, token, u, *r.Callback)})
+			continue
+		}
 		var m tgMessage
 		if len(r.Message) == 0 || string(r.Message) == "null" || json.Unmarshal(r.Message, &m) != nil {
 			u.Skip = true
@@ -312,10 +397,14 @@ func (t *API) updates(ctx context.Context, token string, offset int64, timeoutSe
 			m.Text, m.Entities = m.Caption, m.CaptionEntities
 		}
 		u.Chat, u.Direct = strconv.FormatInt(m.Chat.ID, 10), m.Chat.Type == "private"
+		if !u.Direct {
+			u.ChatName = m.Chat.Title // a group names itself in every update
+		}
 		u.SenderID = strconv.FormatInt(m.From.ID, 10)
 		u.SenderName = strings.TrimSpace(m.From.FirstName + " " + m.From.LastName)
 		u.SenderUsername, u.Text = m.From.Username, m.Text
 		u.Media = mediaRefs(m)
+		u.MediaKinds = mediaKinds(u.Media)
 		u.Unsupported = m.Text == "" && len(u.Media) == 0
 		if m.ID != 0 {
 			u.MessageID = strconv.FormatInt(m.ID, 10)
@@ -328,6 +417,11 @@ func (t *API) updates(ctx context.Context, token string, offset int64, timeoutSe
 		}
 		if !u.Direct {
 			u.Mention, u.Text = t.addressed(ctx, token, m)
+		}
+		// The quote goes in front of the text, but not in front of a command:
+		// the host reads "/new" at the start of the text.
+		if q := m.ReplyTo.quote(); q != "" && !strings.HasPrefix(u.Text, "/") {
+			u.Text = q + u.Text
 		}
 		out = append(out, update{ConnectorMessage: u, group: m.MediaGroup})
 	}
@@ -358,10 +452,21 @@ func (t *API) addressed(ctx context.Context, token string, m tgMessage) (bool, s
 	// Entity offsets count UTF-16 units.
 	units := utf16.Encode([]rune(m.Text))
 	for _, e := range m.Entities {
-		if e.Type != "mention" || e.Offset < 0 || e.Length < 1 || e.Offset+e.Length > len(units) {
+		if e.Offset < 0 || e.Length < 1 || e.Offset+e.Length > len(units) {
 			continue
 		}
 		at := string(utf16.Decode(units[e.Offset : e.Offset+e.Length]))
+		// A command with the name of the bot ("/new@Bot") is a message to it.
+		// The text stays as it is: the host reads the command.
+		if e.Type == "bot_command" {
+			if _, to, ok := strings.Cut(at, "@"); ok && strings.EqualFold(to, name) {
+				return true, m.Text
+			}
+			continue
+		}
+		if e.Type != "mention" {
+			continue
+		}
 		if strings.EqualFold(at, "@"+name) {
 			rest := append(append([]uint16{}, units[:e.Offset]...), units[e.Offset+e.Length:]...)
 			return true, strings.Join(strings.Fields(string(utf16.Decode(rest))), " ")
@@ -409,24 +514,27 @@ func textParams(chatID int64, text, parseMode string) map[string]any {
 // Send sends plain text and returns the ID of the message. The caller splits
 // the text to the limit of Telegram. A thread other than 0 is the topic of a
 // forum.
-func (t *API) Send(ctx context.Context, token string, chatID, thread int64, text string) (int64, error) {
-	return t.send(ctx, token, chatID, thread, text, "")
+func (t *API) Send(ctx context.Context, token string, chatID, thread int64, text string, actions ...contract.MessageAction) (int64, error) {
+	return t.send(ctx, token, chatID, thread, text, "", actions)
 }
 
 // SendMarkdown sends Markdown as MarkdownV2 and returns the ID of the
 // message. A model writes the Markdown, so Telegram may still refuse what it
 // becomes; the message then goes as plain text. The caller splits the text
 // to the limit of Telegram.
-func (t *API) SendMarkdown(ctx context.Context, token string, chatID, thread int64, md string) (int64, error) {
-	id, err := t.send(ctx, token, chatID, thread, MarkdownV2(md), markdownV2)
+func (t *API) SendMarkdown(ctx context.Context, token string, chatID, thread int64, md string, actions ...contract.MessageAction) (int64, error) {
+	id, err := t.send(ctx, token, chatID, thread, MarkdownV2(md), markdownV2, actions)
 	if refusedBecause(err, "can't parse entities") {
-		return t.send(ctx, token, chatID, thread, PlainText(md), "")
+		return t.send(ctx, token, chatID, thread, PlainText(md), "", actions)
 	}
 	return id, err
 }
 
-func (t *API) send(ctx context.Context, token string, chatID, thread int64, text, parseMode string) (int64, error) {
+func (t *API) send(ctx context.Context, token string, chatID, thread int64, text, parseMode string, actions []contract.MessageAction) (int64, error) {
 	params := textParams(chatID, text, parseMode)
+	if kb := keyboard(actions); kb != nil {
+		params["reply_markup"] = kb
+	}
 	if thread != 0 {
 		params["message_thread_id"] = thread
 	}
@@ -540,6 +648,11 @@ func (t *API) edit(ctx context.Context, token string, chatID, messageID int64, t
 	return err
 }
 
+// Delete removes a message the bot sent.
+func (t *API) Delete(ctx context.Context, token string, chatID, messageID int64) error {
+	return t.call(ctx, token, "deleteMessage", map[string]any{"chat_id": chatID, "message_id": messageID}, 0, nil)
+}
+
 // Typing shows "typing" in a chat, or in a topic of it, for a few seconds.
 func (t *API) Typing(ctx context.Context, token string, chatID, thread int64) error {
 	params := map[string]any{"chat_id": chatID, "action": "typing"}
@@ -547,4 +660,69 @@ func (t *API) Typing(ctx context.Context, token string, chatID, thread int64) er
 		params["message_thread_id"] = thread
 	}
 	return t.call(ctx, token, "sendChatAction", params, 0, nil)
+}
+
+// tgCallback is the tap on a button of a message of the bot.
+type tgCallback struct {
+	ID   string `json:"id"`
+	From struct {
+		ID        int64  `json:"id"`
+		FirstName string `json:"first_name"`
+		LastName  string `json:"last_name"`
+		Username  string `json:"username"`
+	} `json:"from"`
+	Message *struct {
+		ID     int64 `json:"message_id"`
+		Thread int64 `json:"message_thread_id"`
+		Topic  bool  `json:"is_topic_message"`
+		Chat   struct {
+			ID    int64  `json:"id"`
+			Type  string `json:"type"`
+			Title string `json:"title"`
+		} `json:"chat"`
+	} `json:"message"`
+	Data string `json:"data"`
+}
+
+// keyboard is the inline keyboard of the actions of a message: one row, one
+// button each, whose callback data is the action ID.
+func keyboard(actions []contract.MessageAction) map[string]any {
+	if len(actions) == 0 {
+		return nil
+	}
+	row := make([]map[string]string, 0, len(actions))
+	for _, a := range actions {
+		row = append(row, map[string]string{"text": a.Label, "callback_data": a.ID})
+	}
+	return map[string]any{"inline_keyboard": [][]map[string]string{row}}
+}
+
+// tapped turns a tap on a button into an update with the action ID, and
+// answers the tap so the button stops waiting. A tap on a message that is
+// gone, or with no data, is skipped.
+func (t *API) tapped(ctx context.Context, token string, u contract.ConnectorMessage, cb tgCallback) contract.ConnectorMessage {
+	if cb.ID != "" {
+		// Best effort: a lost answer only leaves the button spinning a while.
+		_ = t.call(ctx, token, "answerCallbackQuery", map[string]any{"callback_query_id": cb.ID}, 0, nil)
+	}
+	if cb.Message == nil || cb.Data == "" {
+		u.Skip = true
+		return u
+	}
+	m := cb.Message
+	u.Chat, u.Direct = strconv.FormatInt(m.Chat.ID, 10), m.Chat.Type == "private"
+	if !u.Direct {
+		u.ChatName = m.Chat.Title
+		// A tap is aimed at the bot's own message: it is addressed to the bot.
+		u.Mention = true
+	}
+	if m.Topic && m.Thread != 0 {
+		u.Thread = strconv.FormatInt(m.Thread, 10)
+	}
+	u.ReplyTo = strconv.FormatInt(m.ID, 10)
+	u.SenderID = strconv.FormatInt(cb.From.ID, 10)
+	u.SenderName = strings.TrimSpace(cb.From.FirstName + " " + cb.From.LastName)
+	u.SenderUsername = cb.From.Username
+	u.Action = cb.Data
+	return u
 }

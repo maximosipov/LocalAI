@@ -26,6 +26,7 @@ import (
 	"github.com/mudler/LocalAI/core/services/addons/gateway"
 	"github.com/mudler/LocalAI/core/services/addons/hostops"
 	"github.com/mudler/LocalAI/core/services/addons/packages"
+	"github.com/mudler/LocalAI/core/services/addons/setupstate"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -38,6 +39,7 @@ type appsStack struct {
 	*ownerStack
 	manager *managerpkg.Manager
 	icon    []byte
+	glyph   []byte
 	root    string
 	// frontends are the owner's own frontend and two forwarding frontends.
 	frontends map[string]http.Handler
@@ -61,14 +63,16 @@ func newAppsStack() *appsStack {
 		}
 	}
 	s.icon = append([]byte("\x89PNG\r\n\x1a\n"), []byte("icon-bytes")...)
+	s.glyph = append([]byte("\x89PNG\r\n\x1a\n"), []byte("glyph-bytes")...)
 	ctx := context.Background()
 	archives := map[string][]byte{}
 	for id, files := range map[string]map[string][]byte{
 		"notes": {
-			"manifest.json": []byte(`{"schemaVersion":1,"id":"notes","version":"1.0.0","executable":"bin/sample","os":"linux","arch":"amd64","host":{"min":1,"max":2},"api":{"min": 2, "max": 2},"protocol":{"min":1,"max":1},"dataFormat":{"min":1,"max":2},"launchMode":"always","capabilities":{"service":true,"tools":["add","list"],"ui":{"entry":"ui.js","css":["ui/style.css"],"sdk":{"min":1,"max":1},"pages":["home"],"navigation":["home"],"chatActions":["summarize"],"mainPage":"home","icon":"ui/icon.png","title":{"en":"Notes","it":"Appunti"},"description":"Keep notes."}}}`),
+			"manifest.json": []byte(`{"schemaVersion":1,"id":"notes","version":"1.0.0","executable":"bin/sample","os":"linux","arch":"amd64","host":{"min":1,"max":2},"api":{"min": 2, "max": 2},"protocol":{"min":1,"max":1},"dataFormat":{"min":1,"max":2},"featureLevel":14,"launchMode":"always","capabilities":{"service":true,"tools":["add","list"],"ui":{"entry":"ui.js","css":["ui/style.css"],"sdk":{"min":1,"max":1},"pages":["home"],"navigation":["home"],"chatActions":["summarize"],"mainPage":"home","icon":"ui/icon.png","glyph":"ui/glyph.png","title":{"en":"Notes","it":"Appunti"},"description":"Keep notes."}}}`),
 			"ui.js":         []byte("export default {};"),
 			"ui/style.css":  []byte(".notes{color:red}"),
 			"ui/icon.png":   s.icon,
+			"ui/glyph.png":  s.glyph,
 			"secret.txt":    []byte("owner only"),
 		},
 		"headless": {
@@ -106,7 +110,7 @@ func newAppsStack() *appsStack {
 	Expect(err).NotTo(HaveOccurred())
 	c := catalog.Catalog{Sources: sources, TargetOS: "linux", TargetArch: "amd64"}
 	cfg := managerpkg.OwnerConfig{InstanceID: "owner", OwnerID: "owner", OwnerAddress: "https://owner.example", StorageID: "disk", Root: filepath.Join(root, "owner")}
-	installer := &packages.Installer{Root: filepath.Join(cfg.Root, "packages"), Catalog: c, Host: contract.HostCompatibility{Host: 1, API: contract.HostAPIVersion, Protocol: 1, SDK: 1, DataFormat: 1, OS: "linux", Arch: "amd64"}}
+	installer := &packages.Installer{Root: filepath.Join(cfg.Root, "packages"), Catalog: c, Host: contract.HostCompatibility{Host: 1, API: contract.HostAPIVersion, Protocol: 1, SDK: 1, DataFormat: 1, FeatureLevel: contract.HostFeatureLevel, OS: "linux", Arch: "amd64"}}
 	DeferCleanup(func() {
 		_ = filepath.Walk(root, func(p string, info os.FileInfo, e error) error {
 			if e == nil && info.IsDir() {
@@ -152,6 +156,20 @@ var _ = Describe("apps routes", Label("apps"), func() {
 	var s *appsStack
 	BeforeEach(func() { s = newAppsStack() })
 
+	It("tells only an administrator about the setup page", func() {
+		s.manager.SetSetupState(func() (setupstate.Status, bool) {
+			return setupstate.Status{AddonID: "notes", Page: "home", Pending: true}, true
+		})
+		s.each(func(name string, e http.Handler) {
+			reader := send(e, "GET", "/api/addons/apps", "", bearerOf(s.tokens["carol"]))
+			Expect(reader.code).To(Equal(200), name)
+			Expect(reader.body).NotTo(HaveKey("setup"), name)
+			Expect(send(e, "GET", "/api/addons/apps", "", nil).body).NotTo(HaveKey("setup"), name)
+			admin := send(e, "GET", "/api/addons/apps", "", bearerOf(s.tokens["alice"]))
+			Expect(admin.body).To(HaveKeyWithValue("setup", map[string]any{"addonId": "notes", "path": "/app/addons/notes/home", "pending": true, "available": false}), name)
+		})
+	})
+
 	It("lists the enabled installed apps for a reader and the disabled ones too for administrators, the same from every frontend", func() {
 		s.each(func(name string, e http.Handler) {
 			reader := send(e, "GET", "/api/addons/apps", "", bearerOf(s.tokens["carol"]))
@@ -168,6 +186,7 @@ var _ = Describe("apps routes", Label("apps"), func() {
 			Expect(notes).To(HaveKeyWithValue("state", "stopped"), "no process is attached to this owner")
 			Expect(notes).To(HaveKeyWithValue("mainPage", "/app/addons/notes/home"))
 			Expect(notes).To(HaveKeyWithValue("icon", "/api/addons/apps/notes/icon?generation=1"))
+			Expect(notes).To(HaveKeyWithValue("glyph", "/api/addons/apps/notes/glyph?generation=1"))
 			Expect(notes).To(HaveKeyWithValue("hasUI", true))
 			Expect(notes).To(HaveKeyWithValue("launchMode", "always"))
 			Expect(notes).To(HaveKeyWithValue("tools", []any{"add", "list"}))
@@ -178,12 +197,13 @@ var _ = Describe("apps routes", Label("apps"), func() {
 			Expect(admin.code).To(Equal(200), name)
 			got = appsOf(admin)
 			Expect(got).To(HaveLen(2), name)
-			Expect(got["notes"]["admin"]).To(Equal(map[string]any{"canStart": false, "canStop": true, "managementUrl": "/app/addons?manage=notes"}))
+			Expect(got["notes"]["admin"]).To(Equal(map[string]any{"canStart": false, "canStop": true, "managementUrl": "/app/addons?manage=notes", "sourceId": "test", "official": false}), "the test library is not the official one")
 			headless := got["headless"]
-			Expect(headless["admin"]).To(Equal(map[string]any{"canStart": true, "canStop": false, "managementUrl": "/app/addons?manage=headless"}))
+			Expect(headless["admin"]).To(Equal(map[string]any{"canStart": true, "canStop": false, "managementUrl": "/app/addons?manage=headless", "sourceId": "test", "official": false}))
 			Expect(headless).To(HaveKeyWithValue("hasUI", false))
 			Expect(headless).NotTo(HaveKey("mainPage"), "a headless addon has no Open action")
 			Expect(headless).NotTo(HaveKey("icon"))
+			Expect(headless).NotTo(HaveKey("glyph"))
 			Expect(headless).To(HaveKeyWithValue("tools", []any{"query"}))
 
 			// Nothing of the owner's storage is emitted.
@@ -205,6 +225,35 @@ var _ = Describe("apps routes", Label("apps"), func() {
 		})
 	})
 
+	It("adds the text in the negotiated language beside the English fields and changes none of them", func() {
+		s.each(func(name string, e http.Handler) {
+			ask := func(path string, header string) map[string]any {
+				r := send(e, "GET", path, "", func(req *http.Request) {
+					bearerOf(s.tokens["carol"])(req)
+					if header != "" {
+						req.Header.Set("Accept-Language", header)
+					}
+				})
+				Expect(r.code).To(Equal(200), name)
+				return appsOf(r)["notes"]
+			}
+			plain := ask("/api/addons/apps", "")
+			Expect(plain).NotTo(HaveKey("language"), name+": no language asked, nothing added")
+			Expect(plain).NotTo(HaveKey("localizedTitle"))
+			for _, c := range [][2]string{{"/api/addons/apps?lang=it", ""}, {"/api/addons/apps", "it-IT,it;q=0.9,en;q=0.5"}, {"/api/addons/apps?lang=it", "de"}} {
+				path, header := c[0], c[1]
+				notes := ask(path, header)
+				Expect(notes).To(HaveKeyWithValue("title", "Notes"), name+" "+path+" "+header)
+				Expect(notes).To(HaveKeyWithValue("description", "Keep notes."))
+				Expect(notes).To(HaveKeyWithValue("language", "it"))
+				Expect(notes).To(HaveKeyWithValue("localizedTitle", "Appunti"))
+				Expect(notes).To(HaveKeyWithValue("localizedDescription", "Keep notes."), "the description has no Italian text: English per field")
+			}
+			for path, header := range map[string]string{"/api/addons/apps?lang=de": "", "/api/addons/apps?lang=en": "it", "/api/addons/apps?lang=%3Cx%3E": "it", "/api/addons/apps": "de, fr;q=0.5"} {
+				Expect(ask(path, header)).NotTo(HaveKey("language"), name+" "+path+" "+header)
+			}
+		})
+	})
 	It("lets only administrators start and stop, through the lifecycle manager, and denies a stale generation", func() {
 		ctx := context.Background()
 		desired := func(id string) bool {
@@ -318,6 +367,30 @@ var _ = Describe("apps routes outcomes and documentation", Label("apps"), func()
 		Expect(w.Code).To(Equal(200))
 	})
 
+	It("serves the verified glyph through its own route and denies it like the icon", func() {
+		s := newAppsStack()
+		get := func(e http.Handler, path string, mutate func(*http.Request)) *httptest.ResponseRecorder {
+			r := httptest.NewRequest("GET", path, nil)
+			mutate(r)
+			w := httptest.NewRecorder()
+			e.ServeHTTP(w, r)
+			return w
+		}
+		s.each(func(name string, e http.Handler) {
+			ok := get(e, "/api/addons/apps/notes/glyph?generation=1", bearerOf(s.tokens["carol"]))
+			Expect(ok.Code).To(Equal(200), name)
+			Expect(ok.Body.Bytes()).To(Equal(s.glyph), name)
+			Expect(ok.Header().Get("Content-Type")).To(Equal("image/png"))
+			Expect(ok.Header().Get("X-Content-Type-Options")).To(Equal("nosniff"))
+			Expect(ok.Header().Get("Cache-Control")).To(ContainSubstring("no-store"))
+			for _, path := range []string{"/api/addons/apps/notes/glyph?generation=2", "/api/addons/apps/headless/glyph?generation=1", "/api/addons/apps/missing/glyph?generation=1"} {
+				Expect(get(e, path, bearerOf(s.tokens["alice"])).Code).To(Equal(403), name+" "+path)
+			}
+			Expect(get(e, "/api/addons/apps/notes/glyph", bearerOf(s.tokens["carol"])).Code).To(Equal(400))
+			Expect(get(e, "/api/addons/apps/notes/glyph?generation=1", func(*http.Request) {}).Code).To(Equal(401))
+		})
+	})
+
 	It("reports a lost start as an unknown outcome with its original operation and a lost list as unavailable", func() {
 		s := newAppsStack()
 		certs, roots := certificates()
@@ -389,8 +462,10 @@ var _ = Describe("apps routes outcomes and documentation", Label("apps"), func()
 			Expect(json.Unmarshal(b, &m)).To(Succeed())
 			return m
 		}
-		full := apps.App{ID: "a", Name: "a", Credentialed: true, ContextFiles: []contract.ContextFile{{Scope: "user", Path: "Memory/index.md"}}, UserSettings: []contract.UserSetting{{Key: "save-mode", Values: []string{"ask", "never"}, Default: "ask", Role: "memory.save-mode"}}, Network: &apps.NetworkView{Kind: contract.NetworkKindEgressCheck, Title: "N", Presets: []contract.NetworkPreset{{ID: "off", Title: "Closed"}}}, Title: "t", Titles: map[string]string{"en": "t"}, Description: "d", Descriptions: map[string]string{"en": "d"}, Icon: "i", Version: "1", InstalledAt: "2026-10-30T09:15:00Z", Generation: 1, Enabled: true, State: "running", Update: "update-pending", MainPage: "/m", HasUI: true, LaunchMode: "always", Tools: []string{"x"}, ToolCount: 1, Shadows: []string{"bash"}, ToolDefinitions: []contract.ToolDefinition{{Name: "x", Description: "d", Kind: "read", InputSchema: json.RawMessage(`{"type":"object"}`), UIOnly: true, Approval: contract.ApprovalAlways, Shadows: "bash", Execution: &contract.ExecutionDescriptor{Class: "commands", Title: "T", Note: "n", Skills: &contract.ExecutionSkills{ProvidesRuntimeFor: []string{"documents"}}}}}, Skills: []contract.SkillDefinition{{Name: "xlsx", Shadows: "xlsx", Slot: &contract.SlotDefinition{Kind: contract.SlotKindDocuments}}}, SkillShadows: []string{"xlsx"}, UI: &apps.UIView{Entry: "/e", CSS: []string{"/c"}, SDK: contract.VersionRange{Min: 1, Max: 1}, Actions: []apps.ChatActionView{{ID: "a", Label: "A", Labels: map[string]string{"en": "A"}, Icon: "star", PackagedIcon: true, Placement: "composer", Tool: "t", Component: "C"}}, Slots: []apps.SlotView{{ID: "s", Slot: "files.preview", Component: "C", Extensions: []string{"docx"}}}, Renderers: []contract.Renderer{{Kind: "approval-card", Tool: "t", Component: "C"}}, Pages: []string{"p"}, Navigation: []string{"p"}, HomeCommands: []apps.HomeCommandView{{ID: "h", Page: "p", Label: "H", Icon: "star"}}, ModelActions: []contract.ModelAction{{Capability: "FLAG_IMAGE", Page: "p"}}, ChatActions: []string{"a"}, Controls: []string{"network-policy"}}, Admin: &apps.AdminView{CanStart: true, CanStop: true, ManagementURL: "/x", HostOperations: &hostops.RequestSummary{Required: []string{"r"}}}}
-		for name, v := range map[string]any{"apps.App": full, "apps.AdminView": *full.Admin, "apps.UIView": *full.UI, "apps.ChatActionView": full.UI.Actions[0], "apps.SlotView": full.UI.Slots[0], "contract.Renderer": full.UI.Renderers[0], "contract.VersionRange": full.UI.SDK, "contract.ToolDefinition": full.ToolDefinitions[0], "contract.ExecutionDescriptor": *full.ToolDefinitions[0].Execution, "contract.ExecutionSkills": *full.ToolDefinitions[0].Execution.Skills, "contract.SkillDefinition": full.Skills[0], "apps.List": apps.List{Apps: []apps.App{full}}} {
+		full := apps.App{ID: "a", Name: "a", Reminders: true, Delegable: []string{contract.AgentRunOp}, Delegation: &contract.DelegationCapability{AgentRoles: []contract.AgentRole{{ID: "worker", Title: &contract.Localized{Text: "Worker"}}}}, SeveralAgents: true, Credentialed: true, OwnerData: true, ContextFiles: []contract.ContextFile{{Scope: "user", Path: "Memory/index.md"}}, UserSettings: []contract.UserSetting{{Key: "save-mode", Values: []string{"ask", "never"}, Default: "ask", Role: "memory.save-mode"}}, Network: &apps.NetworkView{Kind: contract.NetworkKindEgressCheck, Title: "N", Presets: []contract.NetworkPreset{{ID: "off", Title: "Closed"}}}, Title: "t", Titles: map[string]string{"en": "t"}, Description: "d", Descriptions: map[string]string{"en": "d"}, Setup: "s", Setups: map[string]string{"en": "s"}, LocalizedSetup: "s", Language: "it", LocalizedTitle: "t", LocalizedDescription: "d", Icon: "i", Glyph: "/g", Version: "1", InstalledAt: "2026-10-30T09:15:00Z", Generation: 1, Enabled: true, State: "running", Update: "update-pending", Operation: &apps.Operation{Kind: "upgrade", Phase: "downloading", Since: "2026-11-04T17:18:00Z"}, MainPage: "/m", HasUI: true, LaunchMode: "always", Tools: []string{"x"}, ToolCount: 1, Shadows: []string{"bash"}, ToolDefinitions: []contract.ToolDefinition{{Name: "x", Title: "X", SummaryFields: []string{"k"}, Description: "d", Kind: "read", InputSchema: json.RawMessage(`{"type":"object"}`), Effects: []string{contract.EffectReadsOwn}, Output: []contract.EventField{{Path: "k", Type: "text", Label: contract.Localized{Text: "K"}}}, Idempotent: true, UIOnly: true, ChatFiles: true, Deferred: true, Approval: contract.ApprovalAlways, ApprovalOverridable: true, Enumerates: true, ChatOutputs: true, Progress: true, Preparation: &contract.ResourcePreparation{Kind: "k", Keys: []string{"a"}}, Shadows: "bash", Execution: &contract.ExecutionDescriptor{Class: "commands", Title: "T", Note: "n", CustomProfiles: true, Skills: &contract.ExecutionSkills{ProvidesRuntimeFor: []string{"documents"}}, Profiles: []contract.ExecutionProfile{{ID: contract.FallbackProfile, Title: "Base", Description: "The base environment.", CPUs: 2, MemoryMiB: 2048, DiskMiB: 4096, Tools: []contract.ProfileTool{{Name: "python3", Detail: "3.12", Check: []string{"python3 --version"}}}}}}}}, Skills: []contract.SkillDefinition{{Name: "xlsx", Shadows: "xlsx", Slot: &contract.SlotDefinition{Kind: contract.SlotKindDocuments}}}, SkillShadows: []string{"xlsx"}, UI: &apps.UIView{Entry: "/e", CSS: []string{"/c"}, SDK: contract.VersionRange{Min: 1, Max: 1}, Actions: []apps.ChatActionView{{ID: "a", Label: "A", Labels: map[string]string{"en": "A"}, Icon: "star", PackagedIcon: true, Placement: "composer", Tool: "t", Component: "C"}}, Slots: []apps.SlotView{{ID: "s", Slot: "files.preview", Component: "C", Extensions: []string{"docx"}}}, Renderers: []contract.Renderer{{Kind: "approval-card", Tool: "t", Component: "C"}}, Widgets: []apps.WidgetView{{ID: "w", Component: "C", Title: "T", Titles: map[string]string{"en": "T"}, Description: "D", Descriptions: map[string]string{"en": "D"}, Sizes: []string{"s"}, DefaultSize: "s"}}, Pages: []string{"p"}, Navigation: []string{"p"}, HomeCommands: []apps.HomeCommandView{{ID: "h", Page: "p", Label: "H", Icon: "star"}}, ModelActions: []contract.ModelAction{{Capability: "FLAG_IMAGE", Page: "p"}}, ChatActions: []string{"a"}, Controls: []string{"network-policy"}, RequestedControls: []string{"network-policy"}}, OAuth: &apps.OAuthView{RequiredScopes: []string{"read"}, OptionalScopes: []string{"write"}}, Admin: &apps.AdminView{CanStart: true, CanStop: true, Required: true, ManagementURL: "/x", SourceID: "official", Official: true, Signer: "https://example.org/signer", HostOperations: &hostops.RequestSummary{Required: []string{"r"}}}}
+		setup := apps.Setup{AddonID: "a", Path: "/app/addons/a/welcome", Pending: true, Available: true}
+		blocked := apps.BlockedShare{AddonID: "a", Title: "t", Titles: map[string]string{"en": "t"}, Count: 1, Owners: []string{"o"}}
+		for name, v := range map[string]any{"apps.App": full, "apps.AdminView": *full.Admin, "apps.OAuthView": *full.OAuth, "apps.UIView": *full.UI, "apps.ChatActionView": full.UI.Actions[0], "apps.WidgetView": full.UI.Widgets[0], "apps.SlotView": full.UI.Slots[0], "contract.Renderer": full.UI.Renderers[0], "contract.VersionRange": full.UI.SDK, "contract.ToolDefinition": full.ToolDefinitions[0], "contract.ExecutionDescriptor": *full.ToolDefinitions[0].Execution, "contract.ExecutionSkills": *full.ToolDefinitions[0].Execution.Skills, "contract.SkillDefinition": full.Skills[0], "apps.List": apps.List{Apps: []apps.App{full}, Setup: &setup, BlockedShares: []apps.BlockedShare{blocked}}, "apps.BlockedShare": blocked, "apps.Setup": setup, "apps.Operation": *full.Operation} {
 			def, ok := doc.Definitions[name]
 			Expect(ok).To(BeTrue(), name)
 			shape := emitted(v)

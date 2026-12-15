@@ -7,18 +7,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/http/auth"
 	mcpTools "github.com/mudler/LocalAI/core/http/endpoints/mcp"
 	"github.com/mudler/LocalAI/core/services/addons"
+	"github.com/mudler/LocalAI/core/services/addons/apps"
 	"github.com/mudler/LocalAI/core/services/addons/artifacts"
 	"github.com/mudler/LocalAI/core/services/addons/backendlib"
+	"github.com/mudler/LocalAI/core/services/addons/brandlayer"
 	"github.com/mudler/LocalAI/core/services/addons/gateway"
 	"github.com/mudler/LocalAI/core/services/addons/hostops"
 	"github.com/mudler/LocalAI/core/services/addons/modelsprobe"
@@ -30,7 +35,10 @@ import (
 	"github.com/mudler/LocalAI/core/services/studio/connectors"
 	"github.com/mudler/LocalAI/core/services/studio/files"
 	"github.com/mudler/LocalAI/core/services/studio/session"
+	"github.com/mudler/LocalAI/core/services/studio/workspace"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
+	"github.com/mudler/LocalAI/pkg/jsonorder"
+	"github.com/mudler/LocalAI/pkg/sandboxpolicy"
 	"github.com/mudler/xlog"
 	"gorm.io/gorm"
 )
@@ -45,15 +53,35 @@ func (a *Application) AddonToolProvider() *mcpTools.AddonToolProvider {
 	if a.addonGateway == nil {
 		return nil
 	}
-	p := mcpTools.NewAddonToolProvider(addontools.NewToolAdapter(a.addonGateway), a.AddonOwnershipMode())
-	if db := a.AuthDB(); db != nil {
-		has := addonFeatureCheck(db)
-		authority := a.addonAuthority()
-		p = p.WithHidden(func(actor contract.Actor) map[string]bool {
-			return addonsWithoutFeature(authority, a.installedAddonIDs(), has, actor)
-		})
+	return mcpTools.NewAddonToolProvider(addontools.NewToolAdapter(a.addonToolBackend()).WithToolLimit(a.addonToolLimit), a.AddonOwnershipMode())
+}
+
+// Keep dispatch, selection and confirmation on the gateway. Only discovery
+// is narrowed: admin visibility of an installed app is not access to its tools.
+type addonToolBackend struct {
+	*gateway.Gateway
+	discovery gateway.Discovery
+}
+
+func (a *Application) addonToolBackend() addonToolBackend {
+	return addonToolBackend{a.addonGateway, a.addonDiscovery()}
+}
+
+func (b addonToolBackend) Apps(ctx context.Context, actor contract.Actor) (apps.List, error) {
+	if b.discovery == nil {
+		return apps.List{}, gateway.ErrUnavailable
 	}
-	return p
+	list, err := b.discovery.Apps(ctx, actor)
+	if err != nil {
+		return apps.List{}, err
+	}
+	var visible []apps.App
+	for _, app := range list.Apps {
+		if list.ToolAccess[app.ID] {
+			visible = append(visible, app)
+		}
+	}
+	return apps.List{Apps: visible}, nil
 }
 
 // AddonHostOps is the host operation channel of the add-on supervisor, or nil
@@ -118,6 +146,11 @@ func (a *Application) newAddonHostOps(m *addons.Manager, limits contract.Limits)
 	in := hostops.NewInFlight()
 	broker := hostops.New(in, addonFeatureCheck(a.authDB), limits)
 	broker.SetAdminCheck(addonAdminCheck(a.authDB))
+	broker.SetSystemAdminCheck(addonSystemAdminCheck(a.authDB, a.AddonOwnershipMode()))
+	broker.DisableSystem(addonSystemRefusal(a.applicationConfig))
+	broker.SetCandidate(m.CandidateGeneration)
+	// The install checks the verified manifest against what this deployment can run.
+	m.SetOperationRefusal(broker.OperationRefusal)
 	return &addonruntime.HostOps{Broker: broker, InFlight: in, Authority: a.addonAuthority()}
 }
 
@@ -177,6 +210,21 @@ func (a *Application) RegisterAddonEngineDatasets(ds hostops.DatasetStore) error
 	return hostops.RegisterEngineDatasets(a.addonHostOps.Broker, ds)
 }
 
+// addonDataDir is the data directory of an add-on as this process reaches it,
+// "" when no add-on runs here. An add-on in WSL 2 keeps its data in the file
+// system of its distribution; the supervisor knows the path this host reaches.
+func (a *Application) addonDataDir(id string) string {
+	if a.addonHostDataDir != nil {
+		if d := a.addonHostDataDir(id); d != "" {
+			return d
+		}
+	}
+	if a.addonDataRoot == "" {
+		return ""
+	}
+	return filepath.Join(a.addonDataRoot, id)
+}
+
 // RegisterAddonWorkspace registers the workspace operations over the files of
 // the chats. It registers nothing when this process has no host operation
 // channel, no add-on runs here, or the files are off.
@@ -184,11 +232,10 @@ func (a *Application) RegisterAddonWorkspace(f *files.Service) error {
 	if a.addonHostOps == nil || a.addonDataRoot == "" || !f.Available() {
 		return nil
 	}
-	root := a.addonDataRoot
 	return hostops.RegisterWorkspace(a.addonHostOps.Broker, &hostops.WorkspaceHost{
 		Store:     f.Store(),
 		Principal: func(actor contract.Actor) string { return addonWorkspacePrincipal(a.authDB != nil)(actor) },
-		DataDir:   func(id string) string { return filepath.Join(root, id) },
+		DataDir:   a.addonDataDir,
 		// The chats service is built after the broker: it is looked up at
 		// each call. A chat's call gets the chat's access, so a chat whose
 		// agent has a folder reaches only that folder through an add-on;
@@ -204,6 +251,32 @@ func (a *Application) RegisterAddonWorkspace(f *files.Service) error {
 				return svc.ChatOfAction(ctx, principal, rid)
 			}
 			return ""
+		},
+		// A file that a tool published to the chat is outside the user's
+		// folders. The actor carries the user and the chat of the call, and
+		// the store opens only the outputs of that chat.
+		Outputs: func(ctx context.Context, actor workspace.Actor, guest string) (io.ReadCloser, int64, bool, error) {
+			if !strings.HasPrefix(guest, files.OutputPrefix) {
+				return nil, 0, false, nil
+			}
+			rd, node, err := f.OpenOutput(ctx, actor, guest)
+			if err != nil {
+				return nil, 0, true, err
+			}
+			return rd, node.Size, true, nil
+		},
+		// The folder of the chat of an import that names it (the apply of
+		// a chat's write tool that declares chatFiles, or an action).
+		ChatFolder: func(ctx context.Context, principal, chat string) (string, error) {
+			if svc := a.StudioService(); svc != nil {
+				return svc.AddonChatFolder(ctx, principal, chat)
+			}
+			return "", errors.New("the chats service is not running")
+		},
+		ChatFilesChanged: func(_ context.Context, principal, chat string) {
+			if svc := a.StudioService(); svc != nil {
+				svc.AnnounceChatFiles(principal, chat)
+			}
 		},
 	})
 }
@@ -231,15 +304,26 @@ func addonWorkspacePrincipal(hasAccounts bool) func(contract.Actor) string {
 // an account that is not active, the answer is no.
 func addonFeatureCheck(db *gorm.DB) func(userID, feature string) bool {
 	return func(userID, feature string) bool {
-		if db == nil || userID == "" {
-			return false
-		}
-		var u auth.User
-		if db.Where("id = ? AND status = ?", userID, auth.StatusActive).First(&u).Error != nil {
-			return false
-		}
-		return auth.HasFeatureAccess(db, &u, feature)
+		ok, err := addonFeatureAccess(db, userID, feature)
+		return err == nil && ok
 	}
+}
+
+// addonFeatureAccess is addonFeatureCheck for a caller that must tell a refusal
+// from a database that could not answer.
+func addonFeatureAccess(db *gorm.DB, userID, feature string) (bool, error) {
+	if db == nil || userID == "" {
+		return false, nil
+	}
+	var u auth.User
+	err := db.Where("id = ? AND status = ?", userID, auth.StatusActive).First(&u).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return auth.FeatureAccess(db, &u, feature)
 }
 
 // addonAdminCheck answers whether an actor is an administrator. With an account
@@ -263,6 +347,36 @@ func addonAdminCheck(db *gorm.DB) func(actor contract.Actor) bool {
 	}
 }
 
+// addonSystemAdminCheck answers whether the actor of a live call may run a
+// System operation: an administrator at a host surface (confirmPerson), so
+// never an API key or the credential of a chat turn or an unattended run. This
+// is stricter than the admin routes, which take the role of the account and do
+// not apply the role of an API key. With sign-in off there are no accounts and
+// every request is the one local owner, who is the administrator. With
+// accounts, a local-owner actor names none of them, so it is refused.
+func addonSystemAdminCheck(db *gorm.DB, mode string) func(actor contract.Actor) bool {
+	person := confirmPerson(mode)
+	return func(actor contract.Actor) bool {
+		if !person(actor) {
+			return false
+		}
+		if db == nil {
+			return mode == auth.AddonModeLocalOwner && auth.ValidateLocalOwnerActor(actor) == nil
+		}
+		return mode == auth.AddonModeNamedUser && auth.ValidateAddonActor(context.Background(), db, actor, true) == nil
+	}
+}
+
+// addonSystemRefusal is why this deployment runs no node-bound System
+// operation, or "".
+// They change the one node they run on, as the preinstall file does.
+func addonSystemRefusal(c *config.ApplicationConfig) string {
+	if c.Distributed.Enabled || c.Addons.IsFrontend() || c.Addons.DedicatedOwner {
+		return "this operation works on a single node only: it is not available in distributed mode or with separate add-on roles"
+	}
+	return ""
+}
+
 // AddonPolicy is the owner-local resource policy. It is nil on frontends and on
 // hosts without the addon transport, which then deny every resource.
 func (a *Application) AddonPolicy() *policy.Policy { return a.addonPolicy }
@@ -281,16 +395,23 @@ type addonStatus interface {
 	Status(ctx context.Context, id string) (addons.Status, error)
 }
 
-// addonCreateAuthority lets an actor create a resource only for an addon that
-// is installed and enabled on the owner, with no lifecycle change in flight.
-// A manager that cannot answer is unavailable, never a grant.
-func addonCreateAuthority(status addonStatus, revalidate func(context.Context, contract.Actor) error) func(context.Context, contract.Actor, string) error {
+// addonCreateAuthority lets an actor create a resource only for an addon the
+// actor may use (access, nil for everyone) that is installed and enabled on the
+// owner, with no lifecycle change in flight. The access check comes first, so a
+// refused add-on answers like one that is not there. A manager or a check that
+// cannot answer is unavailable, never a grant.
+func addonCreateAuthority(status addonStatus, revalidate func(context.Context, contract.Actor) error, access auth.AddonAccess) func(context.Context, contract.Actor, string) error {
 	return func(ctx context.Context, actor contract.Actor, addonID string) error {
 		if status == nil || revalidate == nil {
 			return gateway.ErrForbidden
 		}
 		if err := revalidate(ctx, actor); err != nil {
 			return err
+		}
+		if access != nil {
+			if err := access(ctx, actor, addonID); err != nil {
+				return gateway.ClassifyCheck(err)
+			}
 		}
 		s, err := status.Status(ctx, addonID)
 		if err != nil {
@@ -351,7 +472,18 @@ func (a *Application) startAddonGateway() error {
 	if mode == auth.AddonModeLocalOwner {
 		xlog.Warn(localOwnerWarning)
 	}
-	g := &gateway.Gateway{Transfers: a.transfers(), Limits: c.Limits, Manager: a.addonManager, ConnectorAuthority: connectorAuthority{a}, Revalidate: auth.AddonRevalidate(a.authDB, mode)}
+	account := auth.AccountRevalidate(a.authDB, mode)
+	g := &gateway.Gateway{Transfers: a.transfers(), Limits: c.Limits, Manager: a.addonManager, ConnectorAuthority: connectorAuthority{a}, Revalidate: auth.AddonRevalidate(a.authDB, mode),
+		// The sharing calls of the kinds that are not add-ons check the
+		// account alone; the policy adds the feature the kind names.
+		RevalidateAccount: func(ctx context.Context, actor contract.Actor) error { return account(ctx, actor, "") }}
+	g.PublisherAdmin = func(ctx context.Context, actor contract.Actor) error {
+		return auth.ValidateAddonActor(ctx, a.authDB, actor, true)
+	}
+	if mode == auth.AddonModeLocalOwner && a.authDB != nil {
+		// Reminders are set by each account, so a test names its person.
+		g.ReminderPerson = auth.AddonRevalidate(a.authDB, auth.AddonModeNamedUser)
+	}
 	if cfg.InstanceID != cfg.OwnerID {
 		g.Forward = carrier
 		a.addonGateway = g
@@ -362,11 +494,34 @@ func (a *Application) startAddonGateway() error {
 			MaxBytes: cfg.BackendMaxBytes, RequireIntegrity: a.applicationConfig.RequireBackendIntegrity,
 		}
 		go a.runLibraryRefresh(a.applicationConfig.Context)
+		// A frontend shows the branding layer of the owner, from memory.
+		remote := brandlayer.NewRemote(a.fetchBranding)
+		a.applicationConfig.BrandingLayer = remote
+		go remote.Run(a.applicationConfig.Context)
 		go a.runModelsProbe(a.applicationConfig.Context)
 		return nil
 	}
+	g.AllowAppTools = addonToolPolicy(a.addonAuthority(), account)
+	// The per-user add-on check runs here, on the owner, for the calls of
+	// every frontend: a frontend forwards and never asks it.
+	access := auth.NewAddonAccess(a.authDB, mode)
+	g.Access = access
+	g.ReminderTester = addonReminderTester{a}
+	// A change of a user's add-ons, saved on any frontend, stops the user's
+	// work here, where it runs. Only named accounts have such a list.
+	if a.authDB != nil && mode == auth.AddonModeNamedUser {
+		g.AccessRevoker = addonAccessRevoker{db: a.authDB, stop: a.stopUserAddon}
+	}
+	if a.addonManager != nil {
+		g.PublisherStore = a.addonManager.PublisherStore()
+	}
 	g.HostSettings = a.addonHostSettings
 	g.Credentials = credentialSource{a}
+	// Frontends read the layer from the owner. A nil manager must not become
+	// a non-nil interface: the owner would then advertise a route it cannot serve.
+	if a.addonBranding != nil {
+		g.Branding = a.addonBranding
+	}
 	g.HostSettingsAdmin = func(ctx context.Context, actor contract.Actor) error {
 		if mode == auth.AddonModeLocalOwner {
 			return auth.ValidateLocalOwnerActor(actor)
@@ -378,6 +533,15 @@ func (a *Application) startAddonGateway() error {
 	}
 	if e := a.wireHostGrantsOwner(g); e != nil {
 		return e
+	}
+	// The OAuth logins of connections and the OAuth clients of add-ons are
+	// served here, where the descriptors are read; frontends forward them.
+	// The connector service can start after the gateway, so it is read at
+	// call time.
+	g.OAuthOwner = studio.OAuthOwner{
+		Connectors: a.studioConnectorsHook.Load,
+		Principal:  addonWorkspacePrincipal(a.authDB != nil),
+		Admin:      g.HostSettingsAdmin,
 	}
 	// Only the owner holds the policy store. Other frontends reach it through the
 	// gateway, and without it the gateway keeps denying every resource.
@@ -392,6 +556,27 @@ func (a *Application) startAddonGateway() error {
 	// broker is the policy's proposal invalidator, so a revocation cancels the
 	// pending proposals of that user before it is acknowledged.
 	brokerOpts := policy.BrokerOptions{}
+	brokerOpts.DeliverOutput = func(ctx context.Context, actor contract.Actor, b hostops.Binding, op, addon, tool, resource string, payload json.RawMessage) error {
+		svc := a.StudioService()
+		if svc == nil || !b.Valid() || addonWorkspacePrincipal(a.authDB != nil)(actor) != b.Principal {
+			return gateway.ErrForbidden
+		}
+		return svc.RecordOutputResult(ctx, b.Principal, b.ChatID, op, addontools.HeldOutputResult(addon, tool, op, resource, payload))
+	}
+	brokerOpts.NoteApplied = func(ctx context.Context, actor contract.Actor, b hostops.Binding, op, addon, tool, resource string, payload json.RawMessage) error {
+		svc := a.StudioService()
+		if svc == nil || !b.Valid() || addonWorkspacePrincipal(a.authDB != nil)(actor) != b.Principal {
+			return gateway.ErrForbidden
+		}
+		return svc.RecordOutputResult(ctx, b.Principal, b.ChatID, op, addontools.AppliedOutputResult(addon, tool, op, resource, payload))
+	}
+	brokerOpts.SaveOutput = func(ctx context.Context, actor contract.Actor, b hostops.Binding, o contract.OutputDescription, src io.Reader) (string, error) {
+		svc := a.StudioService()
+		if svc == nil || !b.Valid() || addonWorkspacePrincipal(a.authDB != nil)(actor) != b.Principal {
+			return "", gateway.ErrForbidden
+		}
+		return svc.SaveChatOutput(ctx, b.Principal, b.ChatID, o.Name, o.Size, src)
+	}
 	if a.addonManager != nil {
 		brokerOpts.Runtime = a.addonManager
 	}
@@ -410,6 +595,10 @@ func (a *Application) startAddonGateway() error {
 	// host surface only, never by a chat turn.
 	brokerOpts.ConfirmPerson = confirmPerson(mode)
 	brokerOpts.Credentials = credentialSource{a}
+	// The person may relax the confirmation of a tool that the manifest marks
+	// approvalOverridable. The host decides from the chat of the call.
+	brokerOpts.RelaxApproval = a.addonApprovalRelaxed
+	brokerOpts.OnRelaxedRun = a.recordRelaxedRun
 	// A deletion trusts only an explicit answer of the add-on.
 	confirmed := a.addonResourceExists
 	if confirmed == nil {
@@ -422,16 +611,29 @@ func (a *Application) startAddonGateway() error {
 	}
 	p := policy.New(store, policy.Options{
 		Revalidate:      g.Revalidate,
-		CreateAuthority: addonCreateAuthority(a.addonManager, g.Revalidate),
+		Account:         account,
+		CreateAuthority: addonCreateAuthority(a.addonManager, g.Revalidate, access),
+		Access:          access,
 		Proposals:       broker,
 	})
 	broker.Attach(p)
+	// The services whose resources are shared through the policy register
+	// their kinds before anything is reconciled or served, so a pending
+	// record of a kind is settled by its own backing check at startup.
+	if e = a.registerShareKinds(p); e != nil {
+		_ = broker.Close()
+		_ = store.Close()
+		return e
+	}
 	// Recovery gets the owner's access state. A restore or a purge that a
 	// crash stopped is finished now, before anything is served; an add-on
 	// that needs recovery stays unavailable until an administrator acts.
 	if a.addonManager != nil {
 		if rec := a.addonManager.DataRecovery(); rec != nil {
-			rec.SetPolicy(&policy.RecoveryPort{Policy: p, Broker: broker})
+			rec.SetPolicy(oauthPurgePort{
+				PolicyPort: &policy.RecoveryPort{Policy: p, Broker: broker},
+				store:      func() connectors.Store { return a.studioConnStore },
+			})
 			if e = rec.Reconcile(a.applicationConfig.Context); e != nil {
 				xlog.Warn("addons: a data recovery journal could not be finished yet", "error", e)
 			}
@@ -464,6 +666,15 @@ func (a *Application) startAddonGateway() error {
 	if rep.Kept > 0 {
 		xlog.Warn("addons: pending resource registrations could not be settled yet and stay pending", "settled", rep.Settled, "kept", rep.Kept)
 	}
+	// Share records whose resource is gone (an agent deleted while the
+	// record could not be dropped) are dropped now, before anything is
+	// served, so they never hold quota for good. A failed check keeps the
+	// record for the next start.
+	if sweep, e := p.SweepOrphans(a.applicationConfig.Context); e != nil {
+		xlog.Warn("addons: the share records could not be checked", "error", e)
+	} else if sweep.Dropped > 0 || sweep.Kept > 0 {
+		xlog.Info("addons: share records of deleted resources dropped", "dropped", sweep.Dropped, "unchecked", sweep.Kept)
+	}
 	// The conversation selections and the UI-only resource management sit
 	// beside the policy store and are held only here.
 	selections, e = resources.OpenSelections(filepath.Join(cfg.Root, "selections"), resources.SelectionOptions{})
@@ -472,11 +683,22 @@ func (a *Application) startAddonGateway() error {
 		return errors.Join(e, addons.ErrRecoveryRequired)
 	}
 	resourceOpts := resources.Options{Policy: p, Broker: broker, Users: auth.NewAddonUsers(a.authDB), Selections: selections, BackingConfirmed: confirmed, Limits: contract.DefaultLimits()}
+	if a.authDB != nil {
+		resourceOpts.Access = func(ctx context.Context, userID, addonID string) error {
+			return auth.AddonAllowedUser(ctx, a.authDB, userID, addonID)
+		}
+	}
 	if a.addonManager != nil {
+		g.BlockedShares = addonBlockedShares(p.RefusedShares, a.addonManager.EnabledApps, auth.NewAddonUsers(a.authDB).Lookup)
 		resourceOpts.Runtime, resourceOpts.Capabilities, resourceOpts.Tools = a.addonManager, a.addonManager, a.addonManager
 	}
 	manage := resources.New(resourceOpts)
 	g.Resources = manage
+	g.Sharing = manage
+	a.addonResources = manage
+	// The services of the frontends look up, create and run the resources
+	// of their kinds through the leases of the owner.
+	g.ShareAuthority = policy.NewShareHost(a.applicationConfig.Context, p)
 	// The owner serves the library calls of the frontends. A node with no
 	// source store (no catalog) has nothing to serve.
 	if a.addonSources != nil {
@@ -524,6 +746,7 @@ func (a *Application) startAddonGateway() error {
 			Policy:  p,
 			Runtime: a.addonManager,
 			Addon:   artifactAddonState(a.addonManager),
+			Access:  access,
 			Limits:  artifacts.DefaultLimits().WithExpiry(cfg.ArtifactExpiry),
 		})
 		if e != nil {
@@ -623,11 +846,13 @@ func (a *Application) StudioAddonTools() studio.AddonTools {
 	if a.addonGateway == nil {
 		return nil
 	}
-	var has func(userID, feature string) bool
-	if db := a.AuthDB(); db != nil {
-		has = addonFeatureCheck(db)
-	}
-	return &studioAddons{adapter: addontools.NewChatToolAdapter(a.addonGateway).WithConnectionNames(a.chatConnectionName), mode: a.AddonOwnershipMode(), hostOps: a.addonAuthority(), ids: a.installedAddonIDs, has: has}
+	return &studioAddons{gw: a.addonGateway, adapter: addontools.NewChatToolAdapter(a.addonToolBackend()).WithConnectionNames(a.chatConnectionName).WithToolLimit(a.addonToolLimit), mode: a.AddonOwnershipMode(), hostOps: a.addonAuthority(), startFailure: a.addonStartFailure}
+}
+
+// addonToolLimit is the cap on add-on tools one chat is offered now
+// (chats_addon_tool_limit).
+func (a *Application) addonToolLimit() int {
+	return a.applicationConfig.EffectiveChatsAddonToolLimit()
 }
 
 // lateStudioAddons asks for the broker at each call: the chats service starts
@@ -658,11 +883,31 @@ func (l lateStudioAddons) AddonSkills(ctx context.Context, user string) ([]studi
 	return nil, nil
 }
 
+// AddonShadowers forwards to the broker when it lists the add-ons that replace
+// a built-in chat tool in any state. Without it the chats see only the add-ons
+// whose tools a discovery lists, and miss one that is stopped or cut by the
+// tool cap.
+func (l lateStudioAddons) AddonShadowers(ctx context.Context, user string) ([]studio.AddonShadower, error) {
+	if g, ok := l.a.StudioAddonTools().(studio.ShadowLister); ok {
+		return g.AddonShadowers(ctx, user)
+	}
+	return nil, nil
+}
+
 // AddonContextFiles forwards to the broker when it knows the context files of
 // the add-ons.
 func (l lateStudioAddons) AddonContextFiles(ctx context.Context, user string) ([]studio.AddonContextSet, error) {
 	if g, ok := l.a.StudioAddonTools().(studio.AddonContextLister); ok {
 		return g.AddonContextFiles(ctx, user)
+	}
+	return nil, nil
+}
+
+// AddonProviders forwards to the broker when it knows the provider slots the
+// add-ons declare.
+func (l lateStudioAddons) AddonProviders(ctx context.Context, user string) ([]studio.AddonProviderSet, error) {
+	if g, ok := l.a.StudioAddonTools().(studio.AddonProviderLister); ok {
+		return g.AddonProviders(ctx, user)
 	}
 	return nil, nil
 }
@@ -682,6 +927,28 @@ func (l lateStudioAddons) AddonListings(ctx context.Context, user string) ([]stu
 		return g.AddonListings(ctx, user)
 	}
 	return nil, nil
+}
+
+// ToolsScoped forwards to the broker when it caps its tools.
+func (l lateStudioAddons) ToolsScoped(ctx context.Context, user string, excluded func(string) bool) ([]studio.AddonTool, *studio.ToolCap, error) {
+	if g, ok := l.a.StudioAddonTools().(studio.AddonToolScoper); ok {
+		return g.ToolsScoped(ctx, user, excluded)
+	}
+	b := l.a.StudioAddonTools()
+	if b == nil {
+		return nil, nil, nil
+	}
+	tools, err := b.Tools(ctx, user)
+	return tools, nil, err
+}
+
+// ResourceChoices forwards to the broker when it can list the resources a
+// person may give to an agent.
+func (l lateStudioAddons) ResourceChoices(ctx context.Context, user, addonID string) ([]studio.ResourceChoice, bool, error) {
+	if g, ok := l.a.StudioAddonTools().(studio.AddonResourceChooser); ok {
+		return g.ResourceChoices(ctx, user, addonID)
+	}
+	return nil, false, studio.ErrNotScoped
 }
 
 // Isolation forwards to the broker when it can say how commands are isolated.
@@ -709,6 +976,45 @@ func (l lateStudioAddons) Network(ctx context.Context, user, addonID string) (st
 	return studio.AddonNetwork{}, false
 }
 
+// HeldState, ConfirmHeld and CancelHeld forward to the broker (see
+// studio.AddonHolds).
+func (l lateStudioAddons) HeldState(ctx context.Context, user, id string) (studio.AddonHeld, error) {
+	if b, ok := l.a.StudioAddonTools().(studio.AddonHolds); ok {
+		return b.HeldState(ctx, user, id)
+	}
+	return studio.AddonHeld{}, gateway.ErrUnavailable
+}
+
+func (l lateStudioAddons) ConfirmHeld(ctx context.Context, user, id, digest string) (studio.AddonHeldResult, error) {
+	if b, ok := l.a.StudioAddonTools().(studio.AddonHolds); ok {
+		return b.ConfirmHeld(ctx, user, id, digest)
+	}
+	return studio.AddonHeldResult{}, gateway.ErrUnavailable
+}
+
+func (l lateStudioAddons) CancelHeld(ctx context.Context, user, id string) error {
+	if b, ok := l.a.StudioAddonTools().(studio.AddonHolds); ok {
+		return b.CancelHeld(ctx, user, id)
+	}
+	return gateway.ErrUnavailable
+}
+
+func (l lateStudioAddons) PrepareProfile(ctx context.Context, user, conv, addon, profile string) error {
+	if b, ok := l.a.StudioAddonTools().(studio.AddonProfilePreparer); ok {
+		return b.PrepareProfile(ctx, user, conv, addon, profile)
+	}
+	return gateway.ErrUnavailable
+}
+
+// CallJobs runs the jobs tool of an add-on (see studio.AddonJobCaller).
+func (l lateStudioAddons) CallJobs(ctx context.Context, user, conv, addonID string, args contract.JobArgs) (contract.JobReply, error) {
+	b, ok := l.a.StudioAddonTools().(studio.AddonJobCaller)
+	if !ok {
+		return contract.JobReply{}, gateway.ErrUnavailable
+	}
+	return b.CallJobs(ctx, user, conv, addonID, args)
+}
+
 func (l lateStudioAddons) Call(ctx context.Context, user, conv, name string, args json.RawMessage) (string, error) {
 	b := l.a.StudioAddonTools()
 	if b == nil {
@@ -717,16 +1023,57 @@ func (l lateStudioAddons) Call(ctx context.Context, user, conv, name string, arg
 	return b.Call(ctx, user, conv, name, args)
 }
 
+// CallProvider runs a tool of a provider for a call that no chat made (see
+// studio.AddonProviderCaller).
+func (l lateStudioAddons) CallProvider(ctx context.Context, user, name string, args json.RawMessage) (string, error) {
+	b, ok := l.a.StudioAddonTools().(studio.AddonProviderCaller)
+	if !ok {
+		return "", gateway.ErrUnavailable
+	}
+	return b.CallProvider(ctx, user, name, args)
+}
+
+func (l lateStudioAddons) ImageErrorStatus(ctx context.Context, user, addon string) (string, error) {
+	b, ok := l.a.StudioAddonTools().(studio.AddonImageErrorReader)
+	if !ok {
+		return "", gateway.ErrUnavailable
+	}
+	return b.ImageErrorStatus(ctx, user, addon)
+}
+
+var _ studio.AddonImageErrorReader = lateStudioAddons{}
+
 type studioAddons struct {
+	// gw answers the held writes that a messaging chat confirms or drops.
+	gw      *gateway.Gateway
 	adapter *addontools.ToolAdapter
 	mode    string
 	// hostOps says which host operations an add-on may call. An add-on that may
 	// call the workspace operations needs the Files workspace.
 	hostOps hostops.Authority
-	// ids lists the installed add-ons, for the rules that name add-ons.
-	ids func() []string
-	// has answers whether a user holds a host feature. Nil offers every tool.
-	has func(userID, feature string) bool
+	// startFailure says why an enabled add-on did not start, when the owner of
+	// this process knows a reason for people (see Manager.StartFailure). Nil
+	// or "" says nothing.
+	startFailure func(addonID string) string
+}
+
+// mayUse says whether user may use the add-on: an account that may use
+// add-ons and holds the features the add-on's host operations need.
+func (s *studioAddons) mayUse(ctx context.Context, db *gorm.DB, user, addonID string) bool {
+	actor, err := s.actor(user)
+	if err != nil {
+		return false
+	}
+	if actor.Mode == auth.AddonModeNamedUser && db != nil {
+		if ok, err := auth.NewAddonUsers(db).Eligible(ctx, user); err != nil || !ok {
+			return false
+		}
+	}
+	if s.adapter == nil {
+		return false
+	}
+	list, err := s.adapter.Listings(ctx, actor)
+	return err == nil && slices.ContainsFunc(list, func(app addontools.AddonListing) bool { return app.AddonID == addonID })
 }
 
 // hostOpFeatures maps the prefix of a host operation to the feature the host
@@ -734,23 +1081,39 @@ type studioAddons struct {
 // does nothing for a person without the feature, so its tools are not offered.
 var hostOpFeatures = map[string]string{"finetune.": auth.FeatureFineTuning, "quantize.": auth.FeatureQuantization}
 
-// addonsWithoutFeature names the add-ons whose host operations need a feature
-// the actor does not hold. Local-owner mode has no accounts and hides none.
-func addonsWithoutFeature(authority hostops.Authority, ids []string, has func(userID, feature string) bool, actor contract.Actor) map[string]bool {
-	if has == nil || actor.Mode == auth.AddonModeLocalOwner || authority == nil {
-		return nil
-	}
-	denied := map[string]bool{}
-	for _, addon := range ids {
-		for _, p := range heldOperations(authority, addon) {
-			for family, f := range hostOpFeatures {
-				if strings.HasPrefix(p, family) && !has(actor.UserID, f) {
-					denied[addon] = true
-				}
+// addonToolPolicy runs only on the owner, after actor revalidation. Use the
+// credential-aware account check: a permission-store outage is not a denial.
+func addonToolPolicy(authority hostops.Authority, account func(context.Context, contract.Actor, string) error) func(context.Context, contract.Actor, string) (bool, error) {
+	return func(ctx context.Context, actor contract.Actor, id string) (bool, error) {
+		if actor.Mode == auth.AddonModeLocalOwner {
+			return true, nil
+		}
+		if actor.Mode != auth.AddonModeNamedUser || actor.UserID == "" {
+			return false, nil
+		}
+		if account == nil || authority == nil {
+			return false, gateway.ErrUnavailable
+		}
+		operations := heldOperations(authority, id)
+		// A broken grant store returns an empty snapshot to its boolean callers.
+		// Do not mistake that for an app that needs no feature.
+		if grants, ok := authority.(failClosed); ok && grants.broken() {
+			return false, gateway.ErrUnavailable
+		}
+		for family, feature := range hostOpFeatures {
+			if !slices.ContainsFunc(operations, func(op string) bool { return strings.HasPrefix(op, family) }) {
+				continue
+			}
+			switch gateway.ClassifyCheck(account(ctx, actor, feature)) {
+			case nil:
+			case gateway.ErrForbidden:
+				return false, nil
+			default:
+				return false, gateway.ErrUnavailable
 			}
 		}
+		return true, nil
 	}
-	return denied
 }
 
 // heldOperations lists the operation prefixes and names an add-on holds now.
@@ -762,33 +1125,14 @@ func heldOperations(authority hostops.Authority, addonID string) []string {
 	return append(slices.Clone(set.Prefixes), set.Operations...)
 }
 
-// filterByFeature drops the tools of the add-ons whose host operations need a
-// feature the actor does not hold, so a model is not offered a tool that can
-// only answer "no permission". Local-owner mode has no accounts and keeps all.
-func filterByFeature(tools []studio.AddonTool, hostOps hostops.Authority, has func(userID, feature string) bool, actor contract.Actor) []studio.AddonTool {
-	ids := make([]string, 0, len(tools))
-	for _, t := range tools {
-		ids = append(ids, t.AddonID)
+// addonStartFailure is why an enabled add-on of the owner in this process did
+// not start, when there is a reason for people. A frontend has no owner here
+// and says nothing.
+func (a *Application) addonStartFailure(id string) string {
+	if a.addonManager == nil {
+		return ""
 	}
-	denied := addonsWithoutFeature(hostOps, ids, has, actor)
-	if len(denied) == 0 {
-		return tools
-	}
-	out := make([]studio.AddonTool, 0, len(tools))
-	for _, t := range tools {
-		if !denied[t.AddonID] {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-// installed lists the installed add-ons, or none when no list is wired.
-func (s *studioAddons) installed() []string {
-	if s.ids == nil {
-		return nil
-	}
-	return s.ids()
+	return a.addonManager.StartFailure(id)
 }
 
 // needsWorkspace says whether the add-on works on the files of the user.
@@ -809,6 +1153,12 @@ func hasWorkspaceOperation(operations []string) bool {
 func (s *studioAddons) Unavailable(ctx context.Context, user, addonID string, workspace bool) string {
 	if !workspace && s.needsWorkspace(addonID) {
 		return "the Files workspace is off on this server, so there is no place for files or code"
+	}
+	// An add-on that could not start has no status of its own to give.
+	if s.startFailure != nil {
+		if reason := s.startFailure(addonID); reason != "" {
+			return reason
+		}
 	}
 	value, explanation := studio.ExecutionObservation(ctx, user, addonID)
 	if value.Readiness == "unavailable" {
@@ -854,7 +1204,7 @@ func (s *studioAddons) Network(ctx context.Context, user, addonID string) (studi
 	if err != nil || !ok {
 		return studio.AddonNetwork{}, false
 	}
-	return studio.AddonNetwork{Title: v.Title, Presets: v.Presets}, true
+	return studio.AddonNetwork{ExactDestinations: v.ExactDestinations, Title: v.Title, Presets: v.Presets}, true
 }
 
 func (s *studioAddons) actor(user string) (contract.Actor, error) {
@@ -871,29 +1221,47 @@ func (s *studioAddons) actor(user string) (contract.Actor, error) {
 }
 
 func (s *studioAddons) Tools(ctx context.Context, user string) ([]studio.AddonTool, error) {
+	tools, _, err := s.ToolsScoped(ctx, user, nil)
+	return tools, err
+}
+
+// ToolsScoped lists the tools of the user less the add-ons that excluded names
+// (nil keeps all). The people who may not use an add-on, for want of a feature
+// its host operations need, are excluded here too, before the cap, so a model
+// is not offered a tool that can only answer "no permission" and such an
+// add-on takes no room. The second result says what the cap on add-on tools
+// left out, or is nil when it cut nothing.
+func (s *studioAddons) ToolsScoped(ctx context.Context, user string, excluded func(string) bool) ([]studio.AddonTool, *studio.ToolCap, error) {
 	actor, err := s.actor(user)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	defs, err := s.adapter.Discover(ctx, actor)
+	defs, report, err := s.adapter.DiscoverWithReport(ctx, actor, excluded)
 	if errors.Is(err, gateway.ErrForbidden) {
 		// A user without the add-ons feature has no add-on tools. The chat
 		// and its tools panel still work.
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := make([]studio.AddonTool, 0, len(defs))
 	for _, d := range defs {
-		raw, err := json.Marshal(d.Parameters)
+		raw, err := jsonorder.Marshal(d.Parameters, d.ParameterOrder)
 		if err != nil {
 			continue
 		}
 		out = append(out, studio.AddonTool{Name: d.Name, AddonID: d.AddonID, Description: d.Description, Schema: raw, Action: d.Kind != contract.ToolKindRead,
-			Shadows: d.Shadows, Execution: d.Execution, InstalledAt: d.InstalledAt, Permission: d.Permission, Credentialed: d.Credentialed})
+			Shadows: d.Shadows, Execution: d.Execution, InstalledAt: d.InstalledAt, Permission: d.Permission, Credentialed: d.Credentialed, OwnerData: d.OwnerData, ApprovalOverridable: d.ApprovalOverridable, Tool: d.Tool, ResourceScoped: d.ResourceScoped, Deferred: d.Deferred, Effects: d.Effects, ChatFiles: d.ChatFiles})
 	}
-	return filterByFeature(out, s.hostOps, s.has, actor), nil
+	if !report.Truncated() {
+		return out, nil, nil
+	}
+	capped := &studio.ToolCap{Cap: report.Cap, Offered: report.Offered, Cut: report.Cut}
+	for _, a := range report.Addons {
+		capped.Addons = append(capped.Addons, studio.ToolCapAddon{ID: a.ID, Title: a.Title, Cut: a.Cut})
+	}
+	return out, capped, nil
 }
 
 // AddonSkills lists the add-ons that ship skills and that the user can see,
@@ -911,12 +1279,8 @@ func (s *studioAddons) AddonSkills(ctx context.Context, user string) ([]studio.A
 	if err != nil {
 		return nil, err
 	}
-	denied := addonsWithoutFeature(s.hostOps, s.installed(), s.has, actor)
 	out := make([]studio.AddonSkillSet, 0, len(list))
 	for _, a := range list {
-		if denied[a.AddonID] {
-			continue
-		}
 		out = append(out, studio.AddonSkillSet{AddonID: a.AddonID, Title: a.Title, InstalledAt: a.InstalledAt, Skills: contract.SkillNames(a.Skills), Isolated: a.Isolated,
 			Shadows: contract.ShadowedSkills(a.Skills), Slots: a.Slots, Running: a.Running})
 	}
@@ -938,13 +1302,31 @@ func (s *studioAddons) AddonContextFiles(ctx context.Context, user string) ([]st
 	if err != nil {
 		return nil, err
 	}
-	denied := addonsWithoutFeature(s.hostOps, s.installed(), s.has, actor)
 	out := make([]studio.AddonContextSet, 0, len(list))
 	for _, a := range list {
-		if denied[a.AddonID] {
-			continue
-		}
 		out = append(out, studio.AddonContextSet{AddonID: a.AddonID, Files: a.Files, Running: a.Running})
+	}
+	return out, nil
+}
+
+// AddonProviders lists the add-ons that declare provider slots and that the
+// user can see, less those whose host operations need a feature the user lacks:
+// the same rule as their tools. The host decides which one serves a slot.
+func (s *studioAddons) AddonProviders(ctx context.Context, user string) ([]studio.AddonProviderSet, error) {
+	actor, err := s.actor(user)
+	if err != nil {
+		return nil, nil
+	}
+	list, err := s.adapter.Providers(ctx, actor)
+	if errors.Is(err, gateway.ErrForbidden) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]studio.AddonProviderSet, 0, len(list))
+	for _, a := range list {
+		out = append(out, studio.AddonProviderSet{AddonID: a.AddonID, Title: a.Title, Description: a.Description, Provides: a.Provides, ModelSearch: a.ModelSearch, Running: a.Running})
 	}
 	return out, nil
 }
@@ -987,9 +1369,35 @@ func (s *studioAddons) AddonListings(ctx context.Context, user string) ([]studio
 	}
 	out := make([]studio.AddonListing, 0, len(list))
 	for _, a := range list {
-		out = append(out, studio.AddonListing{AddonID: a.AddonID, Title: a.Title, Description: a.Description})
+		l := studio.AddonListing{AddonID: a.AddonID, Title: a.Title, Description: a.Description}
+		if r := a.Resources; r != nil {
+			l.Resources = &studio.ResourceLabel{Noun: r.Noun, NounPlural: r.NounPlural, Translations: r.Translations}
+		}
+		out = append(out, l)
 	}
 	return out, nil
+}
+
+// ResourceChoices lists the resources of an add-on that scopes its resources
+// per agent which the user may use now: the declared listing of the host,
+// before any limit of an agent.
+func (s *studioAddons) ResourceChoices(ctx context.Context, user, addonID string) ([]studio.ResourceChoice, bool, error) {
+	actor, err := s.actor(user)
+	if err != nil {
+		return nil, false, studio.ErrNotScoped
+	}
+	rows, truncated, err := s.adapter.ResourceChoices(ctx, actor, addonID)
+	switch {
+	case errors.Is(err, addontools.ErrUnknownTool), errors.Is(err, gateway.ErrForbidden):
+		return nil, false, studio.ErrNotScoped
+	case err != nil:
+		return nil, false, err
+	}
+	out := make([]studio.ResourceChoice, len(rows))
+	for i, r := range rows {
+		out[i] = studio.ResourceChoice{ID: r.ID, Name: r.Name, Role: r.Role}
+	}
+	return out, truncated, nil
 }
 
 // AddonShadowers lists the add-ons that replace a built-in chat tool and that
@@ -1007,12 +1415,8 @@ func (s *studioAddons) AddonShadowers(ctx context.Context, user string) ([]studi
 	if err != nil {
 		return nil, err
 	}
-	denied := addonsWithoutFeature(s.hostOps, s.installed(), s.has, actor)
 	out := make([]studio.AddonShadower, 0, len(list))
 	for _, a := range list {
-		if denied[a.AddonID] {
-			continue
-		}
 		out = append(out, studio.AddonShadower{AddonID: a.AddonID, Title: a.Title, InstalledAt: a.InstalledAt, Tools: a.Tools, Running: a.Running})
 	}
 	return out, nil
@@ -1030,14 +1434,144 @@ func (s *studioAddons) Call(ctx context.Context, user, conv, name string, args j
 	if err != nil {
 		return "", err
 	}
-	return studioAddonText(res), nil
+	return studioAddonText(ctx, res), nil
+}
+
+func (s *studioAddons) PrepareProfile(ctx context.Context, user, conv, addon, profile string) error {
+	actor, err := s.actor(user)
+	if err != nil {
+		return err
+	}
+	return s.adapter.PrepareResource(ctx, actor, addontools.NewChatCall(user, conv), addon, sandboxpolicy.ImageResources, profile)
+}
+
+// CallJobs runs the jobs tool of an add-on for a chat (see
+// studio.AddonJobCaller). The call is bound to the chat as Call binds it.
+func (s *studioAddons) CallJobs(ctx context.Context, user, conv, addonID string, args contract.JobArgs) (contract.JobReply, error) {
+	actor, err := s.actor(user)
+	if err != nil {
+		return contract.JobReply{}, err
+	}
+	r, err := s.adapter.ExecuteJobs(ctx, actor, addontools.NewChatCall(user, conv), addonID, args)
+	if errors.Is(err, addontools.ErrNoJobs) {
+		return contract.JobReply{}, studio.ErrAddonNoJobs
+	}
+	return r, err
+}
+
+// HeldState says where the stored proposal of the user is.
+func (s *studioAddons) HeldState(ctx context.Context, user, id string) (studio.AddonHeld, error) {
+	actor, err := s.actor(user)
+	if err != nil || s.gw == nil {
+		return studio.AddonHeld{}, gateway.ErrForbidden
+	}
+	p, err := s.gw.GetProposal(ctx, actor, id)
+	if err != nil {
+		return studio.AddonHeld{}, err
+	}
+	return studio.AddonHeld{State: string(p.State), Digest: p.Digest}, nil
+}
+
+// ConfirmHeld runs the stored proposal for a paired sender who confirmed it in
+// a messaging chat. The studio service checked the sender; the mark tells the
+// owner so, and it honors it only for a proposal that waits because the
+// connection asks first.
+func (s *studioAddons) ConfirmHeld(ctx context.Context, user, id, digest string) (studio.AddonHeldResult, error) {
+	actor, err := s.actor(user)
+	if err != nil || s.gw == nil {
+		return studio.AddonHeldResult{}, &studio.AddonHoldFailure{Reason: "forbidden"}
+	}
+	p, err := s.gw.ConfirmProposal(gateway.WithChatConfirmed(ctx), actor, id, digest)
+	if err != nil {
+		reason, status := addontools.FailureOf(err)
+		return studio.AddonHeldResult{}, &studio.AddonHoldFailure{Reason: reason, Status: status}
+	}
+	res := studio.AddonHeldResult{Applied: p.State == gateway.ProposalApplied}
+	if p.Receipt != nil {
+		n, _ := contract.ParseUndoNote(p.Receipt.Result.Payload)
+		res.Undoable = n.Available
+		if p.ChatOutputs && res.Applied {
+			tool, _ := gateway.NamedTool(p.Arguments)
+			res.OutputResult = addontools.HeldOutputResult(p.AddonID, tool, p.ID, p.ResourceID, p.Receipt.Result.Payload)
+			return res, nil
+		}
+		res.Link, res.ID = safeReceiptRef(p.Receipt.Result.Payload)
+	}
+	return res, nil
+}
+
+// CancelHeld withdraws the stored proposal.
+func (s *studioAddons) CancelHeld(ctx context.Context, user, id string) error {
+	actor, err := s.actor(user)
+	if err != nil || s.gw == nil {
+		return gateway.ErrForbidden
+	}
+	_, err = s.gw.CancelProposal(ctx, actor, id)
+	return err
+}
+
+// safeReceiptRef reads, from the payload of a receipt, a link and an ID that
+// are safe to repeat in a chat: an https address without credentials, short
+// and on one line, and a number or short word. Anything else is left out.
+func safeReceiptRef(payload json.RawMessage) (link, id string) {
+	var m map[string]any
+	if json.Unmarshal(payload, &m) != nil {
+		return "", ""
+	}
+	if u, ok := m["url"].(string); ok && len(u) <= 300 && strings.HasPrefix(u, "https://") && !strings.ContainsAny(u, " \t\r\n<>@") {
+		link = u
+	}
+	switch v := m["number"].(type) {
+	case float64:
+		id = "#" + strconv.FormatInt(int64(v), 10)
+	}
+	if id == "" {
+		if v, ok := m["id"].(float64); ok {
+			id = strconv.FormatInt(int64(v), 10)
+		}
+	}
+	return link, id
+}
+
+// CallProvider runs one tool of an add-on as the person, outside any chat: the
+// export and the forget of a provider come from the settings page. The call is
+// not bound to a chat, so a tool that works on a resource names it.
+func (s *studioAddons) CallProvider(ctx context.Context, user, name string, args json.RawMessage) (string, error) {
+	actor, err := s.actor(user)
+	if err != nil {
+		return "", err
+	}
+	res, err := s.adapter.Execute(ctx, actor, name, args)
+	if err != nil {
+		return "", err
+	}
+	return studioAddonText(ctx, res), nil
+}
+
+// ImageErrorStatus reads the status of a commands provider with the errors of
+// its custom images (see studio.AddonImageErrorReader).
+func (s *studioAddons) ImageErrorStatus(ctx context.Context, user, addon string) (string, error) {
+	actor, err := s.actor(user)
+	if err != nil {
+		return "", err
+	}
+	res, err := s.adapter.ReadImageErrors(ctx, actor, addon)
+	if err != nil {
+		return "", err
+	}
+	return res.JSON(), nil
 }
 
 // studioAddonText is what the model reads for a result. A change the chat made
 // comes as an "applied" document whose note says what was done and whether the
-// person can undo it (undoable, changeId and a one-line undo, or a reason). A change that stays a proposal (the owner could not apply
-// it) is not applied, and the text says who can apply it.
-func studioAddonText(res addontools.ToolResult) string {
+// person can undo it (undoable, changeId and a one-line undo, or a reason). A
+// change that stays a proposal (the connection asks first, or the tool always
+// asks) comes as a "proposal" document: the reference of the stored proposal,
+// and a note that says nothing changed and who can confirm it. The chat stores
+// this text under the tool line, and the web chat draws the card of the held
+// change from it, with the button that opens the host approval of exactly that
+// proposal; a sentence alone gave the card nothing to open.
+func studioAddonText(ctx context.Context, res addontools.ToolResult) string {
 	if res.Kind == addontools.ResultProposal && res.Proposal != nil {
 		// A change that runs with a credential names the connection it will be
 		// made with, so the person, and the connector chat that relays this
@@ -1046,11 +1580,41 @@ func studioAddonText(res addontools.ToolResult) string {
 		if res.Proposal.Connection != "" {
 			with = " It will be made " + res.Proposal.Connection + "; say which connection in your message."
 		}
-		return fmt.Sprintf("The add-on %s proposed a change (%s, proposal %s).%s Nothing has been changed. "+
-			"Tell the user to review and confirm it on the Add-ons page. Do not say the change was made.",
-			res.Proposal.AddonID, res.Proposal.Action, res.Proposal.ID, with)
+		// The sample of the effects (up to 4 KiB) stays with the stored
+		// proposal: the approval card shows it, and the model wrote the call.
+		// Without it the document fits the chat's stored output (2 KiB), so it
+		// still parses there and the card finds the proposal ID.
+		ref := *res.Proposal
+		ref.Summary = nil
+		res.Proposal = &ref
+		res.Note = fmt.Sprintf("The add-on %s proposed a change (%s, proposal %s).%s Nothing has been changed. %s Do not say the change was made.",
+			res.Proposal.AddonID, res.Proposal.Action, res.Proposal.ID, with, heldSentence(addontools.SurfaceOf(ctx), res.Proposal.Hold))
 	}
 	return res.JSON()
+}
+
+// heldSentence says, for the model, why a change waits and who can confirm it.
+// A person at the web UI confirms it: in the web chat that made the call, the
+// held change has a Review and confirm button. This is the text for a change
+// the host did not ask for in a messaging chat: when the connection only asks
+// first and a paired sender can answer, the studio service asks in the chat
+// and tells the model so itself. What reaches this text in a messaging chat is
+// a tool that always asks, a chat nobody paired can answer in, or a chat with
+// too many waiting.
+func heldSentence(surface, hold string) string {
+	why := ""
+	switch hold {
+	case "write_mode_propose":
+		why = " because the connection is set to ask before it changes anything"
+	case "approval_always":
+		why = " because this tool always asks first"
+	}
+	if surface == addontools.SurfaceMessaging {
+		return "It is waiting" + why + " for the owner, who can confirm or cancel it in the web UI, on the Add-ons page, which lists every change that waits; it cannot be confirmed from this chat; the host did not ask for it here. " +
+			"Tell the sender in one sentence that the change is waiting for the owner."
+	}
+	return "It is waiting" + why + " for the user to confirm: the change in this chat has a Review and confirm button that shows what will change, with Confirm and Cancel. " +
+		"Tell the user in one sentence that the change is waiting for them and that they can review and confirm it on the change in this chat."
 }
 
 // Resolve at call time: the connector service can start after the private gateway.
@@ -1064,12 +1628,32 @@ func (c connectorAuthority) AuthorizeConnector(ctx context.Context, scope studio
 }
 
 // credentialSource gives the tool calls of an add-on that declares credentials
-// the token and the allowed resource of the caller's own binding. It is the
-// owner's: the sealed tokens are on the owner only. The connector service can
-// start after the gateway, so it is resolved at call time.
+// the token and the allowed resource of the caller's own binding. It is wired
+// on the process that runs the add-ons, so the add-on's answer to a
+// credential, and the renewal it may need, are handled where the add-on runs;
+// a frontend only forwards the call. The sealed tokens themselves are in the
+// connector store, which every process with the database shares. The
+// connector service can start after the gateway, so it is resolved at call
+// time.
 type credentialSource struct{ a *Application }
 
 func (c credentialSource) Credential(ctx context.Context, actor contract.Actor, addonID, key string) (gateway.CredentialGrant, error) {
+	return c.grant(ctx, actor, addonID, func(user, bindingID string) (studio.CredentialGrant, error) {
+		return c.a.studioConnectors.CredentialFor(ctx, user, addonID, bindingID, key)
+	})
+}
+
+// DefaultCredential serves a call that left out an optional resource argument:
+// the one resource of the connection the call uses.
+func (c credentialSource) DefaultCredential(ctx context.Context, actor contract.Actor, addonID string) (gateway.CredentialGrant, error) {
+	return c.grant(ctx, actor, addonID, func(user, bindingID string) (studio.CredentialGrant, error) {
+		return c.a.studioConnectors.DefaultCredentialFor(ctx, user, addonID, bindingID)
+	})
+}
+
+var _ gateway.DefaultCredentialSource = credentialSource{}
+
+func (c credentialSource) grant(ctx context.Context, actor contract.Actor, addonID string, open func(user, bindingID string) (studio.CredentialGrant, error)) (gateway.CredentialGrant, error) {
 	if c.a.studioConnectors == nil {
 		return gateway.CredentialGrant{}, gateway.ErrUnavailable
 	}
@@ -1082,22 +1666,80 @@ func (c credentialSource) Credential(ctx context.Context, actor contract.Actor, 
 	if err != nil {
 		return gateway.CredentialGrant{}, err
 	}
-	grant, err := c.a.studioConnectors.CredentialFor(ctx, user, addonID, bindingID, key)
+	grant, err := open(user, bindingID)
+	return c.answer(addonID, grant, err)
+}
+
+// RenewCredential renews the OAuth token of a call that the add-on rejected
+// (gateway.CredentialRenewer). The binding is the one the rejected grant came
+// from: the host chose it for this call and no caller input names it.
+func (c credentialSource) RenewCredential(ctx context.Context, actor contract.Actor, addonID string, rejected gateway.CredentialGrant, final bool) (gateway.CredentialGrant, error) {
+	if c.a.studioConnectors == nil {
+		return gateway.CredentialGrant{}, gateway.ErrUnavailable
+	}
+	user := addonWorkspacePrincipal(c.a.authDB != nil)(actor)
+	if user == "" {
+		return gateway.CredentialGrant{}, &gateway.CredentialRefusal{Code: gateway.CodeNoCredential}
+	}
+	grant, err := c.a.studioConnectors.RenewCredential(ctx, user, addonID, rejected.BindingID, rejected.ResourceKey, rejected.Version, final)
+	return c.answer(addonID, grant, err)
+}
+
+// credentialRefusals maps an error of the credential store to the refusal code
+// the add-on runtime reports. The first match wins.
+var credentialRefusals = []struct {
+	errs []error
+	code string
+}{
+	{[]error{connectors.ErrNoConnection}, gateway.CodeSelectConnection},
+	{[]error{connectors.ErrNoCredential, studio.ErrTokenGuarded}, gateway.CodeNoCredential},
+	{[]error{studio.ErrOwnerReconnectNeeded}, gateway.CodeOwnerReconnectNeeded},
+	{[]error{studio.ErrReconnectNeeded}, gateway.CodeReconnectNeeded},
+}
+
+func (c credentialSource) answer(addonID string, grant studio.CredentialGrant, err error) (gateway.CredentialGrant, error) {
 	var notAllowed *connectors.NotAllowedError
+	var limited *contract.ErrRateLimited
+	for _, r := range credentialRefusals {
+		for _, target := range r.errs {
+			if errors.Is(err, target) {
+				return gateway.CredentialGrant{}, &gateway.CredentialRefusal{Code: r.code}
+			}
+		}
+	}
 	switch {
+	case errors.Is(err, connectors.ErrForbidden):
+		// The answer of an unknown add-on.
+		return gateway.CredentialGrant{}, gateway.ErrForbidden
 	case err == nil:
 		return gateway.CredentialGrant{Credential: grant.Secret, ResourceKey: grant.Resource.Key, ResourceID: grant.Resource.ID, WriteMode: grant.WriteMode,
-			BindingID: grant.BindingID, BindingName: grant.BindingName}, nil
-	case errors.Is(err, connectors.ErrNoConnection):
-		return gateway.CredentialGrant{}, &gateway.CredentialRefusal{Code: gateway.CodeSelectConnection}
-	case errors.Is(err, connectors.ErrNoCredential):
-		return gateway.CredentialGrant{}, &gateway.CredentialRefusal{Code: gateway.CodeNoCredential}
+			GrantedScopes: grant.Scopes, Version: grant.Version, BindingID: grant.BindingID, BindingName: grant.BindingName, Hold: sharedHold(grant.Hold)}, nil
 	case errors.As(err, &notAllowed):
 		return gateway.CredentialGrant{}, &gateway.CredentialRefusal{Code: gateway.CodeResourceNotAllowed, Allowed: notAllowed.Allowed}
+	case errors.As(err, &limited):
+		// The token endpoint asked to wait; the call is retried like an
+		// add-on's own 429.
+		return gateway.CredentialGrant{}, limited
 	}
 	// The cause may name a binding; it stays out of the error that travels.
 	xlog.Warn("addons: the credential of a binding could not be read", "addon", addonID)
 	return gateway.CredentialGrant{}, gateway.ErrUnavailable
+}
+
+// sharedHold turns the hold of a binding shared with the caller into the hold
+// of the gateway. A share that is gone gives the refusal of a binding the
+// person does not have, the answer of an unknown binding.
+func sharedHold(hold func(context.Context, func(context.Context) error) error) func(context.Context, func(context.Context) error) error {
+	if hold == nil {
+		return nil
+	}
+	return func(ctx context.Context, run func(context.Context) error) error {
+		err := hold(ctx, run)
+		if errors.Is(err, connectors.ErrNoCredential) {
+			return &gateway.CredentialRefusal{Code: gateway.CodeNoCredential}
+		}
+		return err
+	}
 }
 
 // connectionFor names the binding a credentialed call uses. The host never
@@ -1116,7 +1758,7 @@ func (c credentialSource) Credential(ctx context.Context, actor contract.Actor, 
 func (c credentialSource) connectionFor(ctx context.Context, user, addonID string) (string, error) {
 	override := gateway.ConnectionOverride(ctx)
 	if b, ok := hostops.BindingOf(ctx); ok && c.a.studioStore != nil {
-		rec, err := c.a.studioStore.GetChat(ctx, b.Principal, b.ChatID)
+		rec, err := c.a.effectiveChat(ctx, b.Principal, b.ChatID)
 		if err != nil || rec.Principal != b.Principal {
 			return "", &gateway.CredentialRefusal{Code: gateway.CodeSelectConnection}
 		}
@@ -1165,4 +1807,35 @@ func (a *Application) chatConnectionName(ctx context.Context, conversationID, bi
 		return ""
 	}
 	return a.studioConnectors.ConnectionName(ctx, b.Principal, bindingID)
+}
+
+// addonApprovalRelaxed says whether the person's own setting lets a tool of an
+// add-on run without a confirmation for this call. All of these must hold, and
+// any doubt is no:
+//
+//   - the call belongs to a chat the host bound to it (a call without a chat
+//     asks), and the chat is the actor's own;
+//   - the person chose "skip" for this tool and the chat qualifies: the
+//     person's own chat, or a messaging chat whose senders are all paired
+//     (see studio.Service.ApprovalRelaxed).
+func (a *Application) addonApprovalRelaxed(ctx context.Context, actor contract.Actor, addonID, tool string) bool {
+	b, ok := hostops.BindingOf(ctx)
+	if !ok || a.studioService == nil {
+		return false
+	}
+	user := addonWorkspacePrincipal(a.authDB != nil)(actor)
+	if user == "" || b.Principal != user {
+		return false
+	}
+	return a.studioService.ApprovalRelaxed(ctx, user, b.ChatID, addonID, tool)
+}
+
+// recordRelaxedRun adds a run without a confirmation to the recent decisions of
+// the connection that acted, next to the broker's own audit line.
+func (a *Application) recordRelaxedRun(ctx context.Context, run policy.RelaxedRun) {
+	b, ok := hostops.BindingOf(ctx)
+	if !ok || a.studioService == nil || run.ConnectionID == "" {
+		return
+	}
+	a.studioService.RecordRelaxedRun(run.ConnectionID, b.ChatID, run.Tool, run.Outcome)
 }

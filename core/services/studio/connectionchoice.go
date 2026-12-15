@@ -45,12 +45,16 @@ func (s *Service) checkConnections(ctx context.Context, user string, m connsets.
 		if s.connectors == nil {
 			return fmt.Errorf("%w: connections are off on this server", ErrBadConnection)
 		}
-		list, err := s.connectors.Connections(ctx, user, addon)
+		res, err := s.connectors.connectionsAll(ctx, user, addon)
 		if err != nil {
 			return err
 		}
+		// What could not be read is unavailable, not a bad choice.
+		if err := res.unreadable(ids); err != nil {
+			return err
+		}
 		for _, id := range ids {
-			if !slices.ContainsFunc(list, func(c Connection) bool { return c.ID == id }) {
+			if !res.listed(id) {
 				return ErrBadConnection
 			}
 		}
@@ -60,19 +64,22 @@ func (s *Service) checkConnections(ctx context.Context, user string, m connsets.
 
 // SetConnections sets the connections the chat may use for the tools of an
 // add-on that runs with a credential. An empty list clears the choice.
-// Choosing connections switches the add-on on for the chat. A chat whose agent
-// names a set for the add-on cannot change it: ErrConnectionByAgent. The chat
-// of another user is session.ErrNotFound.
+// Choosing connections switches the add-on on for the chat. A chat whose own
+// saved agent names a set for the add-on cannot change it:
+// ErrConnectionByAgent. The set of an agent another person shared names that
+// person's bindings and does not lock the chat. The chat of another user is
+// session.ErrNotFound.
 func (s *Service) SetConnections(ctx context.Context, user, conv, addonID string, bindingIDs []string) error {
 	if !addonIDShape.MatchString(addonID) {
 		return fmt.Errorf("%w: %q", ErrBadAddonID, addonID)
 	}
-	rec, err := s.d.Store.GetChat(ctx, principal(user), conv)
+	// The stored record: the off list is written back below.
+	rec, err := s.getChatRaw(ctx, principal(user), conv)
 	if err != nil {
 		return err
 	}
 	if rec.AgentID != "" {
-		if ag, err := s.Agent(ctx, user, rec.AgentID); err == nil && len(ag.Connections[addonID]) > 0 {
+		if ag, err := s.chatAgent(ctx, principal(user), rec.AgentID); err == nil && ag.Principal == principal(user) && len(ag.Connections[addonID]) > 0 {
 			return ErrConnectionByAgent
 		}
 	}

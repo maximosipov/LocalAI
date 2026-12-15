@@ -100,6 +100,30 @@ var _ = Describe("Control payload wire format", func() {
 			`{"success":true,"error":"e"}`),
 		Entry("ModelDeleteReply, zero value", workerctl.ModelDeleteReply{}, `{"success":false}`),
 
+		Entry("PromptCacheSyncRequest, every field set", workerctl.PromptCacheSyncRequest{
+			Settings: &workerctl.PromptCacheSettings{
+				Version: "v", Disabled: true, MaxSizeMiB: 1, TTLSeconds: 2, UserQuotaMiB: 3, MinTokens: 4,
+				Shared: true, LowFreeMiB: 5, CriticalFreeMiB: 6, AuthOn: true, Users: 7,
+			},
+			Purges: []workerctl.PromptCachePurge{{Seq: 1, All: true, AgeMs: 9}, {Seq: 2, Model16: "m"}, {Seq: 3, NSIDs: []string{"n"}}},
+		}, `{"settings":{"version":"v","disabled":true,"max_size_mib":1,"ttl_seconds":2,"user_quota_mib":3,"min_tokens":4,"shared":true,"low_free_mib":5,"critical_free_mib":6,"auth_on":true,"users":7},"purges":[{"seq":1,"all":true,"age_ms":9},{"seq":2,"model16":"m"},{"seq":3,"nsids":["n"]}]}`),
+		Entry("PromptCacheSyncRequest, zero value", workerctl.PromptCacheSyncRequest{}, `{}`),
+		Entry("PromptCacheSyncReply, every field set", workerctl.PromptCacheSyncReply{
+			Success: true, Error: "e", Incarnation: "i", SettingsVersion: "v", PurgedThrough: 3, Files: 1, Bytes: 2,
+		}, `{"success":true,"error":"e","incarnation":"i","settings_version":"v","purged_through":3,"files":1,"bytes":2}`),
+		Entry("PromptCacheSyncReply, zero value", workerctl.PromptCacheSyncReply{}, `{"success":false}`),
+		Entry("PromptCacheUsageRequest", workerctl.PromptCacheUsageRequest{}, `{}`),
+		Entry("PromptCacheUsageReply, every field set", workerctl.PromptCacheUsageReply{
+			Enabled: true, OffReason: "r", Usage: []byte(`{"bytes":1}`), Error: "e",
+		}, `{"enabled":true,"off_reason":"r","usage":{"bytes":1},"error":"e"}`),
+		Entry("PromptCacheUsageReply, zero value", workerctl.PromptCacheUsageReply{}, `{"enabled":false}`),
+		Entry("ReclaimStatusRequest, zero value", workerctl.ReclaimStatusRequest{}, `{}`),
+		Entry("ReclaimStatusRequest with an override", workerctl.ReclaimStatusRequest{Override: &workerctl.ReclaimOverride{Revision: 2, Models: &workerctl.ReclaimLimits{}}},
+			`{"override":{"revision":2,"models":{}}}`),
+		Entry("ReclaimStatusReply, zero value", workerctl.ReclaimStatusReply{}, `{"override_revision":0}`),
+		Entry("ReclaimRunRequest, zero value", workerctl.ReclaimRunRequest{}, `{"category":"","dry_run":false}`),
+		Entry("ReclaimRunReply, zero value", workerctl.ReclaimRunReply{}, `{"override_revision":0}`),
+
 		Entry("ModelsRunningRequest", workerctl.ModelsRunningRequest{}, `{}`),
 
 		Entry("ModelsRunningReply, every field set", workerctl.ModelsRunningReply{
@@ -150,4 +174,23 @@ var _ = Describe("Control payload wire format", func() {
 		Entry("FileReleaseReply, success", workerctl.FileReleaseReply{}, `{}`),
 		Entry("FileReleaseReply, error", workerctl.FileReleaseReply{Error: "e"}, `{"error":"e"}`),
 	)
+})
+
+var _ = Describe("Agent worker verbs", func() {
+	It("names two verbs that the backend worker does not serve", func() {
+		for _, v := range []string{workerctl.VerbMCPToolExecute, workerctl.VerbMCPDiscovery} {
+			Expect(workerctl.AllVerbs()).ToNot(ContainElement(v), v)
+		}
+	})
+
+	It("maps each verb onto its own path below the prefix", func() {
+		Expect(workerctl.PathOf(workerctl.VerbMCPToolExecute)).To(Equal("/v1/control/mcp/tools/execute"))
+		Expect(workerctl.PathOf(workerctl.VerbMCPDiscovery)).To(Equal("/v1/control/mcp/discovery"))
+	})
+
+	It("writes a progress line with no subject", func() {
+		raw, err := json.Marshal(workerctl.Envelope{Progress: json.RawMessage(`{"a":1}`)})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(raw)).To(Equal(`{"progress":{"a":1}}`))
+	})
 })

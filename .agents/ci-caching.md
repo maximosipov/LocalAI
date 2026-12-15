@@ -51,7 +51,7 @@ The C++ backend Dockerfiles (`Dockerfile.{llama-cpp,ik-llama-cpp,turboquant}`) c
 | `base-grpc-cuda-13-amd64` | the above + CUDA 13.0 toolkit (Ubuntu 22.04 base) |
 | `base-grpc-cuda-13-arm64` | the above + CUDA 13.0 sbsa toolkit (Ubuntu 24.04 base) |
 | `base-grpc-l4t-cuda-12-arm64` | JetPack r36.4.0 base (CUDA preinstalled, `SKIP_DRIVERS=true`) + gRPC |
-| `base-grpc-rocm-amd64` | rocm/dev-ubuntu-24.04:7.2.1 base + hipblas/hipblaslt/rocblas + gRPC |
+| `base-grpc-rocm-amd64` | rocm/dev-ubuntu-24.04:10.1.0-full base (ROCm 10.1, `amdrocm-blas-dev10.1`) + gRPC |
 | `base-grpc-vulkan-amd64` / `base-grpc-vulkan-arm64` | Ubuntu 24.04 + Vulkan SDK 1.4.335 + gRPC |
 | `base-grpc-intel-amd64` | intel/oneapi-basekit:2025.3.2 base + gRPC |
 
@@ -164,7 +164,7 @@ The volume is real: 13 gallery-only PRs merged that week with 10 open at once, a
 
 Version-pin bumps dominate PR volume: 48 `update/*` PRs in the week to 2026-07-30, from 16 pins, each a two-line diff. Most edit nothing but one `backend/*/<name>/Makefile`.
 
-Neither of those two workflows can observe such a change. `make build` is `go build ./cmd/local-ai`, GoReleaser builds the same plus `./cmd/launcher`, and the core image's final stage ships only `entrypoint.sh`, `healthcheck.sh` and that binary. The per-backend trees are copied into the builder but nothing in them reaches the output.
+Neither of those two workflows can observe such a change. `make build` is `go build ./cmd/local-ai`, GoReleaser builds the same, and the core image's final stage ships only `entrypoint.sh`, `healthcheck.sh` and that binary. The per-backend trees are copied into the builder but nothing in them reaches the output.
 
 What still triggers a full run, because none of it lives under those prefixes:
 
@@ -194,16 +194,23 @@ Two properties this relies on:
 - `paths-ignore` skips a run only when **every** changed file matches, so a PR touching the gallery *and* Go code still runs everything. That is what makes the exclusion safe rather than a hole.
 - `master` carries no branch protection and no rulesets, so a skipped workflow reports no status and nothing waits on it. If required status checks are ever introduced, these four entries must be excluded from the required set or PRs will hang on "Expected — Waiting for status to be reported".
 
-### `image.yml` on master push is gated too, by a job rather than a path filter
+### Root image admission and full-diff gate
 
 The same reasoning applies to master pushes, and the volume is larger there: on 2026-07-30, **12 of the 23 queued `image.yml` runs** were commits like "add 1 new model to gallery" or a docs fix, each rebuilding all 18 container images.
 
-`image.yml` now has a `changes` job that decides once whether the push can affect any image; the other 11 jobs carry `needs: changes` plus an `if:` on its output. Verified against the shipped `Dockerfile`: the final stage copies only `entrypoint.sh`, `healthcheck.sh` and the `local-ai` binary, there is no `go:embed` of `gallery/` or `docs/`, and the gallery is fetched at runtime from `https://index.localai.io/models` (a caching mirror of `gallery/index.yaml` on master, with `github:mudler/LocalAI/gallery/index.yaml@master` as the fallback mirror). A gallery-only commit therefore produces byte-identical images, and the gallery change reaches users over the network immediately whether or not an image is rebuilt.
+`image.yml` uses `push.paths-ignore` for direct browser specs, per-backend
+Python requirement lists and the Sandbox guest requirement list. A master
+push confined to those paths normally starts no workflow and cannot take the
+publish lock. Admitted runs keep the full local diff gate for gallery, docs,
+examples and Markdown. Eligible tags bypass path filtering and always build.
 
-Two properties to preserve if you touch it:
-
-- **It is a job gate, not `paths-ignore`.** `paths-ignore` on `push` also applies to tag pushes, and a tag created on an existing commit carries an empty commits list, which would silently skip the release image build. The gate short-circuits to "build" for `refs/tags/*`, and for any push whose base commit is missing, zero, or unresolvable.
-- **The merge jobs must name the gate explicitly.** They use `if: ${{ !cancelled() && ... }}`, and `!cancelled()` is true when a dependency is *skipped*, so without the extra condition they would run and try to merge manifest lists for images that were never built.
+GitHub evaluates at most 300 changed files for native path filters. If all
+300 are ignored, a mixed push can be missed; the local gate cannot recover a
+run that never started. Split large mechanical spec/pin updates from image
+changes. If a mixed master push is missed, a subsequent image-input push
+builds the whole current tree. Conversely, GitHub can admit a push without
+path filtering (diff timeout or over 1,000 commits); the local gate retains
+the original build behavior for those runs.
 
 ## The `DEPS_REFRESH` cache-buster (Python backends)
 
@@ -267,6 +274,19 @@ Making this actually work needs the cache to live outside the builder. The optio
 
 Until one of those lands, treat C++ backend builds as always-cold and spend the effort on not running them instead (path filtering, see above).
 
+## Apt mirror and the upstream fallback
+
+Hosted runners pick an apt mirror (`.github/actions/configure-apt-mirror`) and pass it to Docker as the `APT_MIRROR` / `APT_PORTS_MIRROR` build args. `.docker/apt-mirror.sh` rewrites the image's apt sources to it. A mirror can be down or partly synced (its index lists versions whose `.deb` files give `404 Not Found`), and the upstream archive has its own bad days, so the mirror is the first try and upstream is the fallback.
+
+In a Dockerfile or build script, call apt through the script, one `apt-get` call at a time:
+
+```sh
+sh /usr/local/sbin/apt-mirror apt-get update
+sh /usr/local/sbin/apt-mirror apt-get install -y --no-install-recommends git
+```
+
+If the call fails and the sources were rewritten, it prints one line naming the mirror, restores the upstream sources, runs `apt-get update` and runs the call once more. When the call works, or no mirror is set, it behaves exactly like plain `apt-get`. It adds no layer (the retry runs in the same `RUN`). Do not use it for apt calls that need a third-party repository only; a retry there cannot help. See the header of `.docker/apt-mirror.sh` for the details and the state it keeps.
+
 ## Composite actions
 
 Two composite actions handle runner-side prep:
@@ -291,7 +311,7 @@ concurrency:
 
 ### Test, lint and E2E workflows cancel superseded master runs
 
-`test.yml`, `lint.yml`, `build-test.yaml`, `test-extra.yml`, `tests-e2e.yml`, `tests-ui-e2e.yml`, `tests-aio.yml`, `tests-pii-ner-e2e.yml`, `realtime-conformance.yml` and `ci-tools-tests.yaml` use this instead:
+`test.yml`, `lint.yml`, `build-test.yaml`, `test-extra.yml`, `tests-e2e.yml`, `tests-e2e-distributed.yml`, `tests-e2e-p2p.yml`, `tests-ui-e2e.yml`, `tests-ui-unit.yml`, `tests-aio.yml`, `tests-pii-ner-e2e.yml`, `realtime-conformance.yml`, `ci-tools-tests.yaml`, `backend-library.yml`, `model-library.yml`, `decision-images.yml` and `sandbox-tests.yml` use this instead (some use a group prefix without `ci-` or without the repository suffix):
 
 ```yaml
 concurrency:
@@ -319,11 +339,13 @@ concurrency:
 - Tag pushes and `release` events group by SHA, and PRs by number, so they never join the master group.
 - The publish and promote jobs have their own job-level groups with `cancel-in-progress: false`, which stay as they are.
 
-### Image workflows are deliberately not cancelled
+### Image publish concurrency
 
-`image.yml` and `backend.yml` keep the per-SHA group. Both decide what to build from the diff of one push (`event.before` to `sha`): the `changes` job in `image.yml`, `scripts/changed-backends.js` in `backend.yml`. If a queued run were replaced by a newer one, the newer run would only see its own diff. A code commit followed by a gallery-only commit would then build nothing. Do not add a pending-replacement group to them until the diff base is the last commit that was actually built.
-
-`generate_intel_image.yaml` pushes one fixed tag, so its group is `intel-cache-<event>-<repo>` with `cancel-in-progress: false`: a running build finishes, and a newer pending run replaces an older pending one.
+Root image builds publish the whole matrix, so a newer **build** on master can
+supersede an older one. Keep the lock at workflow entry: independent `changes`
+jobs can finish out of order, so taking the lock after that job could let an
+older commit cancel a newer publish.
+Backend builds select a partial matrix from each push and keep per-SHA groups.
 
 ## Self-warming, no separate populator
 
@@ -452,8 +474,10 @@ These paths are under `docs/content/`. Gallery edits still run core gallery
 invariants. Host CSS does not trigger package publishing; the package workflow
 retains its original add-on inputs plus shared build and documentation inputs.
 Package pushes run on master, not every feature branch. Tags remain exempt
-from GitHub path filtering, and release events retain the original publishing
-jobs and failure dependencies. PR cancellation does not cancel master runs or
+from GitHub path filtering. A release event builds and publishes nothing: it
+can finalize an available catalog without polling. If publication comes first,
+the tag run finalizes after rendering its catalog. Only the current latest stable
+release can advance the stable aliases. PR cancellation does not cancel master runs or
 replace the per-channel publishing locks.
 
 **Maintenance rule:** when adding or moving source, generated inputs, fixtures,

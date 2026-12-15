@@ -5,7 +5,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/mudler/LocalAI/pkg/vram"
 	"github.com/mudler/LocalAI/pkg/xsysinfo"
 	"github.com/mudler/xlog"
 )
@@ -46,6 +49,9 @@ type GPU struct {
 	ComputeCapability string
 	// VRAM is total device memory in bytes (0 = unknown).
 	VRAM uint64
+	// UnifiedMemory is true when the GPU shares the system memory (GB10,
+	// Thor, Apple silicon, integrated GPUs) instead of having its own.
+	UnifiedMemory bool
 }
 
 // Physical batch (n_batch / n_ubatch) defaults.
@@ -53,10 +59,13 @@ const (
 	// DefaultPhysicalBatch is the conservative default when no hardware-specific
 	// tuning applies. core/backend.DefaultBatchSize references this (single source).
 	DefaultPhysicalBatch = 512
-	// BlackwellPhysicalBatch is the default on NVIDIA Blackwell consumer GPUs
-	// (sm_12x: sm_120 RTX 50-series, sm_121 GB10 / DGX Spark). A larger physical
-	// batch materially lifts MoE prefill there (per-expert GEMM tiles fill
-	// better); measured on a GB10 with Qwen3-30B-A3B to saturate around 2048.
+	// BlackwellPhysicalBatch is the default on the shared-memory NVIDIA
+	// Blackwell parts it was measured on: GB10 / DGX Spark (sm_121) and Thor
+	// (sm_110). A larger physical batch materially lifts MoE prefill there
+	// (per-expert GEMM tiles fill better); measured on a GB10 with
+	// Qwen3-30B-A3B to saturate around 2048. A discrete card (RTX 50, RTX PRO,
+	// sm_120) keeps DefaultPhysicalBatch: nobody measured it there, and the
+	// compute buffer it adds comes out of the card's own VRAM (issue #10485).
 	BlackwellPhysicalBatch = 2048
 )
 
@@ -66,6 +75,23 @@ const (
 func (g GPU) IsNVIDIABlackwell() bool {
 	maj, _ := parseComputeCapability(g.ComputeCapability)
 	return maj >= 12
+}
+
+// IsNVIDIAThor reports whether the GPU is a Jetson Thor (sm_110, compute
+// capability 11.x), an integrated Blackwell part with unified memory. On Thor
+// a physical batch of 2048 raised prompt processing of gpt-oss-20b (MoE) by
+// 23% over 512 and left a dense Qwen3-8B within +2%, as on GB10.
+func (g GPU) IsNVIDIAThor() bool {
+	maj, _ := parseComputeCapability(g.ComputeCapability)
+	return maj == 11
+}
+
+// raisesPhysicalBatch reports whether the GPU gets BlackwellPhysicalBatch:
+// only a Blackwell or Thor GPU that shares the system memory, as on the GB10
+// and the Thor where the batch was measured. LocalAI otherwise leaves the
+// batch to its conservative default.
+func (g GPU) raisesPhysicalBatch() bool {
+	return g.UnifiedMemory && (g.IsNVIDIABlackwell() || g.IsNVIDIAThor())
 }
 
 // Compute-buffer headroom guard for the raised physical batch.
@@ -85,8 +111,9 @@ const (
 	// (n_ubatch * n_ctx) cell. Derived from an observed allocation (ub2048 *
 	// ctx204800 ~= 4.5 GiB => ~11 B/cell) and rounded up to 16 for margin, since
 	// the real cost also grows with model width (heads / embedding dim) which we
-	// don't know at config time.
-	computeBufferBytesPerCell = 16
+	// don't know at config time. The VRAM estimate of the model editor uses the
+	// same figure, so it lives in pkg/vram.
+	computeBufferBytesPerCell = vram.ComputeBufferBytesPerCell
 	// blackwellBatchHeadroomDivisor caps the extra compute buffer from raising the
 	// physical batch at VRAM/divisor. /4 keeps the bulk of a device for weights +
 	// KV, which already dominate VRAM use.
@@ -98,7 +125,7 @@ const (
 // PhysicalBatchForContext when a model context and per-device VRAM are known
 // (the load paths) so the raised batch can't overflow a single device.
 func PhysicalBatch(g GPU) int {
-	if g.IsNVIDIABlackwell() {
+	if g.raisesPhysicalBatch() {
 		return BlackwellPhysicalBatch
 	}
 	return DefaultPhysicalBatch
@@ -114,7 +141,7 @@ func PhysicalBatch(g GPU) int {
 // VRAM 0 (unknown) stays conservative rather than risk a per-device OOM; the
 // GB10 / unified-memory path reports system RAM, so it still clears the guard.
 func PhysicalBatchForContext(g GPU, ctx int) int {
-	if !g.IsNVIDIABlackwell() {
+	if !g.raisesPhysicalBatch() {
 		return DefaultPhysicalBatch
 	}
 	if g.VRAM == 0 {
@@ -259,11 +286,13 @@ func ParallelSlotsForContext(g GPU, ctx int) int {
 // headroom for) concurrency at this context. Returns the possibly-extended
 // options. Shared by the single-host config path (ApplyHardwareDefaults) and
 // the distributed router (per selected node).
+//
+// On a known GPU without room for more slots it appends "parallel:1": the
+// llama.cpp backend's paged serving, on by default, raises an unset slot
+// count to 8, which would bring back the per-device OOM of issue #10485.
+// With no GPU (VRAM unknown, e.g. CPU) the backend default applies.
 func EnsureParallelOptionForContext(opts []string, gpu GPU, ctx int) []string {
-	if slots := ParallelSlotsForContext(gpu, ctx); slots > 1 && !hasParallelOption(opts) {
-		return append(opts, fmt.Sprintf("parallel:%d", slots))
-	}
-	return opts
+	return EnsureParallelOptionForModel(opts, gpu, ctx, 0)
 }
 
 // EnsureParallelOption is EnsureParallelOptionForContext with no known context
@@ -289,18 +318,89 @@ func HasParallelOption(opts []string) bool { return hasParallelOption(opts) }
 // reported info instead). It is a package var so tests can inject a
 // deterministic device — detection does a live nvidia-smi call.
 var localGPU = func() GPU {
-	vendor, _ := xsysinfo.DetectGPUVendor()
-	// Use the SMALLEST device's VRAM, not the summed total: the parallel-slot
-	// tier and the batch headroom guard both reason about what fits on a single
-	// card, and per-device compute buffers can't be split across GPUs. Summing
-	// two 16 GiB cards into "32 GiB" is what over-provisioned multi-GPU hosts
-	// into OOM (issue #10485).
-	vram, _ := xsysinfo.MinPerGPUVRAM()
+	vendor, vram := localGPUProbe.get()
 	return GPU{
 		Vendor:            vendor,
 		ComputeCapability: xsysinfo.NVIDIAComputeCapability(),
-		VRAM:              vram,
+		VRAM:              budgetedVRAM(vram),
+		UnifiedMemory:     localUnifiedMemory(),
 	}
+}
+
+// localUnifiedMemory reports whether this host's GPU shares the system memory
+// (xsysinfo.DetectHostMemory: a discrete GPU wins over an integrated one, as in
+// llama.cpp). Read once: it runs the vendor tools, and the devices do not
+// change while the process runs. A host it cannot read counts as discrete,
+// which keeps the conservative batch.
+var localUnifiedMemory = sync.OnceValue(func() bool {
+	return xsysinfo.DetectHostMemory().Kind == xsysinfo.MemoryKindUnified
+})
+
+// probeLocalGPU finds the GPU vendor and the physical VRAM of the smallest
+// device. Use the SMALLEST device's VRAM, not the summed total: the
+// parallel-slot tier and the batch headroom guard both reason about what fits
+// on a single card, and per-device compute buffers can't be split across GPUs.
+// Summing two 16 GiB cards into "32 GiB" is what over-provisioned multi-GPU
+// hosts into OOM (issue #10485).
+func probeLocalGPU() (string, uint64) {
+	vendor, _ := xsysinfo.DetectGPUVendor()
+	return vendor, xsysinfo.MinPerGPUTotalVRAM()
+}
+
+// localGPUProbeTTL is how long a GPU probe result is reused before it is
+// probed again. SetDefaults runs for every request, and a probe can run
+// nvidia-smi or another vendor tool and scan sysfs. The devices do not change
+// while the process runs; the result expires anyway so that a GPU whose
+// driver was not ready at the first probe is found later.
+const localGPUProbeTTL = 30 * time.Second
+
+var localGPUProbe = &gpuProbeCache{probe: probeLocalGPU, ttl: localGPUProbeTTL}
+
+type gpuProbeCache struct {
+	probe func() (vendor string, vram uint64)
+	ttl   time.Duration
+
+	mu         sync.Mutex
+	at         time.Time
+	vendor     string
+	vram       uint64
+	refreshing bool
+}
+
+// get returns the probed vendor and VRAM. Only the first call waits for the
+// probe. After that, an expired result is still returned and one goroutine
+// probes again in the background. A probe that runs nvidia-smi can take
+// 100 ms or more, and every request waits behind the one that holds the lock.
+// A refresh in the request path delays a burst of concurrent requests, or
+// splits it, so the backend gets them in separate batches.
+func (c *gpuProbeCache) get() (string, uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.at.IsZero() {
+		c.vendor, c.vram = c.probe()
+		c.at = time.Now()
+	} else if !c.refreshing && time.Since(c.at) >= c.ttl {
+		c.refreshing = true
+		go c.refresh()
+	}
+	return c.vendor, c.vram
+}
+
+func (c *gpuProbeCache) refresh() {
+	vendor, vram := c.probe()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.vendor, c.vram, c.at, c.refreshing = vendor, vram, time.Now(), false
+}
+
+// budgetedVRAM applies the process VRAM budget, which runtime settings can
+// change, to a physical VRAM figure, as xsysinfo.MinPerGPUVRAM does.
+func budgetedVRAM(v uint64) uint64 {
+	if v == 0 {
+		return 0
+	}
+	capped, _ := xsysinfo.DefaultVRAMBudget().Apply(v, v)
+	return capped
 }
 
 // LocalGPU exposes the locally-detected device descriptor to other packages
@@ -329,6 +429,7 @@ func ApplyHardwareDefaults(cfg *ModelConfig, gpu GPU) {
 	if cfg.Batch == 0 {
 		if PhysicalBatchForContext(gpu, ctx) == BlackwellPhysicalBatch {
 			cfg.Batch = BlackwellPhysicalBatch
+			cfg.batchFromHardware = true
 			xlog.Debug("[hardware_defaults] Blackwell GPU: defaulting physical batch",
 				"batch", cfg.Batch, "compute_cap", gpu.ComputeCapability, "context", ctx, "vram_gib", gpu.VRAM>>30)
 		}
@@ -346,12 +447,62 @@ func ApplyHardwareDefaults(cfg *ModelConfig, gpu GPU) {
 	// proto field every backend simply ignores, so it needs no such gate.
 	if UsesLlamaCppServingOptions(cfg.Backend) {
 		before := len(cfg.Options)
-		cfg.Options = EnsureParallelOptionForContext(cfg.Options, gpu, ctx)
+		cfg.Options = EnsureParallelOptionForModel(cfg.Options, gpu, ctx, cfg.recurrentState)
 		if len(cfg.Options) > before {
 			xlog.Debug("[hardware_defaults] defaulting parallel slots for concurrent serving",
 				"option", cfg.Options[len(cfg.Options)-1], "context", ctx, "vram_gib", gpu.VRAM>>30)
 		}
+		// A hybrid or recurrent model keeps up to n_ctx_checkpoints copies of its
+		// recurrent state per slot in host memory: bound them by a byte budget.
+		before = len(cfg.Options)
+		slots := slotsFromOptions(cfg.Options)
+		cfg.Options = EnsureCheckpointOption(cfg.Options, cfg.recurrentState, slots, hostRAM())
+		if len(cfg.Options) > before {
+			xlog.Info("[hardware_defaults] bounding context checkpoints of a model with a recurrent state",
+				"option", cfg.Options[len(cfg.Options)-1], "state_mib", cfg.recurrentState>>20, "slots", slots)
+		}
 	}
+}
+
+// hostRAM is the container-aware total system memory, 0 when unknown. A
+// package var so tests can set it.
+var hostRAM = func() uint64 {
+	info, err := xsysinfo.GetSystemRAMInfo()
+	if err != nil || info == nil {
+		return 0
+	}
+	return info.Total
+}
+
+// ParallelSlotsForModel is ParallelSlotsForContext with the recurrent state of
+// a hybrid or recurrent model counted too: each slot keeps one state on the
+// device, so the slot count halves until the compute headroom check of
+// largeContextForDevice holds with the states added.
+func ParallelSlotsForModel(g GPU, ctx int, state uint64) int {
+	slots := ParallelSlotsForContext(g, ctx)
+	if g.VRAM == 0 || state == 0 {
+		return slots
+	}
+	if ctx <= 0 {
+		ctx = DefaultContextSize
+	}
+	extra := uint64(ctx) * uint64(BlackwellPhysicalBatch-DefaultPhysicalBatch) * computeBufferBytesPerCell
+	for slots > 1 && extra+uint64(slots)*state > g.VRAM/blackwellBatchHeadroomDivisor {
+		slots /= 2
+	}
+	return slots
+}
+
+// EnsureParallelOptionForModel is EnsureParallelOptionForContext for a model
+// whose per-slot recurrent state is known (0 for a model without one).
+func EnsureParallelOptionForModel(opts []string, gpu GPU, ctx int, state uint64) []string {
+	if hasParallelOption(opts) {
+		return opts
+	}
+	if slots := ParallelSlotsForModel(gpu, ctx, state); slots > 1 || gpu.VRAM > 0 {
+		return append(opts, fmt.Sprintf("parallel:%d", slots))
+	}
+	return opts
 }
 
 // parseComputeCapability splits a "major.minor" string into integer parts.

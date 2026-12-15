@@ -209,7 +209,7 @@ var _ = Describe("revision-bound load publication", func() {
 	It("hashes each replica's post-default effective options on heterogeneous nodes", func() {
 		const modelName = "heterogeneous-options"
 		Expect(db.Model(&BackendNode{}).Where("id = ?", node.ID).Updates(map[string]any{
-			"gpu_vendor": "NVIDIA", "gpu_compute_capability": "12.0", "max_replicas_per_model": 1,
+			"gpu_vendor": "NVIDIA", "gpu_compute_capability": "12.1", "unified_memory": true, "max_replicas_per_model": 1,
 		}).Error).To(Succeed())
 		secondNode := &BackendNode{
 			Name: "hopper-worker", NodeType: NodeTypeBackend, Address: "10.0.0.2:50051",
@@ -219,7 +219,7 @@ var _ = Describe("revision-bound load publication", func() {
 		Expect(registry.Register(ctx, secondNode, true)).To(Succeed())
 		router := NewSmartRouter(registry, SmartRouterOptions{Unloader: unloader, ClientFactory: &stubClientFactory{client: backend}})
 
-		first, err := router.Route(ctx, modelName, "models/heterogeneous.gguf", "llama-cpp", "rev-one", &pb.ModelOptions{ContextSize: 8192, NBatch: 512}, false)
+		first, err := router.Route(ctx, modelName, "models/heterogeneous.gguf", "llama-cpp", "rev-one", &pb.ModelOptions{ContextSize: 8192, NBatch: 512, BatchManaged: true}, false)
 		Expect(err).NotTo(HaveOccurred())
 		first.Release()
 		_, err = router.ScheduleAndLoadModel(ctx, modelName, nil)

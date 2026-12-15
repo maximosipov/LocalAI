@@ -57,6 +57,7 @@ func ModelTTS(
 	appConfig *config.ApplicationConfig,
 	modelConfig config.ModelConfig,
 ) (string, *proto.Result, error) {
+	defer hideOutputFor(ctx, loader, modelConfig)()
 	// model.WithContext(ctx) overrides the app-context default set in
 	// ModelOptions so distributed routing decisions reach the request's
 	// X-LocalAI-Node holder via distributedhdr.Stamp.
@@ -106,7 +107,7 @@ func ModelTTS(
 	if appConfig.EnableTracing {
 		trace.InitBackendTracingIfEnabled(appConfig.TracingMaxItems, appConfig.TracingMaxBodyBytes)
 		startTime = time.Now()
-		traceID = trace.BeginBackendTrace(trace.BackendTrace{Timestamp: startTime, Type: trace.BackendTraceTTS, ModelName: modelConfig.Name, Backend: modelConfig.Backend, Summary: trace.TruncateString(text, 200)})
+		traceID = trace.BeginBackendTraceFor(ctx, trace.BackendTrace{Timestamp: startTime, Type: trace.BackendTraceTTS, ModelName: modelConfig.Name, Backend: modelConfig.Backend, Summary: trace.TruncateString(text, 200)})
 	}
 	defer trace.CancelBackendTrace(traceID)
 
@@ -132,7 +133,7 @@ func ModelTTS(
 				maps.Copy(data, snippet)
 			}
 		}
-		trace.RecordBackendTrace(trace.BackendTrace{
+		trace.RecordBackendTraceFor(ctx, trace.BackendTrace{
 			ID:        traceID,
 			Timestamp: startTime,
 			Duration:  time.Since(startTime),
@@ -146,11 +147,16 @@ func ModelTTS(
 	}
 
 	if err != nil {
+		// No caller gets the path of a failed synthesis, so nothing else
+		// would ever remove what the backend or the distributed fetch left
+		// there, often an empty file.
+		removeFailedOutput(filePath)
 		return "", nil, err
 	}
 
 	// return RPC error if any
 	if !res.Success {
+		removeFailedOutput(filePath)
 		return "", nil, fmt.Errorf("error during TTS: %s", res.Message)
 	}
 
@@ -169,6 +175,7 @@ func ModelTTSStream(
 	modelConfig config.ModelConfig,
 	audioCallback func([]byte) error,
 ) error {
+	defer hideOutputFor(ctx, loader, modelConfig)()
 	opts := ModelOptions(modelConfig, appConfig, model.WithContext(ctx))
 	ttsModel, err := loader.Load(opts...)
 	if err != nil {
@@ -207,7 +214,7 @@ func ModelTTSStream(
 	if appConfig.EnableTracing {
 		trace.InitBackendTracingIfEnabled(appConfig.TracingMaxItems, appConfig.TracingMaxBodyBytes)
 		startTime = time.Now()
-		traceID = trace.BeginBackendTrace(trace.BackendTrace{Timestamp: startTime, Type: trace.BackendTraceTTS, ModelName: modelConfig.Name, Backend: modelConfig.Backend, Summary: trace.TruncateString(text, 200)})
+		traceID = trace.BeginBackendTraceFor(ctx, trace.BackendTrace{Timestamp: startTime, Type: trace.BackendTraceTTS, ModelName: modelConfig.Name, Backend: modelConfig.Backend, Summary: trace.TruncateString(text, 200)})
 	}
 	defer trace.CancelBackendTrace(traceID)
 
@@ -308,7 +315,7 @@ func ModelTTSStream(
 				maps.Copy(data, snippet)
 			}
 		}
-		trace.RecordBackendTrace(trace.BackendTrace{
+		trace.RecordBackendTraceFor(ctx, trace.BackendTrace{
 			ID:        traceID,
 			Timestamp: startTime,
 			Duration:  time.Since(startTime),
@@ -325,4 +332,10 @@ func ModelTTSStream(
 		return callbackErr
 	}
 	return err
+}
+
+// removeFailedOutput removes the output file of a failed generation. Most of
+// the time the backend never wrote it, so a failure to remove it is ignored.
+func removeFailedOutput(path string) {
+	_ = os.Remove(path)
 }

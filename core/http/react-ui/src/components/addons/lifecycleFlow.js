@@ -3,6 +3,15 @@
 // Never submits a second operation for the same action.
 import { AddonsError, isFinalPhase } from '../../utils/addonsApi.js'
 
+import { PUBLISHER_REFUSALS } from './errors.js'
+
+function finalResult(status) {
+  const phase = status?.phase || 'completed'
+  const result = { outcome: phase === 'failed' ? 'failed' : 'completed', phase }
+  if (phase === 'failed' && PUBLISHER_REFUSALS.has(status.failureCode)) result.error = { type: status.failureCode }
+  return result
+}
+
 const DEFAULT_WAITS = [500, 1000, 2000, 4000, 8000]
 
 const defaultSleep = (ms, signal) => new Promise((resolve, reject) => {
@@ -44,11 +53,12 @@ export async function settleOperation(api, { operationId, addonId, signal, waits
       const status = await api.operationStatus(operationId, addonId, signal)
       last = status.phase
       down = 0
-      if (isFinalPhase(status.phase)) return { outcome: status.phase, phase: status.phase }
+      if (isFinalPhase(status.phase)) return finalResult(status)
     } catch (e) {
       if (e && e.name === 'AbortError') throw e
-      // A denial is final; anything else is a lost read and is tried again.
-      if (e instanceof AddonsError && (e.kind === 'denied' || e.kind === 'auth')) throw e
+      // A denial is final, and so is an operation the owner does not know;
+      // anything else is a lost read and is tried again.
+      if (e instanceof AddonsError && (e.kind === 'denied' || e.kind === 'auth' || e.kind === 'operation_not_found')) throw e
       down = isUnavailable(e) ? down + 1 : 0
     }
     if (i < waits.length) {
@@ -70,7 +80,7 @@ export async function runLifecycle(api, { operationId, addonId, submit, signal, 
     if (status && status.phase && !isFinalPhase(status.phase)) {
       return settleOperation(api, { operationId, addonId, signal, waits, sleep, onWait })
     }
-    return { outcome: status && status.phase === 'failed' ? 'failed' : 'completed', phase: status?.phase || 'completed' }
+    return finalResult(status)
   } catch (e) {
     if (e instanceof AddonsError && e.kind === 'unknown_outcome') {
       return settleOperation(api, { operationId: e.operationId || operationId, addonId, signal, waits, sleep, onWait })

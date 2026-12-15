@@ -9,6 +9,8 @@ import { StatusMark, formatWhen } from '../components/agents/AgentBits'
 import ChatDeleteConfirm from '../components/ChatDeleteConfirm'
 // eslint-disable-next-line no-unused-vars
 import LoadingSpinner from '../components/LoadingSpinner'
+// eslint-disable-next-line no-unused-vars
+import { Button } from '../components/ui'
 import './agents.css'
 import './agent-jobs.css'
 
@@ -21,7 +23,7 @@ export default function ChatsAdmin() {
   const { addToast } = useOutletContext()
   const { t } = useTranslation('agents')
   const { features, featuresLoaded } = useHubAuth()
-  const [data, setData] = useState({ agents: [], triggers: [], connectors: [] })
+  const [data, setData] = useState({ agents: [], triggers: [], workflows: [], connectors: [] })
   const [loading, setLoading] = useState(true)
   const [runs, setRuns] = useState({}) // trigger id -> runs
   const [toDelete, setToDelete] = useState(null) // { kind, item }
@@ -30,12 +32,13 @@ export default function ChatsAdmin() {
   const load = useCallback(async () => {
     if (!featuresLoaded) return
     const read = (want, call, key) => (want ? call().then(r => r[key] || []).catch(err => { addToast(t('admin.loadFailed', { message: err.message }), 'error'); return [] }) : Promise.resolve([]))
-    const [agents, triggers, connectors] = await Promise.all([
+    const [agents, triggers, workflows, connectors] = await Promise.all([
       read(on('agents'), chatAdminApi.agents, 'agents'),
       read(on('triggers'), chatAdminApi.triggers, 'triggers'),
+      read(on('triggers'), chatAdminApi.workflows, 'workflows'),
       read(on('connectors'), chatAdminApi.connectors, 'connectors'),
     ])
-    setData({ agents, triggers, connectors })
+    setData({ agents, triggers, workflows, connectors })
     setLoading(false)
   // features is read through on(); it changes only when featuresLoaded does.
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -51,10 +54,10 @@ export default function ChatsAdmin() {
       addToast(t('admin.actionFailed', { message: err.message }), 'error')
     }
   }
-  const showRuns = async (id) => {
+  const showRuns = async (id, read = chatAdminApi.triggerRuns) => {
     if (runs[id]) { setRuns(r => ({ ...r, [id]: undefined })); return }
     try {
-      const res = await chatAdminApi.triggerRuns(id)
+      const res = await read(id)
       setRuns(r => ({ ...r, [id]: res.runs || [] }))
     } catch (err) {
       addToast(t('admin.loadFailed', { message: err.message }), 'error')
@@ -62,7 +65,7 @@ export default function ChatsAdmin() {
   }
   const remove = ({ kind, item }) => {
     setToDelete(null)
-    const call = kind === 'agent' ? chatAdminApi.deleteAgent : kind === 'trigger' ? chatAdminApi.deleteTrigger : chatAdminApi.deleteConnector
+    const call = { agent: chatAdminApi.deleteAgent, trigger: chatAdminApi.deleteTrigger, workflow: chatAdminApi.deleteWorkflow, connector: chatAdminApi.deleteConnector }[kind]
     act(() => call(item.id), t('admin.deleted', { name: item.name }))
   }
 
@@ -75,16 +78,16 @@ export default function ChatsAdmin() {
     </div>
   )
 
-  if (loading) return <div className="page page--wide loading-center"><LoadingSpinner size="lg" /></div>
+  if (loading) return <div className="page loading-center"><LoadingSpinner size="lg" /></div>
 
   return (
-    <div className="page page--wide ag-page aj-page" data-testid="chats-admin-page">
+    <div className="page ag-page aj-page" data-testid="chats-admin-page">
       <header className="aj-head"><h1 className="aj-title">{t('admin.title')}</h1></header>
       <p className="aj-sum">{t('admin.lede')}</p>
 
       {on('agents') && (
         <section className="aj-sec" data-testid="admin-agents">
-          <h2 className="ag-eyebrow" id="adm-agents">{t('admin.agents', { count: data.agents.length })}</h2>
+          <h2 className="ag-label" id="adm-agents">{t('admin.agents', { count: data.agents.length })}</h2>
           {data.agents.length === 0 ? <p className="ag-note">{t('admin.noneAgents')}</p> : table('adm-agents', [t('admin.owner'), t('admin.name'), t('admin.model'), ''], data.agents.map(a => (
             <tr key={a.id} data-testid="admin-agent-row">
               <td className="aj-mono">{a.owner}</td>
@@ -98,7 +101,7 @@ export default function ChatsAdmin() {
 
       {on('triggers') && (
         <section className="aj-sec" data-testid="admin-triggers">
-          <h2 className="ag-eyebrow" id="adm-triggers">{t('admin.triggers', { count: data.triggers.length })}</h2>
+          <h2 className="ag-label" id="adm-triggers">{t('admin.triggers', { count: data.triggers.length })}</h2>
           {data.triggers.length === 0 ? <p className="ag-note">{t('admin.noneTriggers')}</p> : table('adm-triggers', [t('admin.owner'), t('admin.name'), t('admin.state'), ''], data.triggers.flatMap(tr => [
             <tr key={tr.id} data-testid="admin-trigger-row">
               <td className="aj-mono">{tr.owner}</td>
@@ -129,9 +132,42 @@ export default function ChatsAdmin() {
         </section>
       )}
 
+      {on('triggers') && (
+        <section className="aj-sec" data-testid="admin-workflows">
+          <h2 className="ag-label" id="adm-workflows">{t('admin.workflows', { count: data.workflows.length })}</h2>
+          {data.workflows.length === 0 ? <p className="ag-note">{t('admin.noneWorkflows')}</p> : table('adm-workflows', [t('admin.owner'), t('admin.name'), t('admin.state'), ''], data.workflows.flatMap(w => [
+            <tr key={w.id} data-testid="admin-workflow-row">
+              <td className="aj-mono">{w.owner}</td>
+              <td><span className="aj-name">{w.name}</span><span className="aj-sub"><span className="aj-sub__text">{t('admin.steps', { count: w.steps.length })}</span></span></td>
+              <td><StatusMark status={w.enabled ? 'ready' : 'stopped'} label={w.enabled ? t('admin.on') : t('admin.off')} /></td>
+              <td className="dk-table-actions">
+                <span className="aj-acts">
+                  <Button variant="ghost" size="sm" aria-expanded={!!runs[w.id]} onClick={() => showRuns(w.id, chatAdminApi.workflowRuns)}>{t('admin.runs')}</Button>
+                  {w.enabled && <Button size="sm" onClick={() => act(() => chatAdminApi.disableWorkflow(w.id), t('admin.disabled', { name: w.name }))}>{t('admin.disable')}</Button>}
+                  <Button variant="ghost" size="sm" onClick={() => setToDelete({ kind: 'workflow', item: w })}>{t('admin.delete')}</Button>
+                </span>
+              </td>
+            </tr>,
+            runs[w.id] && (
+              <tr key={`${w.id}-runs`} className="dk-table-detail">
+                <td colSpan={4}>
+                  <div className="dk-table-detail-body">
+                    {runs[w.id].length === 0 ? <p className="ag-note">{t('admin.noRuns')}</p> : (
+                      <ul className="aj-steps" data-testid="admin-workflow-runs">
+                        {runs[w.id].map(r => <li key={r.id}>{formatWhen(r.started || r.created)} · {r.status}</li>)}
+                      </ul>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ),
+          ]))}
+        </section>
+      )}
+
       {on('connectors') && (
         <section className="aj-sec" data-testid="admin-connectors">
-          <h2 className="ag-eyebrow" id="adm-connectors">{t('admin.connectors', { count: data.connectors.length })}</h2>
+          <h2 className="ag-label" id="adm-connectors">{t('admin.connectors', { count: data.connectors.length })}</h2>
           {data.connectors.length === 0 ? <p className="ag-note">{t('admin.noneConnectors')}</p> : table('adm-connectors', [t('admin.owner'), t('admin.name'), t('admin.state'), ''], data.connectors.map(c => (
             <tr key={c.id} data-testid="admin-connector-row">
               <td className="aj-mono">{c.owner}</td>

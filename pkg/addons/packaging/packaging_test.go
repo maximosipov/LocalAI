@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"gopkg.in/yaml.v3"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -124,7 +127,35 @@ var _ = Describe("package layout", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rec.Publishable).To(BeFalse())
 		_, err = p.build("windows/amd64", "1.2.3", exe("x"))
-		Expect(err).To(HaveOccurred())
+		Expect(err).To(MatchError(ContainSubstring("not enabled")))
+		_, err = p.build("windows/arm64", "1.2.3", exe("x"), "--local-check")
+		Expect(err).To(MatchError(ContainSubstring("is not os/arch")))
+	})
+
+	It("names the executable of a Windows package with .exe", func() {
+		p := newProject(map[string][]string{amd: nil, "windows/amd64": nil})
+		dir := p.mustBuild("windows/amd64", "1.2.3", "windows bin")
+		Expect(p.verify(dir, "windows/amd64", "1.2.3")).To(Succeed())
+		dest := filepath.Join(GinkgoT().TempDir(), "out")
+		_, err := run("extract", "--config", p.config, "--layout", dir, "--platform", "windows/amd64", "--version", "1.2.3", "--dest", dest)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(filepath.Join(dest, "tables.exe")).To(BeARegularFile())
+		Expect(filepath.Join(dest, "tables")).NotTo(BeAnExistingFile())
+		b, err := os.ReadFile(filepath.Join(dest, "manifest.json"))
+		Expect(err).NotTo(HaveOccurred())
+		var m struct {
+			Executable, OS, Arch string
+		}
+		Expect(json.Unmarshal(b, &m)).To(Succeed())
+		Expect(m.Executable).To(Equal("tables.exe"))
+		Expect(m.OS).To(Equal("windows"))
+		Expect(m.Arch).To(Equal("amd64"))
+		// The other platforms keep the plain name.
+		linux := p.mustBuild(amd, "1.2.3", "linux bin")
+		dest = filepath.Join(GinkgoT().TempDir(), "out")
+		_, err = run("extract", "--config", p.config, "--layout", linux, "--platform", amd, "--version", "1.2.3", "--dest", dest)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(filepath.Join(dest, "tables")).To(BeARegularFile())
 	})
 
 	It("refuses an invalid version, an existing layout and an empty executable", func() {
@@ -310,6 +341,12 @@ var _ = Describe("package rules", func() {
 		rewrite(dir, s, nil)
 		expectCode(p.verify(dir, amd, "1.2.3"), "E_UI")
 	})
+	It("rejects a glyph that is not an image of its type", func() {
+		s := readSpec(dir)
+		find(s, "ui").get("ui/glyph.png").data = []byte("not a png")
+		rewrite(dir, s, nil)
+		expectCode(p.verify(dir, amd, "1.2.3"), "E_UI")
+	})
 	It("rejects an invalid platform layout marker or index", func() {
 		Expect(os.WriteFile(filepath.Join(dir, "oci-layout"), []byte(`{"imageLayoutVersion":"2.0.0"}`), 0o644)).To(Succeed())
 		expectCode(p.verify(dir, amd, "1.2.3"), "E_LAYOUT")
@@ -348,13 +385,17 @@ var _ = Describe("platform matrix", func() {
 			head + "  - platform: linux/amd64\n    enabled: true\n",
 			head + "  - platform: linux/amd64\n    enabled: true\n    runner: r\n",
 			head + "  - platform: linux/amd64\n    enabled: false\n  - platform: linux/amd64\n    enabled: false\n",
-			head + "  - platform: windows/amd64\n    enabled: false\n",
+			head + "  - platform: windows/arm64\n    enabled: false\n",
 			head + "  - platform: linux/amd64\n    enabled: false\n    registry: quay.io/x\n",
 			head + "  - platform: linux/amd64\n    enabled: false\n    runtime: [../escape]\n",
 		} {
 			_, err := run("matrix", "--config", write(body))
 			Expect(err).To(HaveOccurred(), body)
 		}
+	})
+	It("refuses a runtime file named as the executable of a Windows package", func() {
+		_, err := run("matrix", "--config", write(head+"  - platform: windows/amd64\n    enabled: false\n    runtime: [tables.exe]\n"))
+		Expect(err).To(MatchError(ContainSubstring("invalid runtime file")))
 	})
 	It("prints the enabled platforms with their native runners", func() {
 		out, err := run("matrix", "--config", write(head+"  - platform: linux/arm64\n    enabled: true\n    runner: r2\n    native_check: executable-start\n  - platform: linux/amd64\n    enabled: true\n    runner: r1\n    native_check: executable-start\n  - platform: darwin/arm64\n    enabled: false\n"))
@@ -869,6 +910,80 @@ var _ = Describe("alias promotion", func() {
 })
 
 var _ = Describe("catalog template", func() {
+	expectManifestTools := func(e catalogRelease) {
+		GinkgoHelper()
+		m, _ := readManifest(e.ID)
+		tools := m.Capabilities.Tools
+		Expect(e.ToolCount).To(Equal(len(tools)), e.ID)
+		Expect(e.Tools).To(HaveExactElements(tools[:min(len(tools), MaxEntryTools)]), e.ID)
+		for _, admin := range m.Capabilities.AdminTools {
+			Expect(e.Tools).NotTo(ContainElement(admin), e.ID)
+		}
+	}
+
+	It("pins the digests that the registry holds, not the ones of a rebuilt layout", func() {
+		reg := newRegistry()
+		p := newProject(both)
+		repoName := reg.repo("addons/tables")
+		render := func(layout string, extra ...string) ([]catalogRelease, error) {
+			out := filepath.Join(GinkgoT().TempDir(), "catalog.yaml")
+			args := append([]string{"catalog", "--config", p.config, "--template", "../../../gallery/addons/tables.yaml.tmpl", "--merged", layout, "--repository", repoName, "--tag", "1.2.3", "--channel", "latest", "--owner-repo", "example/localai", "--signer-ref", "refs/tags/v1.2.3", "--out", out}, extra...)
+			if _, err := run(args...); err != nil {
+				return nil, err
+			}
+			b, err := os.ReadFile(out)
+			Expect(err).NotTo(HaveOccurred())
+			return readCatalogIndex(b)
+		}
+		digests := func(entries []catalogRelease) map[string]string {
+			out := map[string]string{}
+			for _, e := range entries {
+				out[e.OS+"/"+e.Arch] = e.Digest
+			}
+			return out
+		}
+		a := p.merged("1.2.3", rev, nil)
+		// Nothing is published yet: there is nothing to pin.
+		_, err := render(a, "--pin-registry")
+		Expect(err).To(HaveOccurred())
+
+		_, err = run("publish", "--config", p.config, "--layout", a, "--repository", repoName, "--tag", "1.2.3")
+		Expect(err).NotTo(HaveOccurred())
+		pushed, err := render(a)
+		Expect(err).NotTo(HaveOccurred())
+
+		// A rebuild of the same version and commit adopts the published index,
+		// so the catalog must pin that index, not the rebuilt layout.
+		rebuilt := p.merged("1.2.3", rev, map[string]string{amd: "rebuilt bytes"})
+		_, err = run("publish", "--config", p.config, "--layout", rebuilt, "--repository", repoName, "--tag", "1.2.3", "--adopt-existing")
+		Expect(err).NotTo(HaveOccurred())
+		local, err := render(rebuilt)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(digests(local)[amd]).NotTo(Equal(digests(pushed)[amd]))
+		pinned, err := render(rebuilt, "--pin-registry")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(digests(pinned)).To(Equal(digests(pushed)))
+
+		// A registry that drops reads for a while is tried again; the
+		// transport retries too, so fail more reads than it alone would.
+		previous := registryRetryDelay
+		registryRetryDelay = 10 * time.Millisecond
+		DeferCleanup(func() { registryRetryDelay = previous })
+		reg.mu.Lock()
+		reg.failReads, reg.manifestReads = 4, 0
+		reg.mu.Unlock()
+		pinned, err = render(rebuilt, "--pin-registry")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(digests(pinned)).To(Equal(digests(pushed)))
+		reg.mu.Lock()
+		Expect(reg.manifestReads).To(BeNumerically(">=", 5))
+		reg.mu.Unlock()
+
+		// The published index of another commit is never pinned.
+		other := p.merged("1.2.3", "fedcba9876543210fedcba9876543210fedcba98", nil)
+		_, err = render(other, "--pin-registry")
+		Expect(err).To(MatchError(ContainSubstring("not built from the same add-on, version and commit")))
+	})
 	It("renders digest-pinned entries with an explicit add-on signer identity", func() {
 		reg := newRegistry()
 		p := newProject(both)
@@ -954,7 +1069,7 @@ var _ = Describe("catalog template", func() {
 		Expect(err).To(MatchError(ContainSubstring("development channel only")))
 	})
 	It("renders an entry for every first-party add-on from its own template", func() {
-		for _, id := range []string{"tables", "voice", "face", "fine-tuning", "quantization", "studio", "talk", "telegram", "slack", "github", "office", "sandbox", "web", "memory"} {
+		for _, id := range []string{"tables", "voice", "face", "fine-tuning", "quantization", "studio", "talk", "telegram", "slack", "discord", "github", "gdrive", "gmail", "home-assistant", "jellyfin", "calendar", "contacts", "mail", "office", "pikvm", "pirateface-search", "ollama-search", "sandbox", "ssh", "kubernetes", "web"} {
 			p := newProjectFor(id, both)
 			m := p.merged("1.2.3", rev, nil)
 			repoName := newRegistry().repo("addons")
@@ -977,8 +1092,7 @@ var _ = Describe("catalog template", func() {
 		}
 	})
 	It("reports the chat tools of the manifest on each entry and not the admin tools", func() {
-		counts := map[string]int{"tables": 16, "fine-tuning": 8, "quantization": 6, "voice": 0, "office": 11, "sandbox": 5, "web": 5, "memory": 0}
-		for id, want := range counts {
+		for _, id := range []string{"tables", "fine-tuning", "quantization", "voice", "office", "sandbox", "web"} {
 			p := newProjectFor(id, both)
 			m := p.merged("1.2.3", rev, nil)
 			out := filepath.Join(GinkgoT().TempDir(), "catalog.yaml")
@@ -990,10 +1104,10 @@ var _ = Describe("catalog template", func() {
 			Expect(err).NotTo(HaveOccurred(), id)
 			Expect(entries).To(HaveLen(2), id)
 			for _, e := range entries {
-				Expect(e.ToolCount).To(Equal(want), id)
-				Expect(e.Tools).To(HaveLen(want), id)
+				Expect(e.ID).To(Equal(id))
+				expectManifestTools(e)
 			}
-			if want == 0 {
+			if entries[0].ToolCount == 0 {
 				Expect(string(b)).NotTo(ContainSubstring("toolCount"))
 			}
 			if id == "sandbox" {
@@ -1036,22 +1150,23 @@ var _ = Describe("catalog template", func() {
 		Expect(string(stripped)).NotTo(ContainSubstring("toolCount"))
 		index := filepath.Join(GinkgoT().TempDir(), "index.yaml")
 		Expect(os.WriteFile(index, stripped, 0o600)).To(Succeed())
-		_, err = run("catalog-tools", "--index", index, "--addons", "../../../addons")
+		_, err = run("catalog-tools", "--index", index, "--addons", "../../../addons", hostOpsFlag)
 		Expect(err).NotTo(HaveOccurred())
 		again, err := os.ReadFile(index)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(again)).To(Equal(string(raw)), "the committed index is what the generator writes")
-		_, err = run("catalog-tools", "--index", index, "--addons", "../../../addons")
+		_, err = run("catalog-tools", "--index", index, "--addons", "../../../addons", hostOpsFlag)
 		Expect(err).NotTo(HaveOccurred())
 		twice, _ := os.ReadFile(index)
 		Expect(string(twice)).To(Equal(string(again)))
 		entries, err := readCatalogIndex(again)
 		Expect(err).NotTo(HaveOccurred())
-		got := map[string]int{}
+		seen := map[string]bool{}
 		for _, e := range entries {
-			got[e.ID] = e.ToolCount
+			expectManifestTools(e)
+			seen[e.ID] = true
 		}
-		Expect(got).To(Equal(map[string]int{"tables": 16, "fine-tuning": 8, "quantization": 6, "voice": 0, "face": 0, "studio": 0, "talk": 0, "telegram": 0, "slack": 0, "github": 14, "office": 11, "sandbox": 5, "web": 5, "memory": 0}))
+		Expect(slices.Collect(maps.Keys(seen))).To(ConsistOf(firstPartyAddons))
 	})
 	It("refuses missing inputs, backend repositories, bad channels and unknown placeholders", func() {
 		reg := newRegistry()
@@ -1157,21 +1272,22 @@ var _ = Describe("workflow policy", func() {
 		anchor := "    name: validate package rules\n"
 		expect(mutate(anchor, anchor+"    continue-on-error: true\n"), "P_VALIDATE_GATE")
 		expect(mutate(anchor, anchor+"    continue-on-error: ${{ github.event_name != 'push' }}\n"), "P_VALIDATE_GATE")
-		expect(mutate(anchor, anchor+"    if: always()\n"), "P_VALIDATE_GATE")
-		expect(mutate(anchor, anchor+"    if: failure() || success()\n"), "P_VALIDATE_GATE")
+		cond := "    if: github.event_name != 'release'\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n"
+		expect(mutate(cond, "    if: always()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n"), "P_VALIDATE_GATE")
+		expect(mutate(cond, "    if: failure() || success()\n    runs-on: ubuntu-24.04\n    timeout-minutes: 20\n"), "P_VALIDATE_GATE")
 		expect(mutate("        run: sh scripts/addons/package_test.sh", "        continue-on-error: true\n        run: sh scripts/addons/package_test.sh"), "P_VALIDATE_GATE")
 	})
 	It("rejects a package or promote job that runs after a failed validate", func() {
 		expect(mutate("    if: needs.plan.outputs.has_platforms == 'true'", "    if: always() && needs.plan.outputs.has_platforms == 'true'"), "P_VALIDATE_GATE")
 		expect(mutate("    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.aliases != ''", "    if: always() && needs.plan.outputs.publish == 'true' && needs.plan.outputs.aliases != ''"), "P_VALIDATE_GATE")
 	})
-	It("keeps validate unprivileged on every event", func() {
+	It("keeps validate unprivileged, and skips it only on the release event, which builds nothing", func() {
 		var doc struct {
 			Jobs map[string]map[string]any `yaml:"jobs"`
 		}
 		Expect(yaml.Unmarshal([]byte(base), &doc)).To(Succeed())
 		v := doc.Jobs["validate"]
-		Expect(v).NotTo(HaveKey("if"))
+		Expect(v["if"]).To(Equal("github.event_name != 'release'"))
 		Expect(v).NotTo(HaveKey("environment"))
 		Expect(fmt.Sprint(v)).NotTo(ContainSubstring("secrets."))
 		Expect(fmt.Sprint(v)).NotTo(ContainSubstring("id-token"))
@@ -1213,7 +1329,7 @@ var _ = Describe("workflow policy", func() {
 	})
 	It("rejects a workflow that names one add-on by path or skips an add-on in the matrix", func() {
 		expect(mutate("node \"addons/$ADDON/ui/build.mjs\"\n      - name: Fill", "node addons/tables/ui/build.mjs\n      - name: Fill"), "P_ADDON_PATH")
-		expect(mutate("        addon: [tables, voice, face, fine-tuning, quantization, studio, talk, telegram, slack, github, office, sandbox, web, memory]\n", "        platform: [x]\n"), "P_MATRIX")
+		expect(mutate("        addon: [tables, voice, face, fine-tuning, quantization, studio, talk, telegram, slack, discord, github, gdrive, gmail, home-assistant, jellyfin, calendar, contacts, mail, office, pikvm, pirateface-search, ollama-search, sandbox, ssh, kubernetes, web]\n", "        platform: [x]\n"), "P_MATRIX")
 	})
 	It("rejects a plan that does not refuse an add-on without an enabled platform", func() {
 		expect(mutate("has no enabled platform; refusing to publish", "has no platform"), "P_FAIL_CLOSED")
@@ -1256,6 +1372,38 @@ var _ = Describe("workflow policy", func() {
 	It("rejects a publishing job without an environment or a gate", func() {
 		expect(mutate("    if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.aliases != ''", "    if: needs.plan.outputs.aliases != ''"), "P_TRUSTED_GATE")
 	})
+	It("rejects a build or publish job that runs on the release event", func() {
+		expect(mutate("    if: needs.plan.outputs.has_platforms == 'true' && github.event_name != 'release'", "    if: needs.plan.outputs.has_platforms == 'true'"), "P_RELEASE_BUILD")
+		expect(mutate("    if: needs.plan.outputs.publish == 'true' && github.event_name != 'release'\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60", "    if: needs.plan.outputs.publish == 'true'\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60"), "P_RELEASE_BUILD")
+		expect(mutate("    # The release event stamps no package, so it needs no guest image.\n    if: github.event_name != 'release'\n", ""), "P_RELEASE_BUILD")
+	})
+	It("rejects bypassing either event gate or using a deferred catalog", func() {
+		expect(mutate("  release:\n", "  workflow_run: {}\n  release:\n"), "P_TRIGGERS")
+		expect(mutate("    needs: [plan, catalog]", "    needs: [plan]"), "P_RELEASE_GATE")
+		expect(mutate("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", "github.event_name == 'push'"), "P_RELEASE_GATE")
+		expect(mutate("needs.catalog.result == 'success'", "true"), "P_RELEASE_GATE")
+		expect(mutate("github.event.action == 'published'", "true"), "P_RELEASE_GATE")
+		expect(mutate("needs.tag-run.outputs.run != ''", "true"), "P_RELEASE_GATE")
+	})
+	It("rejects promotion without a fresh alias decision and catalog clobbering", func() {
+		expect(mutate("ALIASES=$(bash scripts/addons/finalize-release.sh aliases)", "ALIASES=$ALIAS"), "P_RELEASE_GATE")
+		expect(mutate("bash scripts/addons/finalize-release.sh attach", `gh release upload "$TAG" index/addons-index.yaml --clobber`), "P_RELEASE_GATE")
+	})
+	It("rejects a release promotion of a digest that verify-published did not print", func() {
+		expect(mutate("          DIGEST: ${{ steps.published.outputs.digest }}", "          DIGEST: ${{ needs.plan.outputs.digest }}"), "P_DIGEST")
+		expect(mutate("        id: published\n", "        id: other\n"), "P_DIGEST")
+	})
+	It("rejects a catalog attached before the release indexes were verified", func() {
+		expect(mutate("    needs: [plan, tag-run, promote-release]", "    needs: [plan, tag-run]"), "P_RELEASE_GATE")
+	})
+	It("rejects a release promotion that does not verify the published index first", func() {
+		expect(mutate("          go run ./scripts/addons/cmd/addonpkg verify-published", "          go run ./scripts/addons/cmd/addonpkg target"), "P_SIGNER")
+		expect(mutate("            --owner-repo \"$OWNER_REPO\" | tee published.txt", "            | tee published.txt"), "P_SIGNER")
+		expect(mutate("      - name: Verify the index of the tag push\n", "      - uses: actions/download-artifact@v8\n        with:\n          name: digest-${{ matrix.addon }}\n      - name: Verify the index of the tag push\n"), "P_ARTIFACTS")
+		perms := "    permissions:\n      contents: read\n    strategy:\n      fail-fast: false\n      matrix:\n        addon: ${{ fromJSON(needs.plan.outputs.addons) }}\n    env:\n      ADDON_OCI_REPOSITORY: ${{ vars.ADDON_OCI_REPOSITORY }}\n      ADDON: ${{ matrix.addon }}\n    steps:\n      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false"
+		Expect(strings.Count(base, perms)).To(Equal(1))
+		expect(mutate(perms, strings.Replace(perms, "      contents: read\n", "      contents: read\n      id-token: write\n", 1)), "P_SIGNER")
+	})
 	It("does not trust the backend workflow identity in the documented verification", func() {
 		Expect(strings.Contains(base, "backend_merge")).To(BeFalse())
 	})
@@ -1263,7 +1411,16 @@ var _ = Describe("workflow policy", func() {
 
 // firstPartyAddons are the add-ons the release workflow packages. The list is
 // written out so a new add-on is a deliberate change here and in the workflow.
-var firstPartyAddons = []string{"tables", "voice", "face", "fine-tuning", "quantization", "studio", "talk", "telegram", "slack", "github", "office", "sandbox", "web", "memory"}
+var firstPartyAddons = []string{"tables", "voice", "face", "fine-tuning", "quantization", "studio", "talk", "telegram", "slack", "discord", "github", "gdrive", "gmail", "home-assistant", "jellyfin", "calendar", "contacts", "mail", "office", "pikvm", "pirateface-search", "ollama-search", "sandbox", "ssh", "kubernetes", "web"}
+
+// uilessAddons are the first-party add-ons that ship no UI: a source of the
+// model search, say. The host draws what they give, and the library entry
+// carries a fixed title and description from its template, so the checks of a
+// UI package and of its translations do not apply to them.
+var uilessAddons = []string{"pirateface-search", "ollama-search"}
+
+// addonsWithUI are the first-party add-ons that have a UI package.
+var addonsWithUI = slices.DeleteFunc(slices.Clone(firstPartyAddons), func(id string) bool { return slices.Contains(uilessAddons, id) })
 
 func readWorkflow() string {
 	GinkgoHelper()
@@ -1323,8 +1480,12 @@ var _ = Describe("the add-on package workflow", func() {
 
 		It("loops the plan over the same list", func() {
 			plan := readWorkflow()
-			Expect(plan).To(ContainSubstring("for id in "+strings.Join(firstPartyAddons, " ")+"; do"),
-				"plan does not loop over exactly %v", firstPartyAddons)
+			// The list is assigned once; every loop iterates that variable.
+			Expect(strings.Count(plan, "all_ids=\"")).To(Equal(1), "the plan must assign all_ids exactly once")
+			Expect(plan).To(ContainSubstring("all_ids=\""+strings.Join(firstPartyAddons, " ")+"\"\n"),
+				"plan does not hold exactly %v in all_ids", firstPartyAddons)
+			Expect(plan).To(ContainSubstring("for id in $all_ids; do"), "plan does not loop over all_ids")
+			Expect(plan).ToNot(MatchRegexp(`for id in [a-z]`), "a loop names add-ons directly instead of using all_ids")
 		})
 
 		for _, id := range firstPartyAddons {
@@ -1334,7 +1495,11 @@ var _ = Describe("the add-on package workflow", func() {
 				Expect(err).ToNot(HaveOccurred(), id)
 				Expect(cfg.Addon).To(Equal(id), "platforms file names add-on %q", cfg.Addon)
 				Expect(cfg.Manifest).To(Equal("addons/"+id+"/manifest.json"), "platforms file names manifest %q", cfg.Manifest)
-				Expect(cfg.UI).To(Equal("addons/"+id+"/ui/dist"), "ui is %q", cfg.UI)
+				if slices.Contains(uilessAddons, id) {
+					Expect(cfg.UI).To(BeEmpty(), "an add-on with no UI names no ui directory")
+				} else {
+					Expect(cfg.UI).To(Equal("addons/"+id+"/ui/dist"), "ui is %q", cfg.UI)
+				}
 				_, err = os.Stat("../../../addons/" + id + "/cmd/" + cfg.Executable + "/main.go")
 				Expect(err).ToNot(HaveOccurred(), "no executable source for %q", cfg.Executable)
 			})
@@ -1377,7 +1542,7 @@ var _ = Describe("workflow behavior", func() {
 	})
 
 	It("publishes every add-on to the one documented repository, with its id as the tag prefix", func() {
-		docs, err := os.ReadFile("../../../docs/content/features/addons.md")
+		docs, err := os.ReadFile("../../../docs/content/addons/contract-reference/first-party-packages.md")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(string(docs)).To(ContainSubstring("`" + documentedAddonRepository + "`"))
 		for _, job := range []string{"publish", "promote"} {

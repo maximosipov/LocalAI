@@ -1,5 +1,6 @@
 import { test, expect } from './coverage-fixtures.js'
-import { mockHome, mockUser, LOADED } from './home-fixtures.js'
+import { mockHome, mockUser, noWellKnown, LOADED } from './home-fixtures.js'
+import { mockRecommended } from './recommended-fixtures.js'
 import { installStudioAddons } from './studio-addon.js'
 import { app, mockAddons, stubAddonRoutes } from './addons-fixtures.js'
 
@@ -17,6 +18,7 @@ async function ready(page) {
 test.describe('Home slash menu', () => {
   test.beforeEach(async ({ page }) => {
     await mockHome(page)
+    await noWellKnown(page, 'commands')
   })
 
   test('typing a slash opens the grouped action list', async ({ page }) => {
@@ -40,7 +42,7 @@ test.describe('Home slash menu', () => {
       '/model', '/new', '/chat', '/assistant', '/models',
       '/gallery', '/installed', '/import', '/stop',
       // No installation advice for a particular provider.
-      '/agents', '/mcp', '/memory', '/apps', '/settings', '/docs',
+      '/agents', '/mcp', '/knowledge', '/apps', '/settings', '/docs',
     ])
     // The test server always keeps built-in skills, so /skill is offered.
     expect(names.slice(15, 18)).toEqual(['/attach', '/skill', '/skills'])
@@ -60,6 +62,17 @@ test.describe('Home slash menu', () => {
       await page.getByTestId(`home-slash-${cmd}`).click()
       await expect(page).toHaveURL(url)
     }
+  })
+
+  test('/knowledge is the name and /memory still finds the same command', async ({ page }) => {
+    await ready(page)
+    for (const typed of ['/knowl', '/memory']) {
+      await page.locator('.home-textarea').fill(typed)
+      await expect(page.getByTestId('home-slash-memory')).toBeVisible()
+      await expect(page.getByTestId('home-slash-memory')).toContainText('/knowledge')
+    }
+    await page.getByTestId('home-slash-memory').click()
+    await expect(page).toHaveURL(/\/app\/collections$/)
   })
 
   test('the /skills command opens the Skills page', async ({ page }) => {
@@ -213,8 +226,12 @@ test.describe('Home slash menu', () => {
 })
 
 test.describe('Home model chip', () => {
-  test.beforeEach(async ({ page }) => {
+  test.beforeEach(async ({ page, request }) => {
     await mockHome(page)
+    // The server of the run is shared: a send in an earlier spec saves the
+    // first setup, and the default setup would start Home on its model instead
+    // of the one remembered here. Start these tests with no setups.
+    await request.put('/api/chats/wellknown/setups', { data: { values: { setups: [], default: '' }, replace: true } }).catch(() => {})
   })
 
   test('shows warm and cold models and picks with the keyboard', async ({ page }) => {
@@ -255,8 +272,8 @@ test.describe('Home model chip', () => {
   })
 })
 
-test.describe('Home memory strip', () => {
-  test('reads memory use in one line and opens into the loaded models', async ({ page }) => {
+test.describe('Home machine widget', () => {
+  test('reads memory use in one line over the loaded models', async ({ page }) => {
     await mockHome(page)
     await ready(page)
     const head = page.locator('.home-strip__head')
@@ -264,9 +281,6 @@ test.describe('Home memory strip', () => {
     await expect(head).toContainText('models loaded')
     await expect(head).toContainText('8.8 / 24 GB')
     await expect(head).toContainText('RTX 4090')
-    await expect(head).toHaveAttribute('aria-expanded', 'false')
-    await head.click()
-    await expect(head).toHaveAttribute('aria-expanded', 'true')
     await expect(page.locator('.home-loaded__row')).toHaveCount(2)
     // System RAM is listed under the models when the memory shown is GPU.
     await expect(page.locator('.home-ram')).toContainText('18.2 / 64 GB')
@@ -291,10 +305,9 @@ test.describe('Home memory strip', () => {
       return route.fulfill({ json: { message: 'ok' } })
     })
     await ready(page)
-    await page.locator('.home-strip__head').click()
     const row = page.locator('.home-loaded__row', { hasText: 'whisper-large-v3-turbo' })
-    await row.hover()
-    await row.getByRole('button', { name: /stop/i }).click()
+    await row.getByRole('button', { name: 'Actions for whisper-large-v3-turbo' }).click()
+    await page.getByRole('menuitem', { name: 'Stop model' }).click()
     await expect(page.getByRole('alertdialog')).toContainText('whisper-large-v3-turbo')
     expect(stops).toEqual([])
     await page.getByRole('button', { name: /^Stop whisper-large-v3-turbo$/ }).click()
@@ -309,25 +322,22 @@ test.describe('Home memory strip', () => {
       return route.fulfill({ json: { message: 'ok' } })
     })
     await ready(page)
-    await page.locator('.home-strip__head').click()
     await page.getByRole('button', { name: 'Stop all', exact: true }).click()
     await page.getByRole('alertdialog').getByRole('button', { name: 'Stop all' }).click()
     await expect.poll(() => stops.sort()).toEqual(LOADED.map(m => m.id).sort())
   })
 
-  test('opens by itself while a model is being staged', async ({ page }) => {
+  test('shows a model being staged at its top', async ({ page }) => {
     await mockHome(page, { operations: [{ jobID: 'j1', name: 'qwen3-32b-instruct', taskType: 'staging', nodeName: 'gpu-b', progress: 41, isBackend: false }] })
     await ready(page)
     const head = page.locator('.home-strip__head')
     await expect(head).toContainText('Staging qwen3-32b-instruct')
     await expect(head).toContainText('41%')
-    await expect(head).toHaveAttribute('aria-expanded', 'true')
   })
 
-  test('opens by itself after a failure and says what happened in plain words', async ({ page }) => {
+  test('after a failure says what happened in plain words', async ({ page }) => {
     await mockHome(page, { operations: [{ jobID: 'j2', name: 'qwen3-32b-instruct', taskType: 'staging', nodeName: 'gpu-b', progress: 0, error: 'no node has enough free memory', isBackend: false }] })
     await ready(page)
-    await expect(page.locator('.home-strip__head')).toHaveAttribute('aria-expanded', 'true')
     const notice = page.getByTestId('home-staging-error')
     await expect(notice).toContainText('qwen3-32b-instruct could not be staged')
     await expect(notice).toContainText('gpu-b')
@@ -364,9 +374,11 @@ test.describe('Home memory strip', () => {
       await route.fulfill({ json: { data: [{ id: 'a' }] } })
     })
     await page.goto('/app', { waitUntil: 'commit' })
-    await expect(page.getByTestId('home-strip-skeleton')).toBeVisible()
+    // The answer is held, so the skeleton stays until it is seen. The first
+    // paint of the instrumented bundle can take more than 5s on a busy runner.
+    await expect(page.getByTestId('home-strip-skeleton')).toBeVisible({ timeout: 15_000 })
     release()
-    await expect(page.locator('.home-strip__head')).toBeVisible()
+    await expect(page.locator('.home-strip__head')).toBeVisible({ timeout: 15_000 })
   })
 })
 
@@ -386,9 +398,20 @@ test.describe('Home in a cluster', () => {
     await expect(head).toContainText('3/3')
     await expect(head).toContainText('nodes')
     await expect(head).toContainText('51 / 96 GB')
-    await head.click()
     await expect(page.locator('.home-nodes li')).toHaveCount(3)
     await expect(page.locator('.home-nodes')).toContainText('27 / 48 GB')
+  })
+
+  test('a loaded model names the node that holds it, and none when the server does not say', async ({ page }) => {
+    await mockHome(page, { features: { distributed: true, localai_assistant: true }, nodes })
+    await page.route('**/api/models/capabilities', route => route.fulfill({ json: { data: [
+      { id: 'qwen3-8b-instruct', capabilities: ['FLAG_CHAT'], loaded_on: [{ node_id: 'b', node_name: 'gpu-b' }] },
+      { id: 'whisper-large-v3-turbo', capabilities: [] },
+    ] } }))
+    await ready(page)
+    const row = (id) => page.locator('.home-loaded__row', { hasText: id })
+    await expect(row('qwen3-8b-instruct').getByTestId('home-loaded-node')).toHaveText('gpu-b')
+    await expect(row('whisper-large-v3-turbo').getByTestId('home-loaded-node')).toHaveCount(0)
   })
 })
 
@@ -397,62 +420,56 @@ test.describe('Home resume list', () => {
   test.beforeEach(async ({ page }) => {
     await page.clock.setFixedTime(new Date('2026-10-09T12:00:00Z').getTime())
     await mockHome(page)
+    await noWellKnown(page, 'home')
   })
 
   test('it shows the newest chat the server keeps and opens it', async ({ page }) => {
     let asked = ''
-    await page.route('**/api/chats?limit=1&kind=chat&origin=person', route => { asked = route.request().url(); return route.fulfill({ json: { conversations: [chat], persistent: true, files: true } }) })
+    await page.route('**/api/chats?limit=20&kind=chat&origin=person', route => { asked = route.request().url(); return route.fulfill({ json: { conversations: [chat], persistent: true, files: true } }) })
     await page.route('**/api/chats/c1', route => route.fulfill({ json: { conversation: chat } }))
     await ready(page)
     const row = page.getByTestId('home-conversation')
     await expect(row).toHaveCount(1)
     await expect(row).toContainText('Rewrite the release notes')
     await expect(row).toContainText('qwen3-8b-instruct')
-    expect(asked).toContain('limit=1')
+    expect(asked).toContain('limit=20')
     expect(asked).toContain('origin=person')
     await row.getByRole('button').first().click()
     await expect(page).toHaveURL(/\/app\/chats\/c1$/)
   })
 
   test('a row has no delete button: chats are deleted on the chats page', async ({ page }) => {
-    await page.route('**/api/chats?limit=1&kind=chat&origin=person', route => route.fulfill({ json: { conversations: [chat], persistent: true, files: true } }))
+    await page.route('**/api/chats?limit=20&kind=chat&origin=person', route => route.fulfill({ json: { conversations: [chat], persistent: true, files: true } }))
     await ready(page)
     await expect(page.getByTestId('home-conversation')).toHaveCount(1)
     await expect(page.locator('.home-row__delete')).toHaveCount(0)
   })
 
   test('with no chats it says where they will appear', async ({ page }) => {
-    await page.route('**/api/chats?limit=1&kind=chat&origin=person', route => route.fulfill({ json: { conversations: [], persistent: true, files: true } }))
+    await page.route('**/api/chats?limit=20&kind=chat&origin=person', route => route.fulfill({ json: { conversations: [], persistent: true, files: true } }))
     await ready(page)
     await expect(page.locator('.home-empty')).toContainText('Your conversations will wait here')
   })
 })
 
 test.describe('Home first run', () => {
-  async function mockFirstRun(page) {
-    await mockHome(page, { loaded: [], models: [], chatModels: [] })
-    await page.route('**/api/models/estimate/*', route => route.fulfill({
-      json: { sizeBytes: 2 * GB, sizeDisplay: '2 GB', estimates: { 4096: { vramBytes: 3 * GB, vramDisplay: '3 GB' } } },
-    }))
-    await page.route('**/api/models?*', route => route.fulfill({
-      json: {
-        models: [
-          { name: 'tiny-chat', backend: 'llama-cpp', installed: false, tags: ['chat'] },
-          { name: 'small-chat', backend: 'llama-cpp', installed: false, tags: ['chat'] },
-        ],
-        allBackends: [], allTags: [], availableModels: 2, installedModels: 0, totalPages: 1, currentPage: 1,
-      },
-    }))
+  async function mockFirstRun(page, options = {}) {
+    await mockHome(page, { loaded: [], models: [], chatModels: [], ...options })
+    await mockRecommended(page)
   }
 
-  test('teaches the three steps, with the recommended models inside the second', async ({ page }) => {
-    await mockFirstRun(page)
+  test('teaches the three steps, with the recommended model inside the second', async ({ page }) => {
+    // The add-on step shows once /api/features is read, and the steps of the
+    // add-ons have their own spec (connect-agents.spec.js). Left on, the count
+    // is 3 or 4 by the time that answer comes.
+    await mockFirstRun(page, { features: { distributed: false, localai_assistant: true, agents: true, mcp: true, addons: false } })
     await ready(page)
     const guide = page.getByTestId('home-first-run')
-    // The steps only: the recommended models are a list inside the second step.
-    await expect(guide.locator('.home-step')).toHaveCount(3)
+    // The steps only: the recommended models are a list inside the second step,
+    // and the optional share step comes after the three.
+    await expect(guide.locator('.home-step:not(.home-step--optional)')).toHaveCount(3)
     await expect(guide.locator('.home-step[data-state="now"]')).toContainText('Browse the Model Gallery')
-    await expect(guide.locator('.home-step').nth(1).locator('.home-starters')).toContainText('tiny-chat')
+    await expect(guide.locator('.home-step').nth(1).locator('.home-starters')).toContainText('Qwen3.8 4B')
     await expect(guide.getByRole('button', { name: /browse model gallery/i })).toBeVisible()
     await expect(guide.getByRole('button', { name: /import model/i })).toBeVisible()
   })
@@ -516,9 +533,9 @@ test.describe('Home first run', () => {
       return route.fulfill({ json: { uuid: 'x', status: 'ok' } })
     })
     await ready(page)
-    await page.locator('.home-starters-item', { hasText: 'tiny-chat' }).getByRole('button', { name: /install/i }).click()
+    await page.locator('.home-starters-item', { hasText: 'Qwen3.8 4B' }).getByRole('button', { name: /install/i }).click()
     await expect.poll(() => installs.length).toBe(1)
-    expect(installs[0]).toContain('tiny-chat')
+    expect(installs[0]).toContain('qwen3.8-4b-q4')
   })
 
   test('a person who is not an admin gets a calm explanation, not install steps', async ({ page }) => {
@@ -529,6 +546,16 @@ test.describe('Home first run', () => {
     await expect(page.getByTestId('home-first-run')).toHaveCount(0)
     await expect(page.locator('.home-textarea')).toHaveCount(0)
     await expect(page.locator('.home-wizard-actions').getByRole('link', { name: /documentation/i })).toBeVisible()
+  })
+
+  test('and sees the recommended names without an install button, with a note to ask an administrator', async ({ page }) => {
+    await mockFirstRun(page)
+    await mockUser(page)
+    await page.goto('/app')
+    const rec = page.getByTestId('starter-models')
+    await expect(rec).toContainText('Qwen3.8 4B', { timeout: 15_000 })
+    await expect(rec.getByRole('button', { name: /^install/i })).toHaveCount(0)
+    await expect(rec.getByTestId('starter-ask-admin')).toContainText('administrator')
   })
 })
 
@@ -627,7 +654,7 @@ test.describe('Home send hand-off', () => {
   })
 
   test('the old chat address opens Home and keeps the model as a hint', async ({ page }) => {
-    await page.route('**/api/chats?limit=1&kind=chat&origin=person', route => route.fulfill({ json: { conversations: [], persistent: true, files: true } }))
+    await page.route('**/api/chats?limit=20&kind=chat&origin=person', route => route.fulfill({ json: { conversations: [], persistent: true, files: true } }))
     await page.goto('/app/chat/qwen3-8b-instruct')
     await expect(page).toHaveURL(/\/app\?model=qwen3-8b-instruct$/)
     await expect(page.getByTestId('home-model-chip')).toContainText('qwen3-8b-instruct')

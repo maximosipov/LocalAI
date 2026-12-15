@@ -15,7 +15,9 @@ export function jobOfRun(run, taskId) {
   return {
     id: run.id,
     task_id: taskId,
-    status: run.status,
+    // A run in the line of its agent is Waiting, the state a queued run has.
+    status: run.waiting && run.status === 'running' ? 'queued' : run.status,
+    waiting: run.waiting || null,
     created_at: run.due || run.started,
     started_at: run.started,
     completed_at: run.ended,
@@ -26,6 +28,14 @@ export function jobOfRun(run, taskId) {
   }
 }
 
+// The plain sentence of a run that waits in the line of its agent, from
+// ChatsAgentWait (the run's `waiting`). `t` is the agents namespace.
+export function waitSentence(t, w) {
+  if (!w) return ''
+  const key = w.scope === 'server' ? 'jobs.wait.server' : 'jobs.wait.agent'
+  return `${t(key, { going: w.going, limit: w.limit })} ${t(w.place > 1 ? 'jobs.wait.place' : 'jobs.wait.next', { place: w.place })}`
+}
+
 // ---- Jobs ---------------------------------------------------------------
 
 export function isActive(job) {
@@ -34,7 +44,8 @@ export function isActive(job) {
 
 // The state names the Agents area already draws (StatusMark).
 export function jobMark(status) {
-  if (status === 'done') return 'done'
+  // handled: a watch acted on a reminder with no model run.
+  if (status === 'done' || status === 'handled') return 'done'
   if (status === 'failed') return 'failed'
   if (status === 'running') return 'running'
   if (status === 'skipped') return 'stopped'
@@ -69,6 +80,8 @@ export function jobLine(job, max = 110) {
     case 'failed': return { kind: 'error', text: why }
     case 'skipped': return { kind: 'skipped', text: why }
     case 'done': return { kind: 'done', text: '' }
+    // What a watch did with a reminder, in the words of its history.
+    case 'handled': return { kind: 'done', text: why }
     case 'running': return { kind: 'running', text: '' }
     default: return { kind: 'queued', text: '' }
   }

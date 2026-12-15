@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,6 +88,7 @@ func (m *releaseMessagingClient) Close()            {}
 
 var _ = Describe("Worker exact-key staging release", func() {
 	It("protects a startup-accounted HTTP cache hit through authenticated repeated probes", func() {
+		skipWithoutExactRemoval()
 		stagingDir := canonicalWorkerTempDir()
 		root := filepath.Join(stagingDir, "ephemeral")
 		key := "ephemeral/audio/request-id/input.wav"
@@ -128,6 +130,28 @@ var _ = Describe("Worker exact-key staging release", func() {
 		Expect(remotePath).NotTo(BeAnExistingFile())
 	})
 
+	It("downloads a model file again when its cached copy has another sha256 than the frontend expects", func() {
+		cacheDir := canonicalWorkerTempDir()
+		key := "models/tiny/tiny.gguf"
+		cachePath := filepath.Join(cacheDir, filepath.FromSlash(key))
+		Expect(os.MkdirAll(filepath.Dir(cachePath), 0o750)).To(Succeed())
+		Expect(os.WriteFile(cachePath, []byte("v1"), 0o600)).To(Succeed())
+		store := &stagingObjectStore{payload: []byte("v2")}
+		fm, err := storage.NewFileManager(store, cacheDir)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("using the cached copy when the frontend sends no sha256 (an older frontend)")
+		localPath, err := ensureWorkerFile(context.Background(), fm, nil, key, "")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.ReadFile(localPath)).To(Equal([]byte("v1")))
+
+		v2 := sha256.Sum256([]byte("v2"))
+		localPath, err = ensureWorkerFile(context.Background(), fm, nil, key, hex.EncodeToString(v2[:]))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(os.ReadFile(localPath)).To(Equal([]byte("v2")))
+		Expect(store.getCalls).To(Equal(1))
+	})
+
 	It("claims a startup-scanned cache hit against stale recovery until release", func() {
 		cacheDir := canonicalWorkerTempDir()
 		root := filepath.Join(cacheDir, "ephemeral")
@@ -145,7 +169,7 @@ var _ = Describe("Worker exact-key staging release", func() {
 		fm, err := storage.NewFileManager(store, cacheDir)
 		Expect(err).NotTo(HaveOccurred())
 
-		localPath, err := ensureWorkerFile(context.Background(), fm, guard, key)
+		localPath, err := ensureWorkerFile(context.Background(), fm, guard, key, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(localPath).To(Equal(cachePath))
 		Expect(store.getCalls).To(BeZero())
@@ -188,7 +212,7 @@ var _ = Describe("Worker exact-key staging release", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		for range 2 {
-			localPath, ensureErr := ensureWorkerFile(context.Background(), fm, guard, key)
+			localPath, ensureErr := ensureWorkerFile(context.Background(), fm, guard, key, "")
 			Expect(ensureErr).NotTo(HaveOccurred())
 			Expect(localPath).To(Equal(cachePath))
 		}
@@ -211,7 +235,7 @@ var _ = Describe("Worker exact-key staging release", func() {
 		fm, err := storage.NewFileManager(&stagingObjectStore{}, cacheDir)
 		Expect(err).NotTo(HaveOccurred())
 
-		_, err = ensureWorkerFile(context.Background(), fm, guard, key)
+		_, err = ensureWorkerFile(context.Background(), fm, guard, key, "")
 		var capacityErr *EphemeralCapacityError
 		Expect(errors.As(err, &capacityErr)).To(BeTrue())
 		Expect(capacityErr.RequestedBytes).To(Equal(int64(3)))
@@ -220,6 +244,7 @@ var _ = Describe("Worker exact-key staging release", func() {
 	})
 
 	It("reserves S3 object size before download and releases it with the exact key", func() {
+		skipWithoutExactRemoval()
 		cacheDir := canonicalWorkerTempDir()
 		root := filepath.Join(cacheDir, "ephemeral")
 		store := &stagingObjectStore{payload: []byte("data")}
@@ -229,7 +254,7 @@ var _ = Describe("Worker exact-key staging release", func() {
 		Expect(err).NotTo(HaveOccurred())
 		key := "ephemeral/audio/request-id/input.wav"
 
-		localPath, err := ensureWorkerFile(context.Background(), fm, guard, key)
+		localPath, err := ensureWorkerFile(context.Background(), fm, guard, key, "")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(localPath).To(BeAnExistingFile())
 		Expect(store.getCalls).To(Equal(1))
@@ -247,7 +272,7 @@ var _ = Describe("Worker exact-key staging release", func() {
 		guard, err := NewEphemeralCapacityGuard([]string{filepath.Join(cacheDir, "ephemeral")}, 4, 0)
 		Expect(err).NotTo(HaveOccurred())
 
-		_, err = ensureWorkerFile(context.Background(), fm, guard, "ephemeral/audio/request-id/input.wav")
+		_, err = ensureWorkerFile(context.Background(), fm, guard, "ephemeral/audio/request-id/input.wav", "")
 		Expect(err).To(HaveOccurred())
 		Expect(store.getCalls).To(BeZero())
 	})
@@ -261,12 +286,13 @@ var _ = Describe("Worker exact-key staging release", func() {
 		guard, err := NewEphemeralCapacityGuard([]string{root}, 4, 0)
 		Expect(err).NotTo(HaveOccurred())
 
-		_, err = ensureWorkerFile(context.Background(), fm, guard, "ephemeral/audio/request-id/input.wav")
+		_, err = ensureWorkerFile(context.Background(), fm, guard, "ephemeral/audio/request-id/input.wav", "")
 		Expect(err).To(MatchError(ContainSubstring("download failed")))
 		Expect(guard.Reserve(filepath.Join(root, "audio", "replacement", "input.wav"), 4)).To(Succeed())
 	})
 
 	It("removes only the exact cache file and upload sidecars", func() {
+		skipWithoutExactRemoval()
 		cacheDir := canonicalWorkerTempDir()
 		categoryDir := filepath.Join(cacheDir, "ephemeral", "request-id", "audio")
 		Expect(os.MkdirAll(categoryDir, 0750)).To(Succeed())
@@ -285,6 +311,7 @@ var _ = Describe("Worker exact-key staging release", func() {
 	})
 
 	It("succeeds for a missing file and prunes empty category and request directories", func() {
+		skipWithoutExactRemoval()
 		cacheDir := canonicalWorkerTempDir()
 		categoryDir := filepath.Join(cacheDir, "ephemeral", "request-id", "audio")
 		Expect(os.MkdirAll(categoryDir, 0750)).To(Succeed())
@@ -336,6 +363,7 @@ var _ = Describe("Worker exact-key staging release", func() {
 	})
 
 	It("registers an exact release handler", func() {
+		skipWithoutExactRemoval()
 		cacheDir := canonicalWorkerTempDir()
 		path := filepath.Join(cacheDir, "ephemeral", "request-id", "audio", "input.wav")
 		Expect(os.MkdirAll(filepath.Dir(path), 0750)).To(Succeed())
@@ -358,6 +386,7 @@ var _ = Describe("Worker exact-key staging release", func() {
 	})
 
 	It("releases a request batch through one worker message", func() {
+		skipWithoutExactRemoval()
 		cacheDir := canonicalWorkerTempDir()
 		keys := []string{
 			"ephemeral/audio/request-id/input.wav",
@@ -401,5 +430,47 @@ var _ = Describe("Worker exact-key staging release", func() {
 		var reply map[string]string
 		Expect(json.Unmarshal(response, &reply)).To(Succeed())
 		Expect(reply["error"]).NotTo(BeEmpty())
+	})
+})
+
+var _ = Describe("Output files of finished requests", func() {
+	It("releases an output file allocated by files.temp through the release verb", func() {
+		cacheDir := canonicalWorkerTempDir()
+		output := filepath.Join(outputTempDir(cacheDir), "localai-staging-7.tmp")
+		Expect(os.MkdirAll(filepath.Dir(output), 0750)).To(Succeed())
+		Expect(os.WriteFile(output, []byte("wav"), 0640)).To(Succeed())
+		fm, err := storage.NewFileManager(nil, cacheDir)
+		Expect(err).NotTo(HaveOccurred())
+		client := &releaseMessagingClient{}
+		Expect(registerFileReleaseVerb(newNATSControlServer(client, "node.one"), fm, cacheDir, nil)).To(Succeed())
+
+		request, err := json.Marshal(map[string]string{"key": "localai-staging-7.tmp"})
+		Expect(err).NotTo(HaveOccurred())
+		var response []byte
+		client.handler(request, func(data []byte) { response = append([]byte(nil), data...) })
+
+		var reply map[string]string
+		Expect(json.Unmarshal(response, &reply)).To(Succeed())
+		Expect(reply["error"]).To(BeEmpty())
+		Expect(output).NotTo(BeAnExistingFile())
+	})
+
+	It("sweeps only output files older than the TTL", func() {
+		dir := GinkgoT().TempDir()
+		old := filepath.Join(dir, "localai-output-1.tmp")
+		fresh := filepath.Join(dir, "localai-output-2.tmp")
+		oldModel := filepath.Join(dir, "model.gguf")
+		for _, p := range []string{old, fresh, oldModel} {
+			Expect(os.WriteFile(p, []byte("x"), 0640)).To(Succeed())
+		}
+		past := time.Now().Add(-2 * time.Hour)
+		Expect(os.Chtimes(old, past, past)).To(Succeed())
+		Expect(os.Chtimes(oldModel, past, past)).To(Succeed())
+
+		CleanOutputTemps([]string{dir, filepath.Join(dir, "missing")}, time.Hour)
+
+		Expect(old).NotTo(BeAnExistingFile())
+		Expect(fresh).To(BeAnExistingFile())
+		Expect(oldModel).To(BeAnExistingFile())
 	})
 })

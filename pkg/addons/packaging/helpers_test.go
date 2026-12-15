@@ -65,6 +65,7 @@ func newProjectFor(id string, enabled map[string][]string) *project {
 	write("dist/ui/"+id+".js", []byte("export default function mount() {}\n"))
 	write("dist/ui/"+id+".css", []byte(".x{}\n"))
 	write("dist/ui/icon.png", pngBytes)
+	write("dist/ui/glyph.png", pngBytes)
 	// The skills of the add-on, when it ships some, as the repository has them.
 	skillsLine := ""
 	src := "../../../addons/" + id + "/skills"
@@ -85,7 +86,7 @@ func newProjectFor(id string, enabled map[string][]string) *project {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "schema: 1\naddon: %s\nexecutable: %s\nmanifest: addons/%s/manifest.json\nui: dist\n%splatforms:\n", id, id, id, skillsLine)
-	for _, p := range []string{"linux/amd64", "linux/arm64", "darwin/arm64"} {
+	for _, p := range []string{"linux/amd64", "linux/arm64", "darwin/arm64", "windows/amd64"} {
 		rt, on := enabled[p]
 		fmt.Fprintf(&b, "  - platform: %s\n    enabled: %t\n    runner: runner-%s\n    native_check: executable-start\n", p, on, strings.ReplaceAll(p, "/", "-"))
 		if len(rt) > 0 {
@@ -291,8 +292,11 @@ func (l *layerSpec) get(name string) *tfile {
 type countingRegistry struct {
 	mu     sync.Mutex
 	writes int
-	server *httptest.Server
-	host   string
+	// failReads makes the next manifest reads answer 503, one per read.
+	failReads     int
+	manifestReads int
+	server        *httptest.Server
+	host          string
 }
 
 func newRegistry() *countingRegistry {
@@ -304,6 +308,19 @@ func newRegistry() *countingRegistry {
 			r.mu.Lock()
 			r.writes++
 			r.mu.Unlock()
+		}
+		if (req.Method == http.MethodGet || req.Method == http.MethodHead) && strings.Contains(req.URL.Path, "/manifests/") {
+			r.mu.Lock()
+			r.manifestReads++
+			fail := r.failReads > 0
+			if fail {
+				r.failReads--
+			}
+			r.mu.Unlock()
+			if fail {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		handler.ServeHTTP(w, req)
 	}))

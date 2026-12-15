@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { SETTINGS_VIEW, addonSettingsAddress, legacySectionTarget, paneView } from '../../src/utils/addonSettings.js'
+import { addonHref, addonSettingsAddress, legacyDetailTarget, legacySectionTarget, resolveAddonTab } from '../../src/utils/addonSettings.js'
 import {
-  HOST_CONTROL_IDS, NETWORK_POLICY, NETWORK_POLICY_FIELDS, TOOL_PROVIDERS, appsWithControl, controlsOf, hasAddonSettings, hasControl, ownedByControl,
+  HOST_CONTROL_IDS, NETWORK_POLICY, NETWORK_POLICY_FIELDS, TOOL_PROVIDERS, appsWithControl, controlsOf, hasAddonSettings, hasControl, networkControlRestricted, ownedByControl,
 } from '../../src/addons/hostControls.js'
 import { FIELD_BY_KEY, getValue, isChanged } from '../../src/utils/settingsSchema.js'
 import { THEME_TOKENS } from '../../src/addons/sdk.js'
@@ -13,13 +13,34 @@ import { KIT } from '../../../../../addons/internal/uibuild/kitstub.mjs'
 
 const src = join(dirname(fileURLToPath(import.meta.url)), '../../src')
 
-test('add-on settings: the Settings tab of the details is the one address of an add-on\'s settings', () => {
-  assert.equal(addonSettingsAddress('sandbox'), '/app/addons?detail=sandbox&view=settings')
-  assert.equal(addonSettingsAddress('a b'), '/app/addons?detail=a%20b&view=settings')
-  assert.equal(paneView(new URLSearchParams('detail=web&view=settings'), true), SETTINGS_VIEW)
-  // No Settings tab to show: the overview, whatever the address says.
-  assert.equal(paneView(new URLSearchParams('detail=web&view=settings'), false), 'overview')
-  assert.equal(paneView(new URLSearchParams('detail=web'), true), 'overview')
+test('add-on settings: the Settings tab of the add-on page is the one address of its settings', () => {
+  assert.equal(addonSettingsAddress('sandbox'), '/app/addons/sandbox?tab=settings')
+  assert.equal(addonSettingsAddress('a b', 'network'), '/app/addons/a%20b?tab=settings&section=network')
+  assert.equal(addonHref('notes'), '/app/addons/notes')
+  assert.equal(addonHref('notes', 'setup', { tools: 'a 1' }), '/app/addons/notes?tab=setup&tools=a+1')
+})
+
+test('add-on settings: the old links to the details beside the list open the page', () => {
+  const to = (query, admin = true) => legacyDetailTarget(new URLSearchParams(query), admin)
+  assert.equal(to('detail=web'), '/app/addons/web')
+  assert.equal(to('detail=web&view=settings'), '/app/addons/web?tab=settings')
+  assert.equal(to('detail=web&view=settings&section=network'), '/app/addons/web?tab=settings&section=network')
+  assert.equal(to('detail=web&view=other'), '/app/addons/web')
+  assert.equal(to('manage=web'), '/app/addons/web?tab=updates')
+  // The management link is the administrator's.
+  assert.equal(to('manage=web', false), '')
+  // Not an add-on id: stay on the list, never build a path from it.
+  assert.equal(to('detail=../settings'), '')
+  assert.equal(to('detail=%2F%2Fevil.example'), '')
+  assert.equal(to('tab=browse'), '')
+})
+
+test('add-on settings: a tab this person does not have resolves to one they do', () => {
+  assert.equal(resolveAddonTab('updates', ['overview', 'updates']), 'updates')
+  assert.equal(resolveAddonTab('settings', ['overview', 'setup']), 'setup')
+  assert.equal(resolveAddonTab('settings', ['overview']), 'overview')
+  assert.equal(resolveAddonTab('setup', ['overview']), 'overview')
+  assert.equal(resolveAddonTab('nonsense', ['overview', 'setup']), 'overview')
 })
 
 test('add-on settings: the old anchor of a section at the end of the Settings page finds its add-on', () => {
@@ -39,7 +60,7 @@ test('add-on settings: the host draws the controls the apps list gives an add-on
   const sandbox = { id: 'sandbox', enabled: true, state: 'running', ui: ui([NETWORK_POLICY, TOOL_PROVIDERS]) }
   const devbox = { id: 'devbox', enabled: true, state: 'running', ui: ui([NETWORK_POLICY, 'from-a-newer-server']) }
   const plain = { id: 'notes', enabled: true, state: 'running', ui: ui(undefined) }
-  assert.deepEqual(HOST_CONTROL_IDS, ['network-policy', 'tool-providers'])
+  assert.deepEqual(HOST_CONTROL_IDS, ['network-policy', 'tool-providers', 'sandbox-profiles'])
   assert.deepEqual(controlsOf(sandbox), ['network-policy', 'tool-providers'])
   // An ID this page does not know is not drawn.
   assert.deepEqual(controlsOf(devbox), ['network-policy'])
@@ -47,6 +68,12 @@ test('add-on settings: the host draws the controls the apps list gives an add-on
   assert.deepEqual(controlsOf(null), [])
   assert.equal(hasControl(devbox, NETWORK_POLICY), true)
   assert.equal(hasControl(devbox, TOOL_PROVIDERS), false)
+  const restricted = { ...devbox, ui: ui([], { requestedControls: [NETWORK_POLICY] }) }
+  assert.equal(networkControlRestricted(restricted), true)
+  assert.equal(hasAddonSettings(restricted), true)
+  assert.equal(hasControl(restricted, NETWORK_POLICY), false)
+  assert.equal(networkControlRestricted({ ...devbox, ui: ui([NETWORK_POLICY], { requestedControls: [NETWORK_POLICY] }) }), false)
+  assert.equal(networkControlRestricted(plain), false)
   // A control gives the add-on a Settings tab, as its own section does.
   assert.equal(hasAddonSettings(devbox), true)
   assert.equal(hasAddonSettings(plain), false)
@@ -103,12 +130,12 @@ test('add-on settings: the SDK settings kit is the host\'s, registered for every
     assert.match(components, new RegExp(`export function ${name}\\(`), name)
     assert.match(services, new RegExp(`\\b${name}\\b`), name)
   }
-  for (const cls of ['ad-kit-section', 'ad-kit-field', 'ad-kit-choice__option', 'ad-kit-row', 'ad-kit-code', 'ad-slot--block']) {
+  for (const cls of ['ao-kit-section', 'ao-kit-field', 'ao-kit-choice__option', 'ao-kit-row', 'ao-kit-code', 'ao-slot--block']) {
     assert.ok(shell.includes(`.${cls}`), cls)
   }
   // Every token an add-on gets is a custom property the theme defines.
-  const css = ['theme.css', 'vendor/ui-kit/tokens.css', 'vendor/ui-kit/components.css', 'vendor/ui-kit/themes/sample-ink.css']
-    .map(f => { try { return readFileSync(join(src, f), 'utf8') } catch { return '' } }).join('\n')
+  const css = ['theme.css', '../packages/ui-kit/vendor/tokens.css', '../packages/ui-kit/vendor/components.css', '../packages/ui-kit/vendor/themes/sample-ink.css']
+    .map(f => readFileSync(join(src, f), 'utf8')).join('\n')
   for (const [name, value] of Object.entries(THEME_TOKENS)) {
     const prop = /var\((--[a-z0-9-]+)/.exec(value)[1]
     assert.ok(css.includes(`${prop}:`), `${name}: ${prop} is defined`)

@@ -21,7 +21,7 @@ brew install go node cmake grpc protobuf abseil \
   vulkan-headers vulkan-loader molten-vk glslang shaderc spirv-headers libomp
 ```
 
-`go` >= 1.26 and Node/npm are for the LocalAI core; `grpc`/`protobuf`/`abseil` are what the C++ backend links against (LocalAI can also build gRPC from source via `BUILD_GRPC_FOR_BACKEND_LLAMA=1` — much slower, only needed if Homebrew's protobuf disagrees with the checked-in `backend.proto` codegen; Homebrew gRPC 1.83 / protobuf 35.1 worked here).
+`go` >= 1.26 and Node/npm are for the LocalAI core; `grpc`/`protobuf`/`abseil` are what the C++ backend links against (LocalAI can also build gRPC from source via `BUILD_GRPC_FOR_BACKEND_LLAMA=1` — much slower, only needed if Homebrew's protobuf disagrees with the checked-in `backend.proto` codegen; Homebrew gRPC 1.86 / protobuf 36.2 / abseil 20260817.0 worked here, on LocalAI v5.2 master).
 
 ## 1. Build the LocalAI core
 
@@ -39,52 +39,26 @@ LocalAI's llama backend is a **separate gRPC server process** built from a llama
 1. it must carry the **Vulkan fixes** for this GPU — subgroup matmul, the NaN-producing `SSM_SCAN`/`GATED_DELTA_NET` shaders, the q8_1 activation quantizer, the q8_0 vector-matmul guard, plus the two performance changes (emulated integer dot, and flash attention actually running on the GPU) — and
 2. it must be the **commit LocalAI pins** — `grpc-server.cpp` tracks llama.cpp's internal server API, which moves within days.
 
-So don't build from the llama.cpp fork's branch tip. Check out the pinned commit and cherry-pick the fix commits onto it:
+On this branch both come for free. The fixes ship as patches in `backend/cpp/llama-cpp/patches/0200-*` … `0209-*`, next to LocalAI's own, and `prepare.sh` applies every patch there to the pinned checkout. So the stock flow builds the right tree: `make grpc-server` clones the pin and grafts the gRPC server.
 
-```sh
-PIN="$(sed -n 's/^LLAMA_VERSION?=//p' backend/cpp/llama-cpp/Makefile)"
-
-git clone https://github.com/maximosipov/llama.cpp.git backend/cpp/llama-cpp/llama.cpp
-cd backend/cpp/llama-cpp/llama.cpp
-# Fetch the pinned commit explicitly by SHA. It is a plain master commit, not a tag,
-# and it is not necessarily an ancestor of the fork's branch, so a fork-only clone
-# will not have it.
-git fetch https://github.com/ggml-org/llama.cpp.git "$PIN"
-git checkout -b build "$PIN"
-# The fix commits from the fork's macbook-pro-2019-radeon-5500m-4gb branch, oldest
-# first. Explicit SHAs: upstream llama.cpp history has its own unrelated "vulkan: fix ..."
-# commits, so a message grep is not safe here.
-git cherry-pick 596f1b8d1 ac2993987 5cff7ef12 89076c4e5 e671e754d \
-                7723fc8be 22d8de9f4 d190dfead 2fde960d2 0653a3821
-git submodule update --init --recursive --depth 1
-cd ../../../..
-```
-
-| Commit | What it does |
+| Patch | What it does |
 |---|---|
-| `596f1b8d1` | matmul subgroup correctness on MoltenVK (RDNA1 + older Intel iGPUs) |
-| `ac2993987` | NaN `SSM_SCAN` / `GATED_DELTA_NET`: hybrid/state-space models (Granite-4.0-H, Qwen3.5) |
-| `5cff7ef12` | diagnostic env knobs (opt-in, no default change) |
-| `89076c4e5` | disable subgroup clustered ops: fixes the q8_1 activation quantizer |
-| `e671e754d` | enable emulated integer dot for matmul: **+68% prefill** |
-| `7723fc8be` | flash-attention subgroup diagnostic knob (superseded by the next one) |
-| `22d8de9f4` | **run flash attention on the GPU**: it was silently falling back to CPU |
-| `d190dfead` | guard the broken q8_0 `mul_mat_vecq` path |
-| `2fde960d2` | trust MoltenVK subgroups from 1.4.2 onwards |
-| `0653a3821` | keep q8_0 off the flash-attention MMQ path |
+| `0200` | matmul subgroup correctness on MoltenVK (RDNA1 + older Intel iGPUs) |
+| `0201` | NaN `SSM_SCAN` / `GATED_DELTA_NET`: hybrid/state-space models (Granite-4.0-H, Qwen3.5) |
+| `0202` | diagnostic env knobs (opt-in, no default change) |
+| `0203` | disable subgroup clustered ops: fixes the q8_1 activation quantizer |
+| `0204` | emulated integer dot for matmul: +68% prefill on older pins, **slower on `2fff9e6ba`**, so the wrappers set `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` |
+| `0205` | flash-attention subgroup diagnostic knob (superseded by the next one) |
+| `0206` | **run flash attention on the GPU**: it was silently falling back to CPU |
+| `0207` | guard the broken q8_0 `mul_mat_vecq` path |
+| `0208` | trust MoltenVK subgroups from 1.4.2 onwards |
+| `0209` | keep q8_0 off the flash-attention MMQ path |
 
-Verified: all ten cherry-pick cleanly onto `4c4ca5b18`, and the result is the same code as the fork branch's `821a0ad27`. `prepare.sh` grafts on top and the backend builds. If a future `LLAMA_VERSION` bump makes them stop applying, the changes are narrow (`ggml-vulkan.cpp` plus a few `.comp` shaders): diff them off the branch and re-apply.
+They are the llama.cpp fork's commits rebased onto `2fff9e6ba` on 2026-12-12. Four needed hand ports, against upstream's reworked `SSM_SCAN`/`GATED_DELTA_NET` shaders and its split of the integer-dot flag into signed and mixed forms. Verified: from a clean checkout of the pin, all of LocalAI's patches and these ten apply, the backend builds, and chat, decisions and images work. If a future `LLAMA_VERSION` bump makes them stop applying, the changes are narrow (`ggml-vulkan.cpp` plus a few `.comp` shaders): re-port them.
 
-The pin matters for speed, not only for compiling. With the previous pin, `785322d17`, the backend prefilled Gemma-4-E2B at about 75-79 tok/s. On `4c4ca5b18` it prefills at 220-258 tok/s, the same as a standalone `llama-server` on this card. Decode speed is unchanged.
+The pin matters for speed, not only for compiling. With the old pin `785322d17` the backend prefilled Gemma-4-E2B at about 75-79 tok/s; on `4c4ca5b18`, 220-258 tok/s. On `2fff9e6ba`, with the integer dot off, `llama-bench` measures 1451 tok/s at 512 tokens and 267-271 tok/s at 11K.
 
-Then graft in LocalAI's gRPC server. **Run this once**: `prepare.sh` applies LocalAI's own patches to the llama.cpp tree and is not idempotent. A second run reverses the patches (`patch` takes them as already applied) and the build then fails on missing `score_enabled` / `SERVER_TASK_TYPE_SCORE`. `make grpc-server` runs `prepare.sh` itself whenever `llama.cpp/` is newer than `llama.cpp/tools/grpc-server/`, so `touch llama.cpp/tools/grpc-server` after grafting. To recover from a double run, re-apply the patch with `patch -d llama.cpp -p1 --forward < patches/0001-add-server-task-type-score.patch` and copy `server-context.cpp` and `server-task.h` from `llama.cpp/tools/server/` into `llama.cpp/tools/grpc-server/` again.
-
-```sh
-cd backend/cpp/llama-cpp
-mkdir -p llama.cpp/tools/grpc-server
-bash prepare.sh
-cd ../../..
-```
+`prepare.sh` is not idempotent: a second run reverses the patches (`patch` takes them as already applied) and the build then fails. `make grpc-server` runs it only when `llama.cpp/tools/grpc-server/` is missing or older than `llama.cpp/`, so after touching the checkout run `touch backend/cpp/llama-cpp/llama.cpp/tools/grpc-server`, or delete `backend/cpp/llama-cpp/llama.cpp` and start clean.
 
 ## 3. Build the Vulkan backend
 
@@ -107,7 +81,7 @@ Two non-obvious details, both of which produce a build that *looks* fine and beh
 
 - **`CMAKE_ARGS` must be exported, not passed on the make command line.** `backend/cpp/llama-cpp/Makefile` does `CMAKE_ARGS?=` and then several `CMAKE_ARGS+=`. A command-line variable assignment overrides those appends, silently dropping `-DGGML_VULKAN=1` itself. An environment variable seeds `?=` and keeps the appends.
 - **`-DGGML_METAL=OFF` is required.** In that Makefile, `BUILD_TYPE=vulkan` and the `Darwin` case are arms of a single if/else chain — so on macOS, choosing vulkan means the Darwin arm (the one that would have turned Metal off) never runs. ggml auto-enables Metal on macOS, and Metal then wins device 0 at runtime.
-- **`-DGGML_OPENMP=OFF` with Apple clang 21 (Command Line Tools) and Homebrew `libomp` 16.** That clang emits `__kmpc_dispatch_deinit`, which libomp 16 does not export, so the link fails with an undefined symbol from `libggml-base.a`. ggml's own thread pool replaces OpenMP; the model runs on the GPU, so nothing measurable is lost. Upgrading `libomp` is the other way out.
+- **`-DGGML_OPENMP=OFF` with Apple clang 21 (Command Line Tools) and Homebrew `libomp` 16.** That clang emits `__kmpc_dispatch_deinit`, which libomp 16 does not export, so the link fails with an undefined symbol from `libggml-base.a`. ggml's own thread pool replaces OpenMP; the model runs on the GPU, so nothing measurable is lost. Homebrew `libomp` 23 exports the symbol, so the flag is no longer needed with it; it is kept here because it costs nothing.
 
 Gate:
 
@@ -131,6 +105,8 @@ export DYLD_LIBRARY_PATH="$P/opt/molten-vk/lib:$P/opt/vulkan-loader/lib:$DYLD_LI
 # any "pick the biggest GPU" heuristic picks it -- and its matmul is numerically wrong
 # under MoltenVK.
 export GGML_VK_VISIBLE_DEVICES=0
+# The fork emulates integer dot on MoltenVK; on llama.cpp 2fff9e6ba that is 1.5-3x slower prefill.
+export GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1
 exec "$(dirname "$0")/grpc-server" "$@"
 EOF
 chmod +x backend/cpp/llama-cpp/run-vulkan.sh
@@ -205,6 +181,10 @@ make -C backend/go/stablediffusion-ggml JOBS="$(sysctl -n hw.ncpu)" stablediffus
 
 Gate: `otool -L backend/go/stablediffusion-ggml/libgosd-fallback.so` lists libvulkan and **no** `Metal.framework`.
 
+If an old `sources/stablediffusion-ggml.cpp` checkout is present from an earlier build, delete it (and `build*`) first: the Makefile clones the pinned commit only when that directory is missing, so a stale checkout silently builds the old version.
+
+On an Intel Mac the link used to fail on every `ibv_*` symbol: ggml-rpc enables its Apple RDMA transport whenever it finds `librdma`, and the macOS 26 SDK ships that library for arm64 only. The branch's Makefile now passes `-DGGML_RPC_RDMA=OFF` on Darwin x86_64.
+
 The backend is a child process like the llama.cpp one, so it needs its own wrapper carrying the MoltenVK environment. It resolves the library it dlopens through `SD_LIBRARY`:
 
 ```sh
@@ -215,6 +195,8 @@ D="$(cd "$(dirname "$0")" && pwd)"
 export VK_ICD_FILENAMES="$P/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json"
 export DYLD_LIBRARY_PATH="$D/lib:$P/opt/molten-vk/lib:$P/opt/vulkan-loader/lib:$DYLD_LIBRARY_PATH"
 export GGML_VK_VISIBLE_DEVICES=0
+# The fork emulates integer dot on MoltenVK; on llama.cpp 2fff9e6ba that is 1.5-3x slower prefill.
+export GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1
 export SD_LIBRARY="$D/libgosd-fallback.so"
 exec "$D/stablediffusion-ggml" "$@"
 WRAP
@@ -281,6 +263,6 @@ The app and its packaging script are in `contrib/macos-radeon-app/`. After build
 MODELS_SEED=/path/to/model-yamls contrib/macos-radeon-app/build-app.sh   # -> dist/macos-app/LocalAI-M.dmg
 ```
 
-`MODELS_SEED` is optional. The app passes `--addons-enabled=false`, which v4.12 needs to start when built with `make build`.
+`MODELS_SEED` is optional. The app passes `--addons-enabled=false`, which v4.12 and v5 need to start when built with `make build`.
 
 Result on this machine: a 367 MB `.app`, a 143 MB compressed DMG, ad-hoc signed (no Apple identity here, so it is not notarized — clear the quarantine bit on first launch with `xattr -dr com.apple.quarantine "/Applications/LocalAI M.app"`).

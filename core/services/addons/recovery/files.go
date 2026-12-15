@@ -16,7 +16,8 @@ import (
 	"sort"
 	"strings"
 
-	_ "github.com/mattn/go-sqlite3" // the driver of the backup and the integrity check
+	"github.com/mudler/LocalAI/pkg/addons/contract"
+	"github.com/mudler/LocalAI/pkg/atomicfile"
 )
 
 // FileEntry is one file of a backup.
@@ -38,6 +39,53 @@ var sqliteMagic = []byte("SQLite format 3\x00")
 // part of a backup.
 func scratchDir(name string) bool { return name == "exports" || name == "tmp" }
 
+// cacheSet is the set of cache folders an add-on declares (data.cache),
+// relative to its data directory with slashes. A backup leaves them out and a
+// restore gives them back empty. Invalid paths are dropped: the manifest was
+// validated, so only a tampered record could hold one.
+type cacheSet map[string]bool
+
+func newCacheSet(paths []string) cacheSet {
+	s := cacheSet{}
+	for _, p := range paths {
+		if contract.ValidDataPath(p) {
+			s[p] = true
+		}
+	}
+	return s
+}
+
+// skips reports whether the directory at rel (relative to the data root, in
+// the OS form) is a declared cache folder.
+func (s cacheSet) skips(rel string) bool { return len(s) > 0 && s[filepath.ToSlash(rel)] }
+
+// makeCacheDirs creates the cache folders empty below root. root is a fresh
+// staged copy, so a component that exists must be a real directory: a
+// symbolic link or a file there is refused rather than followed.
+func makeCacheDirs(root string, paths []string) error {
+	for _, p := range paths {
+		if !contract.ValidDataPath(p) {
+			return ErrBackupCorrupt
+		}
+		cur := root
+		for _, seg := range strings.Split(p, "/") {
+			cur = filepath.Join(cur, seg)
+			info, err := os.Lstat(cur)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				if err = os.Mkdir(cur, 0o700); err != nil {
+					return err
+				}
+			case err != nil:
+				return err
+			case !info.IsDir():
+				return fmt.Errorf("%w: cache folder %s is not a directory", ErrBackupCorrupt, p)
+			}
+		}
+	}
+	return nil
+}
+
 func isSQLite(path string) bool {
 	f, err := os.Open(path) // #nosec G304 -- path is under the add-on state root and is built from validated identifiers, never from a request
 	if err != nil {
@@ -54,13 +102,13 @@ func isSQLite(path string) bool {
 func sqliteDSN(path, mode string) string {
 	esc := url.PathEscape(path)
 	// PathEscape leaves ? and # escaped, which is what the URI form needs.
-	return "file:" + strings.ReplaceAll(esc, "%2F", "/") + "?mode=" + mode + "&_busy_timeout=5000"
+	return "file:" + strings.ReplaceAll(esc, "%2F", "/") + "?mode=" + mode + "&" + sqliteBusyTimeout
 }
 
 // vacuumInto writes a consistent standalone copy of the database at src. The
 // source is opened read-only, so a hot WAL is read and never rewritten.
 func vacuumInto(ctx context.Context, src, dst string) error {
-	db, err := sql.Open("sqlite3", sqliteDSN(src, "ro"))
+	db, err := sql.Open(sqliteDriver, sqliteDSN(src, "ro"))
 	if err != nil {
 		return err
 	}
@@ -76,7 +124,7 @@ func vacuumInto(ctx context.Context, src, dst string) error {
 // checkSQLite opens a database read-only and runs the integrity check. It
 // returns the schema version of the file.
 func checkSQLite(ctx context.Context, path string) (int64, error) {
-	db, err := sql.Open("sqlite3", sqliteDSN(path, "ro"))
+	db, err := sql.Open(sqliteDriver, sqliteDSN(path, "ro"))
 	if err != nil {
 		return 0, err
 	}
@@ -131,6 +179,11 @@ func syncPath(path string) error {
 		return err
 	}
 	err = f.Sync()
+	if err != nil && atomicfile.SyncDenied(err) {
+		// Windows: a read-only handle cannot FlushFileBuffers; the copy that
+		// produced the file already synced it through a writable handle.
+		err = nil
+	}
 	return errors.Join(err, f.Close())
 }
 
@@ -168,15 +221,21 @@ func copyPlain(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if _, err = io.Copy(out, in); err == nil {
+	if err = copySparse(in, out); err == nil {
 		err = out.Sync()
 	}
-	return errors.Join(err, out.Close())
+	err = errors.Join(err, out.Close())
+	if err != nil {
+		return errors.Join(err, os.Remove(dst))
+	}
+	return nil
 }
 
-// sizeOf adds up the regular files below root, for the storage estimate. A
-// missing root is empty. Scratch directories are not counted.
-func sizeOf(root string) (int64, error) {
+// sizeOf adds up the disk space the copies of the regular files below root
+// take, for the storage estimate. Holes of sparse files do not count, since
+// copyPlain does not allocate them. A missing root is empty. Scratch and cache
+// directories are not counted.
+func sizeOf(root string, cache cacheSet) (int64, error) {
 	var total int64
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -189,6 +248,9 @@ func sizeOf(root string) (int64, error) {
 			if p != root && scratchDir(d.Name()) {
 				return fs.SkipDir
 			}
+			if rel, rerr := filepath.Rel(root, p); rerr == nil && cache.skips(rel) {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if d.Type().IsRegular() {
@@ -196,7 +258,7 @@ func sizeOf(root string) (int64, error) {
 			if err != nil {
 				return err
 			}
-			total += info.Size()
+			total += copiedSize(info)
 		}
 		return nil
 	})
@@ -206,8 +268,9 @@ func sizeOf(root string) (int64, error) {
 // copyData copies the data directory src to dst (which must not exist) and
 // returns the entries, relative to dst, in path order. SQLite files are
 // written with VACUUM INTO, so the copy holds no WAL. Symbolic links and
-// scratch directories are skipped; the count of skipped links is returned.
-func copyData(ctx context.Context, src, dst, prefix string, step func() error) ([]FileEntry, int, error) {
+// scratch and cache directories are skipped; the count of skipped links is
+// returned. A cache folder that is a symbolic link is skipped as a link.
+func copyData(ctx context.Context, src, dst, prefix string, cache cacheSet, step func() error) ([]FileEntry, int, error) {
 	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return nil, 0, err
 	}
@@ -233,7 +296,7 @@ func copyData(ctx context.Context, src, dst, prefix string, step func() error) (
 			skipped++
 			return nil
 		case d.IsDir():
-			if scratchDir(d.Name()) {
+			if scratchDir(d.Name()) || cache.skips(rel) {
 				return fs.SkipDir
 			}
 			return os.MkdirAll(target, 0o700)

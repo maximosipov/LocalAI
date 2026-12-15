@@ -77,7 +77,7 @@ func (s *Service) registerSavedAgents() error {
 			if err := s.mayUseAgents(ctx, p); err != nil {
 				return session.Tool{}, false, err.Error()
 			}
-			return session.Tool{Description: listAgentsDescription, Schema: json.RawMessage(`{"type":"object","properties":{}}`),
+			return session.Tool{Personal: true, Description: listAgentsDescription, Schema: json.RawMessage(`{"type":"object","properties":{}}`),
 				// The user comes from the chat, never from the arguments.
 				Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
 					return s.listAgentsTool(ctx, p, c.Actor.ChatID)
@@ -157,7 +157,7 @@ func (s *Service) listAgentsTool(ctx context.Context, p, chatID string) (string,
 	if err := s.mayUseAgents(ctx, p); err != nil {
 		return "", err
 	}
-	chat, err := s.d.Store.GetChat(ctx, p, chatID)
+	chat, err := s.getChatEffective(ctx, p, chatID)
 	if err != nil {
 		return "", err
 	}
@@ -190,6 +190,10 @@ func (s *Service) listAgentsTool(ctx context.Context, p, chatID string) (string,
 			} else {
 				l.Folder = path.Base(sc.primary().path)
 			}
+		} else if a.ProjectID != "" {
+			// A project agent without folders is not usable: it never gets
+			// the whole home.
+			l.FolderMissing = true
 		}
 		out.Agents = append(out.Agents, l)
 	}

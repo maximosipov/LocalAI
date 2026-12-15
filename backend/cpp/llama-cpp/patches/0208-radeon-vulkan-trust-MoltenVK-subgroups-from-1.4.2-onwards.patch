@@ -1,0 +1,89 @@
+Author: Maxim Osipov <maxim.osipov@gmail.com>
+Adapted-by: rebased onto LLAMA_VERSION 2fff9e6ba for the Radeon Pro 5500M fork
+
+vulkan: trust MoltenVK subgroups from 1.4.2 onwards
+
+MoltenVK up to 1.4.1 reported subgroupSize 64 on AMD Macs while Metal runs
+32-wide SIMD groups. Every subgroup reduction therefore spanned the wrong
+lane count -- the single root cause behind all three workarounds here
+(arithmetic, shuffle, clustered), and behind issue 15846 itself. 1.4.2
+corrects the report; the driver now advertises subgroupSize 32 (min 32,
+max 32).
+
+With the workarounds off on 1.4.2, MUL_MAT, SSM_SCAN and GATED_DELTA_NET all
+pass. Gate them on driverVersion >= 10402 (MoltenVK encodes major*10000 +
+minor*100 + patch) so older drivers keep the safe path.
+GGML_VK_FORCE_MOLTENVK_WORKAROUNDS and GGML_VK_NO_MOLTENVK_WORKAROUNDS
+override in either direction.
+
+Measured, counterbalanced (Qwen3-4B-Instruct-2507 Q4_K_M, -ngl 99 -fa on):
+
+  workarounds on    pp512 59.4    tg128 40.3
+  workarounds off   pp512 59.4    tg128 40.8
+
+Flash attention stays on the subgroup-free path regardless: it is still
+wrong with subgroups on 1.4.2 (897 of 4759 cases fail at err 0.04-0.72).
+q8_0 mul_mat_vecq stays guarded for the same reason.
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 23 ++++++++++++++++++++---
+ 1 file changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 5d77ab3ea..3141fae8a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4,6 +4,21 @@
+ #define GGML_COMMON_IMPL_CPP
+ #include "ggml-common.h"
+ 
++// MoltenVK encodes its version as major*10000 + minor*100 + patch (1.4.2 -> 10402).
++// Up to 1.4.1 it reported subgroupSize 64 on AMD Macs while Metal runs 32-wide SIMD groups;
++// every subgroup reduction therefore spanned the wrong lane count, which is the single root
++// cause of the arithmetic/shuffle/clustered mistranslations. 1.4.2 corrects the report, and
++// MUL_MAT, SSM_SCAN and GATED_DELTA_NET all pass with those workarounds off.
++static bool mvk_subgroups_trustworthy(uint32_t driver_version) {
++    if (getenv("GGML_VK_FORCE_MOLTENVK_WORKAROUNDS")) {
++        return false;
++    }
++    if (getenv("GGML_VK_NO_MOLTENVK_WORKAROUNDS")) {
++        return true;
++    }
++    return driver_version >= 10402;
++}
++
+ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
+     vk::PhysicalDeviceProperties props = device.getProperties();
+ 
+@@ -5308,7 +5323,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+         // (UHD 630): the subgroup mul_mat_vec shaders produce numerically wrong matmul
+         // (test-backend-ops -o MUL_MAT: every case fails, err 2-11) -> token-salad. Disabling
+         // subgroup arithmetic routes Intel to the non-subgroup shaders AMD already uses here.
+-        if (device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) {
++        if ((device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) &&
++            !mvk_subgroups_trustworthy(props2.properties.driverVersion)) {
+             device->subgroup_arithmetic = false;
+         }
+ #endif
+@@ -5326,7 +5342,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+         // to CPU. The bug it guards against, issue 15846, is about subgroup *arithmetic*.
+         // Knob to test whether shuffle is actually mistranslated here or was disabled with it.
+         if ((device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) &&
+-            !getenv("GGML_VK_ENABLE_SUBGROUP_SHUFFLE")) {
++            !mvk_subgroups_trustworthy(props2.properties.driverVersion)) {
+             device->subgroup_shuffle = false;
+         }
+ #endif
+@@ -5349,7 +5365,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+         // off (MoltenVK reports integerDotProduct4x8BitPackedSignedAccelerated = false), and
+         // the other consumer of this flag, the clustered flash-attention reduction, is
+         // additionally gated on subgroup_arithmetic, which is cleared above.
+-        if (device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) {
++        if ((device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) &&
++            !mvk_subgroups_trustworthy(props2.properties.driverVersion)) {
+             device->subgroup_clustered = false;
+         }
+ #endif
+-- 
+2.41.0
+

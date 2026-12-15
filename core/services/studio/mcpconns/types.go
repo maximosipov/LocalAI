@@ -65,7 +65,21 @@ type Connector struct {
 	// the sealed value.
 	HasToken, HasHeaders, HasEnv bool
 	Enabled                      bool
-	Created, Updated             time.Time
+	// AgentsOnly keeps the connector out of a chat with no agent: only a saved
+	// agent that names it gets its tools. It is kept apart from Enabled because
+	// an agent cannot use a switched-off connector, so a connector made for one
+	// agent would otherwise land in every plain chat.
+	AgentsOnly       bool
+	Created, Updated time.Time
+	// PluginInstallID and PluginServer name the plugin install and the MCP
+	// server of a connector that a plugin owns. The server keeps such a
+	// connector in step with the plugin; its owner cannot edit it.
+	// PluginDigest is the package it was made from. All three are empty for
+	// a connector the user made.
+	PluginInstallID, PluginServer, PluginDigest string
+	// PluginRevision is the revision of the person's plugin settings it was
+	// made from.
+	PluginRevision string
 }
 
 // Secrets is what is sealed.
@@ -73,6 +87,9 @@ type Secrets struct {
 	Token   string            `json:"token,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
+	// Redact are secret values that are only a part of a header, from the
+	// settings of a plugin. Redaction knows them on their own.
+	Redact []string `json:"redact,omitempty"`
 }
 
 // Store keeps connectors.
@@ -84,6 +101,9 @@ type Store interface {
 	List(ctx context.Context, owner string) ([]Connector, error)
 	// Delete is not an error when the connector does not exist.
 	Delete(ctx context.Context, id string) error
+	// ListPlugin returns the connectors of every user that a plugin install
+	// owns.
+	ListPlugin(ctx context.Context, installID string) ([]Connector, error)
 }
 
 // ErrNameTaken is the error of a name another connector of the owner has. It

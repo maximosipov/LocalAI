@@ -9,7 +9,7 @@
 # recipe is a make target (not a prepare.sh) so 'make purge && make' is a clean
 # rebuild and so the bump bot can see the pin.
 
-AUDIO_CPP_VERSION?=c0cd77fa80285f8113883e0de06ffc781cf502f6
+AUDIO_CPP_VERSION?=a9484955f961149625fbee51774b23cf0d18876b
 AUDIO_CPP_REPO?=https://github.com/0xShug0/audio.cpp
 
 CURRENT_MAKEFILE_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
@@ -82,7 +82,7 @@ else ifeq ($(BUILD_TYPE),hipblas)
     ROCM_PATH ?= /opt/rocm
     export CXX=$(ROCM_HOME)/llvm/bin/clang++
     export CC=$(ROCM_HOME)/llvm/bin/clang
-    AMDGPU_TARGETS ?= gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1101,gfx1102,gfx1151,gfx1200,gfx1201
+    AMDGPU_TARGETS ?= gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1101,gfx1102,gfx1103,gfx1150,gfx1151,gfx1152,gfx1153,gfx1200,gfx1201
     # audio.cpp forwards GPU_TARGETS to CMake's semicolon-delimited HIP list.
     comma := ,
     HIP_TARGETS := $(subst $(comma),;,$(AMDGPU_TARGETS))
@@ -146,9 +146,15 @@ endif
 .PHONY: all grpc-server package test test-engine clean purge
 all: grpc-server
 
-# Clone the upstream source at the pinned commit. The directory is the target
-# so make only re-clones when it is missing. After bumping AUDIO_CPP_VERSION,
-# run 'make purge && make' to refetch.
+# Clone the upstream source at the pinned commit, then apply patches/*.patch
+# in name order. The directory is the target so make only re-clones when it is
+# missing. After bumping AUDIO_CPP_VERSION, run 'make purge && make' to refetch.
+#
+# A patch that does not apply fails the target, loudly, instead of surfacing
+# later as a compile error or as a silently unpatched build. The checkout is
+# removed on that failure, because the directory is the target: if it stayed,
+# the next make would take it as up to date and build it without the patch.
+# git apply is used rather than patch(1) because git is already needed here.
 audio.cpp:
 	mkdir -p audio.cpp
 	cd audio.cpp && \
@@ -156,6 +162,14 @@ audio.cpp:
 	git remote add origin $(AUDIO_CPP_REPO) && \
 	git fetch --depth 1 origin $(AUDIO_CPP_VERSION) && \
 	git checkout FETCH_HEAD
+	@for p in $(sort $(wildcard $(CURRENT_MAKEFILE_DIR)patches/*.patch)); do \
+		echo "Applying patch $$(basename $$p)"; \
+		git -C audio.cpp apply --verbose "$$p" || { \
+			echo "audio-cpp: $$(basename $$p) does not apply to audio.cpp $(AUDIO_CPP_VERSION); update or drop it" >&2; \
+			rm -rf audio.cpp; \
+			exit 1; \
+		}; \
+	done
 
 grpc-server: audio.cpp
 	mkdir -p $(BUILD_DIR)

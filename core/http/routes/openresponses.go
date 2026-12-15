@@ -17,6 +17,29 @@ func RegisterOpenResponsesRoutes(app *echo.Echo,
 	re *middleware.RequestExtractor,
 	application *application.Application) {
 
+	// Keep responses, their events and their leases in the database when there
+	// is one, so a restart does not lose a background run and any replica can
+	// serve a resume. Without a database the store stays in memory.
+	if db := application.AuthDB(); db != nil {
+		store := openresponses.GetGlobalStore()
+		if err := store.EnableDurable(db, openresponses.DurableOptions{Token: application.InstanceID()}); err != nil {
+			xlog.Error("Failed to enable the durable Open Responses store; keeping it in memory", "error", err)
+		} else {
+			store.StartMaintenance(application.ApplicationConfig().Context, application.Distributed() != nil)
+		}
+	}
+
+	// The store's TTL follows the setting, from a save on this frontend or
+	// from the cluster settings.
+	application.AddSettingsHook(func(s config.RuntimeSettings) {
+		if s.OpenResponsesStoreTTL == nil {
+			return
+		}
+		ttl := application.ApplicationConfig().OpenResponsesStoreTTL
+		openresponses.GetGlobalStore().SetTTL(ttl)
+		xlog.Info("Updated Open Responses store TTL", "ttl", ttl)
+	})
+
 	// Agent control for distributed MCP tool routing (nil when not in distributed mode)
 	var agentControl mcpTools.AgentControl
 	if d := application.Distributed(); d != nil {
@@ -28,7 +51,7 @@ func RegisterOpenResponsesRoutes(app *echo.Echo,
 		// creator 404s, and the cancel never reaches the CancelFunc (#10993).
 		// Standalone deployments skip this entirely and stay process-local.
 		if err := openresponses.GetGlobalStore().EnableDistributed(
-			application.ApplicationConfig().Context, d.Nats, application.InstanceID()); err != nil {
+			application.ApplicationConfig().Context, d.Broadcaster, application.InstanceID()); err != nil {
 			xlog.Error("Failed to enable cross-replica Open Responses store", "error", err)
 		}
 	}
@@ -76,6 +99,7 @@ func openResponsesMiddleware(re *middleware.RequestExtractor, application *appli
 		re.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_CHAT)),
 		re.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.OpenResponsesRequest) }),
 		setOpenResponsesRequestContext(re),
+		middleware.AdmissionControl(application.AdmissionLimiter(), application.PIIEvents()),
 		// PII filtering runs once the model config is resolved and merged
 		// (it gates on the served model's pii block), and before the handler
 		// turns the input items into prompt messages. Without it, content

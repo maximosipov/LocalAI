@@ -7,7 +7,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,11 +27,12 @@ type jsonStore struct {
 }
 
 type jsonData struct {
-	Triggers map[string]Trigger   `json:"triggers"`
-	Runs     []Run                `json:"runs"` // in claim order
-	Cursor   int64                `json:"cursor"`
-	HasCur   bool                 `json:"has_cursor"`
-	LastDue  map[string]time.Time `json:"last_due"`
+	Triggers map[string]Trigger     `json:"triggers"`
+	Runs     []Run                  `json:"runs"` // in claim order
+	Cursor   int64                  `json:"cursor"`
+	HasCur   bool                   `json:"has_cursor"`
+	LastDue  map[string]time.Time   `json:"last_due"`
+	Events   map[string]EventCursor `json:"events,omitempty"`
 }
 
 // NewJSON returns a Store. With an empty dir it keeps everything in memory.
@@ -77,6 +80,15 @@ func utc(t time.Time) time.Time {
 
 func normTrigger(t Trigger) Trigger {
 	t.Since, t.OutcomeAt = utc(t.Since), utc(t.OutcomeAt)
+	if t.Watch != nil {
+		w := *t.Watch
+		t.Watch = &w
+	}
+	if t.Reminder != nil {
+		r := *t.Reminder
+		r.Anchor, r.At, r.SnoozedTo, r.Skipped = utc(r.Anchor), utc(r.At), utc(r.SnoozedTo), utc(r.Skipped)
+		t.Reminder = &r
+	}
 	t.Route.ProposedAt, t.Route.Expires, t.Route.Until = utc(t.Route.ProposedAt), utc(t.Route.Expires), utc(t.Route.Until)
 	return t
 }
@@ -89,8 +101,26 @@ func normRun(r Run) Run {
 func (s *jsonStore) PutTrigger(_ context.Context, t Trigger) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if t.IsReminder() {
+		for id, o := range s.d.Triggers {
+			if id != t.ID && o.IsReminder() && o.Reminder.ParentID == t.Reminder.ParentID && o.Reminder.Key == t.Reminder.Key {
+				return ErrDuplicate
+			}
+		}
+		// Compare and set the version, as the database store does.
+		var stored int64
+		if o, ok := s.d.Triggers[t.ID]; ok && o.Reminder != nil && !o.IsChange() {
+			stored = o.Reminder.Rev
+		}
+		if _, ok := s.d.Triggers[t.ID]; ok && stored != t.Reminder.Rev {
+			return ErrConflict
+		}
+		rem := *t.Reminder
+		rem.Rev = stored + 1
+		t.Reminder = &rem
+	}
 	old, had := s.d.Triggers[t.ID]
-	s.d.Triggers[t.ID] = normTrigger(t)
+	s.d.Triggers[t.ID] = copyTrigger(t)
 	if err := s.save(); err != nil {
 		if had {
 			s.d.Triggers[t.ID] = old
@@ -149,7 +179,7 @@ func (s *jsonStore) GetTrigger(_ context.Context, id string) (Trigger, error) {
 	if !ok {
 		return Trigger{}, ErrNotFound
 	}
-	return t, nil
+	return copyTrigger(t), nil
 }
 
 func (s *jsonStore) triggersWhere(keep func(Trigger) bool, less func(a, b Trigger) bool) []Trigger {
@@ -158,7 +188,7 @@ func (s *jsonStore) triggersWhere(keep func(Trigger) bool, less func(a, b Trigge
 	var out []Trigger
 	for _, t := range s.d.Triggers {
 		if keep(t) {
-			out = append(out, t)
+			out = append(out, copyTrigger(t))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return less(out[i], out[j]) })
@@ -241,6 +271,65 @@ func (s *jsonStore) SetRunStatus(_ context.Context, r Run) error {
 	return ErrNotFound
 }
 
+func (s *jsonStore) AppendRunPayload(_ context.Context, runID, payload string, keep int, trace string, hops int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, x := range s.d.Runs {
+		if x.ID != runID {
+			continue
+		}
+		if x.Status != StatusQueued {
+			return ErrNotFound
+		}
+		prev := x
+		x.Payload = MergePayload(x.Payload, payload, keep)
+		if hops > x.Hops {
+			x.Trace, x.Hops = trace, hops
+		}
+		s.d.Runs[i] = x
+		if err := s.save(); err != nil {
+			s.d.Runs[i] = prev
+			return err
+		}
+		return nil
+	}
+	return ErrNotFound
+}
+
+func (s *jsonStore) ClearRunPayload(_ context.Context, runID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, x := range s.d.Runs {
+		if x.ID != runID {
+			continue
+		}
+		if x.Payload == "" {
+			return nil
+		}
+		prev := x
+		x.Payload = ""
+		s.d.Runs[i] = x
+		if err := s.save(); err != nil {
+			s.d.Runs[i] = prev
+			return err
+		}
+		return nil
+	}
+	return ErrNotFound
+}
+
+func (s *jsonStore) LastStarted(_ context.Context, triggerID string) (time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var last time.Time
+	for _, x := range s.d.Runs {
+		if x.TriggerID == triggerID && x.Started.After(last) {
+			last = x.Started
+		}
+	}
+	return last, nil
+}
+
 func (s *jsonStore) ListRuns(_ context.Context, triggerID string, limit int) ([]Run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -304,6 +393,17 @@ func (s *jsonStore) RunningRuns(context.Context) ([]Run, error) {
 }
 func (s *jsonStore) QueuedRuns(context.Context) ([]Run, error) { return s.byStatus(StatusQueued), nil }
 
+func (s *jsonStore) RunByKey(_ context.Context, triggerID, dueKey string) (Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, r := range s.d.Runs {
+		if r.TriggerID == triggerID && r.DueKey == dueKey {
+			return r, nil
+		}
+	}
+	return Run{}, ErrNotFound
+}
+
 func (s *jsonStore) RunByChat(_ context.Context, chatID string) (Run, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -315,12 +415,24 @@ func (s *jsonStore) RunByChat(_ context.Context, chatID string) (Run, error) {
 	return Run{}, ErrNotFound
 }
 
+func (s *jsonStore) CountHandledSince(_ context.Context, triggerID string, since time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, r := range s.d.Runs {
+		if r.TriggerID == triggerID && r.Status == StatusHandled && !r.Due.Before(since) {
+			n++
+		}
+	}
+	return n, nil
+}
+
 func (s *jsonStore) CountRunsSince(_ context.Context, triggerID string, since time.Time) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
 	for _, r := range s.d.Runs {
-		if r.TriggerID == triggerID && r.Status != StatusSkipped && !r.Due.Before(since) {
+		if r.TriggerID == triggerID && r.Status != StatusSkipped && r.Status != StatusHandled && !r.Due.Before(since) {
 			n++
 		}
 	}
@@ -365,4 +477,92 @@ func (s *jsonStore) SetLastDue(_ context.Context, id string, t time.Time) error 
 		return err
 	}
 	return nil
+}
+
+func (s *jsonStore) EventCursors(_ context.Context) ([]EventCursor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := slices.Collect(maps.Values(s.d.Events))
+	sortCursors(out)
+	return out, nil
+}
+
+func (s *jsonStore) PutEventCursor(_ context.Context, c EventCursor) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c.Polled, c.Next, c.FailingSince = utc(c.Polled), utc(c.Next), utc(c.FailingSince)
+	return s.setCursor(c.Key, &c)
+}
+
+func (s *jsonStore) DeleteEventCursor(_ context.Context, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.setCursor(key, nil)
+}
+
+// setCursor writes or removes one cursor and puts it back when the file
+// cannot be written. The caller holds mu.
+func (s *jsonStore) setCursor(key string, c *EventCursor) error {
+	prev, had := s.d.Events[key]
+	if s.d.Events == nil {
+		s.d.Events = map[string]EventCursor{}
+	}
+	if c == nil {
+		delete(s.d.Events, key)
+	} else {
+		s.d.Events[key] = *c
+	}
+	if err := s.save(); err != nil {
+		if had {
+			s.d.Events[key] = prev
+		} else {
+			delete(s.d.Events, key)
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *jsonStore) ReminderByKey(_ context.Context, parentID, key string) (Trigger, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.d.Triggers {
+		if t.IsReminder() && t.Reminder.ParentID == parentID && t.Reminder.Key == key {
+			return copyTrigger(t), nil
+		}
+	}
+	return Trigger{}, ErrNotFound
+}
+
+func (s *jsonStore) Reminders(_ context.Context, parentID string) ([]Trigger, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Trigger
+	for _, t := range s.d.Triggers {
+		if t.IsReminder() && t.Reminder.ParentID == parentID {
+			out = append(out, copyTrigger(t))
+		}
+	}
+	slices.SortFunc(out, func(a, b Trigger) int { return strings.Compare(a.ID, b.ID) })
+	return out, nil
+}
+
+// copyTrigger gives a trigger that shares no pointer and no slice with t, so
+// a caller that changes a trigger it read or wrote does not change the store.
+func copyTrigger(t Trigger) Trigger {
+	t = normTrigger(t)
+	t.Matches, t.Acts = slices.Clone(t.Matches), slices.Clone(t.Acts)
+	t.Conditions, t.Fields = slices.Clone(t.Conditions), slices.Clone(t.Fields)
+	t.Setup = maps.Clone(t.Setup)
+	if t.Capture != nil {
+		c := *t.Capture
+		t.Capture = &c
+	}
+	if t.Watch != nil {
+		t.Watch.Types = slices.Clone(t.Watch.Types)
+	}
+	if t.Reminder != nil {
+		t.Reminder.Following = slices.Clone(t.Reminder.Following)
+	}
+	return t
 }

@@ -11,7 +11,7 @@ const at = (mins) => new Date(T0 - mins * 60_000).toISOString()
 
 function seed() {
   return [
-    { path: '/Projects', name: 'Projects', kind: 'dir', size: 0, version: 1, rev: 1, modified: at(600) },
+    { path: '/Projects', name: 'Projects', kind: 'dir', size: 0, version: 1, rev: 1, modified: at(600), managed: 'projects' },
     { path: '/archive', name: 'archive', kind: 'dir', size: 0, version: 1, rev: 2, modified: at(30) },
     { path: '/b-report.pdf', name: 'b-report.pdf', kind: 'file', size: 300_000, version: 1, rev: 3, modified: at(5) },
     { path: '/a-notes.md', name: 'a-notes.md', kind: 'file', size: 10, version: 1, rev: 4, modified: at(60 * 48) },
@@ -24,10 +24,16 @@ function seed() {
 // stubFs answers the files API from an array that the moves, deletes, renames
 // and uploads change, and records every call.
 async function stubFs(page, { entries = seed(), maxFileSize = 0 } = {}) {
-  const fs = { entries, calls: [], trash: [], rev: 100 }
+  const fs = { entries, calls: [], trash: [], history: [], rev: 100 }
   const parent = (p) => p.slice(0, p.lastIndexOf('/')) || '/'
   const name = (p) => p.slice(p.lastIndexOf('/') + 1)
   await page.route(/\/api\/chats\/files\/trash(\?.*)?$/, route => route.fulfill({ json: { entries: fs.trash } }))
+  await page.route(/\/api\/chats\/files\/history(\?.*)?$/, route => {
+    const params = new URL(route.request().url()).searchParams
+    const path = params.get('path') || '/'
+    const entries = fs.history.filter(h => h.ops.some(op => op.path === path || op.path.startsWith(path === '/' ? '/' : `${path}/`)))
+    return route.fulfill({ json: { entries: entries.slice(0, Number(params.get('limit') || 50)) } })
+  })
   await page.route(/\/api\/chats\/files\/undo(\?.*)?$/, route => {
     const { rev } = route.request().postDataJSON()
     fs.calls.push(['undo', rev])
@@ -77,7 +83,10 @@ async function stubFs(page, { entries = seed(), maxFileSize = 0 } = {}) {
       fs.calls.push(['delete', path])
       const e = fs.entries.find(x => x.path === path)
       fs.entries = fs.entries.filter(x => x !== e)
-      fs.trash.unshift({ rev: ++fs.rev, title: `Delete ${path}`, at: new Date().toISOString(), paths: [path], entry: e })
+      // DELETE only acknowledges success. Undo gets this same revision from folder history.
+      const change = { rev: ++fs.rev, title: `Delete ${path}`, at: new Date().toISOString() }
+      fs.trash.unshift({ ...change, paths: [path], entry: e })
+      fs.history.unshift({ ...change, kind: 'user', ops: [{ kind: 'delete', path }] })
       return route.fulfill({ json: { deleted: true } })
     }
     const list = path === '/' ? fs.entries.filter(e => parent(e.path) === '/') : []
@@ -99,17 +108,17 @@ test.describe('Files: browsing, selection and actions', () => {
     await stubFs(page)
     await page.goto('/app/files')
     await expect(page.getByTestId('ws-row')).toHaveCount(7)
-    expect(await names(page)).toEqual(['archive', 'Projects', 'a-notes.md', 'b-report.pdf', 'c-budget.xlsx', 'Note 2.txt', 'Note 10.txt'])
+    expect(await names(page)).toEqual(['archive', 'a-notes.md', 'b-report.pdf', 'c-budget.xlsx', 'Note 2.txt', 'Note 10.txt', 'Projects'])
     await expect(page.getByRole('columnheader', { name: 'Name' })).toHaveAttribute('aria-sort', 'ascending')
 
     await page.getByTestId('ws-sort-size').click()
     await expect(page.getByRole('columnheader', { name: 'Size' })).toHaveAttribute('aria-sort', 'descending')
-    expect(await names(page)).toEqual(['archive', 'Projects', 'b-report.pdf', 'c-budget.xlsx', 'Note 2.txt', 'Note 10.txt', 'a-notes.md'])
+    expect(await names(page)).toEqual(['archive', 'b-report.pdf', 'c-budget.xlsx', 'Note 2.txt', 'Note 10.txt', 'a-notes.md', 'Projects'])
     await page.getByTestId('ws-sort-size').click()
     await expect(page.getByRole('columnheader', { name: 'Size' })).toHaveAttribute('aria-sort', 'ascending')
 
     await page.getByTestId('ws-sort-modified').click()
-    expect(await names(page)).toEqual(['archive', 'Projects', 'c-budget.xlsx', 'Note 10.txt', 'Note 2.txt', 'b-report.pdf', 'a-notes.md'])
+    expect(await names(page)).toEqual(['archive', 'c-budget.xlsx', 'Note 10.txt', 'Note 2.txt', 'b-report.pdf', 'a-notes.md', 'Projects'])
     const modified = row(page, 'b-report.pdf').locator('.ws-cell--modified')
     await expect(modified).toHaveText('5 minutes ago')
     await expect(modified).toHaveAttribute('title', /2026/)
@@ -190,7 +199,8 @@ test.describe('Files: browsing, selection and actions', () => {
 
     await bar.getByRole('button', { name: 'Move to Trash' }).click()
     await expect(page.getByTestId('ws-row')).toHaveCount(3)
-    expect(fs.calls.filter(c => c[0] === 'delete').map(c => c[1])).toEqual(['/a-notes.md', '/b-report.pdf', '/c-budget.xlsx', '/Note 10.txt'])
+    // The rows leave at once; the deletes reach the server one after the other.
+    await expect.poll(() => fs.calls.filter(c => c[0] === 'delete').map(c => c[1])).toEqual(['/a-notes.md', '/b-report.pdf', '/c-budget.xlsx', '/Note 10.txt'])
     await page.getByTestId('ws-toast').filter({ hasText: '4 items moved to the Trash.' }).getByRole('button', { name: 'Undo' }).click()
     await expect(page.getByTestId('ws-row')).toHaveCount(7)
     expect(fs.calls.filter(c => c[0] === 'undo')).toHaveLength(4)
@@ -213,7 +223,7 @@ test.describe('Files: browsing, selection and actions', () => {
     await page.goto('/app/files')
     await row(page, 'archive').focus()
     await page.keyboard.press('ArrowDown')
-    await expect(row(page, 'Projects')).toBeFocused()
+    await expect(row(page, 'a-notes.md')).toBeFocused()
     await page.keyboard.press('Shift+ArrowDown')
     await expect(page.getByTestId('ws-selection-bar')).toContainText('2 selected')
     await page.keyboard.press('Escape')
@@ -337,6 +347,9 @@ test.describe('Files: browsing, selection and actions', () => {
   test('asks before an upload replaces a file: Replace, Keep both or Skip', async ({ page }) => {
     const fs = await stubFs(page)
     await page.goto('/app/files')
+    // The names are checked against the folder the page has read: choose the
+    // files after the list is there, or there is nothing to clash with.
+    await expect(page.getByTestId('ws-row')).toHaveCount(7)
     const input = page.getByTestId('ws-file-input')
     const files = [{ name: 'a-notes.md', mimeType: 'text/plain', buffer: Buffer.from('new') }, { name: 'fresh.txt', mimeType: 'text/plain', buffer: Buffer.from('x') }]
 
@@ -359,6 +372,8 @@ test.describe('Files: browsing, selection and actions', () => {
   test('refuses a file over the server limit before sending it, and says the limit', async ({ page }) => {
     const fs = await stubFs(page, { maxFileSize: 1024 })
     await page.goto('/app/files')
+    // The limit comes with the list: choose the file after the list is there.
+    await expect(page.getByTestId('ws-row')).toHaveCount(7)
     await page.getByTestId('ws-file-input').setInputFiles({ name: 'huge.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(4096) })
     const up = page.getByTestId('ws-upload-row').filter({ hasText: 'huge.bin' })
     await expect(up).toContainText('Larger than the 1.0 KB limit of this server.')

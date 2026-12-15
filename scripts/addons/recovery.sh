@@ -59,7 +59,7 @@ run_go() {
     shift
     report="$cache/logs/recovery-$name.json"
     rm -f "$report"
-    go test -count=1 -p 2 -tags auth "$@" -ginkgo.json-report="$report" >"$cache/logs/recovery-$name.log" 2>&1 || { tail -40 "$cache/logs/recovery-$name.log" >&2; exit 1; }
+    go test -count=1 -p 2 -tags auth,nosqlite,purego_utp "$@" -ginkgo.json-report="$report" >"$cache/logs/recovery-$name.log" 2>&1 || { tail -40 "$cache/logs/recovery-$name.log" >&2; exit 1; }
     go_cases "$report"
 }
 run_go package ./core/services/addons/recovery
@@ -70,7 +70,7 @@ run_go owner ./tests/addons/recovery
 # 3. The real owner, the real Tables executable, the built package.
 node "$pkg/build.mjs" >"$cache/logs/recovery-build.log" 2>&1 || { cat "$cache/logs/recovery-build.log" >&2; exit 1; }
 tables_exe="$cache/tmp/recovery-exe"
-CGO_ENABLED=1 go build -p 2 -o "$tables_exe" ./addons/tables/cmd/tables
+CGO_ENABLED=0 go build -p 2 -o "$tables_exe" ./addons/tables/cmd/tables
 fixture_dir="$cache/tmp/recovery-fixture"
 rm -rf "$fixture_dir"
 mkdir -p "$fixture_dir/tables"
@@ -78,19 +78,18 @@ cp "$root/addons/tables/manifest.json" "$fixture_dir/tables/manifest.json"
 cp -R "$pkg/dist/ui" "$fixture_dir/tables/ui"
 cp -R "$root/addons/tables/skills" "$fixture_dir/tables/skills"
 
-free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
-named_port=$(free_port)
+port_file="$fixture_dir/server.port"
 creds="$cache/logs/recovery-credentials.json"
 rm -f "$creds"
 shots=${RECOVERY_SHOTS:-}
 trap 'kill "$named" 2>/dev/null || true; wait "$named" 2>/dev/null || true; rm -rf "$fixture_dir" "$tables_exe"' EXIT HUP INT TERM
 named=0
-"$root/tests/e2e-ui/ui-test-server" --mock-backend="$root/tests/e2e/mock-backend/mock-backend" --port="$named_port" \
+"$root/tests/e2e-ui/ui-test-server" --mock-backend="$root/tests/e2e/mock-backend/mock-backend" --port=0 --port-file="$port_file" \
     --addons-fixture="$fixture_dir" --addon-executable="$tables_exe" --fixture-out="$creds" \
     --fixture-enable=tables@0.1.0 >"$cache/logs/recovery-server.log" 2>&1 &
 named=$!
 i=0
-until [ -s "$creds" ] && python3 -I -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:$named_port/readyz',timeout=1)" 2>/dev/null; do
+until [ -s "$creds" ] && [ -s "$port_file" ] && read -r named_port <"$port_file" && python3 -I -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:$named_port/readyz',timeout=1)" 2>/dev/null; do
     i=$((i + 1))
     kill -0 "$named" 2>/dev/null || { echo 'UI test server exited' >&2; tail -20 "$cache/logs/recovery-server.log" >&2; exit 1; }
     [ "$i" -lt 180 ] || { echo 'UI test server readiness timed out' >&2; exit 1; }

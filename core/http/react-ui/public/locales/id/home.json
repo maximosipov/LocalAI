@@ -22,19 +22,19 @@
     "nodesLabel": "Nodes"
   },
   "assistant": {
-    "title": "Kelola LocalAI melalui obrolan",
-    "description": "Instal model, ganti backend, edit konfigurasi dan periksa status dengan berbicara pada LocalAI.",
+    "title": "Kelola {{appName}} melalui obrolan",
+    "description": "Instal model, ganti backend, edit konfigurasi dan periksa status dengan berbicara pada {{appName}}.",
     "open": "Buka asisten",
-    "tooltip": "Kelola LocalAI melalui obrolan",
+    "tooltip": "Kelola {{appName}} melalui obrolan",
     "noModel": "Pilih model obrolan terlebih dahulu.",
     "startFailed": "Tidak dapat memulai obrolan asisten: {{message}}",
-    "chatTitle": "Asisten LocalAI"
+    "chatTitle": "Asisten {{appName}}"
   },
   "input": {
     "placeholder": "Pesan...",
-    "attachImage": "Lampirkan gambar",
-    "attachAudio": "Lampirkan audio",
     "attachFile": "Lampirkan file",
+    "dropFiles": "Lepas file untuk dilampirkan",
+    "dropFilesNote": "Lepas file untuk melampirkannya ke pesan.",
     "enterToSend": "Enter untuk mengirim",
     "selectModelFirst": "Pilih model terlebih dahulu",
     "sendMessage": "Kirim pesan",
@@ -60,7 +60,11 @@
     "count_other": "{{count}} model dimuat",
     "stop": "Hentikan model",
     "stopAll": "Hentikan semua",
-    "serving": "Serving"
+    "serving": "Serving",
+    "menu": "Tindakan untuk {{name}}",
+    "edit": "Edit konfigurasi",
+    "logs": "Log",
+    "openLogs": "Buka log {{name}}"
   },
   "stopDialog": {
     "title": "Hentikan Model",
@@ -82,17 +86,23 @@
       "step2Title": "Instal Model",
       "step2Body": "Klik instal untuk mengunduh dan mengonfigurasinya secara otomatis.",
       "step3Title": "Mulai Mengobrol",
-      "step3Body": "Mengobrol dengan model Anda langsung dari peramban atau gunakan API."
+      "step3Body": "Mengobrol dengan model Anda langsung dari peramban atau gunakan API.",
+      "step4Title": "Siapkan agen Anda",
+      "step4Body": "Buat kunci API, lalu hubungkan agen pemrograman: {{agents}}. Panduan mengisi alamat dan kunci untuk Anda.",
+      "step5Title": "Perluas {{appName}} dengan add-on",
+      "step5Body": "Add-on menambah kemampuan baru. Pasang dari pustaka."
     },
     "browseGallery": "Jelajahi Galeri Model",
     "importModel": "Impor Model",
     "docs": "Dokumentasi",
     "noModelsTitle": "Tidak Ada Model yang Tersedia",
-    "noModelsBody": "Belum ada model yang terinstal. Hubungi administrator Anda untuk menyiapkan model agar Anda dapat mulai mengobrol."
+    "noModelsBody": "Belum ada model yang terinstal. Hubungi administrator Anda untuk menyiapkan model agar Anda dapat mulai mengobrol.",
+    "connectAgents": "Hubungkan agen pemrograman",
+    "browseAddons": "Jelajahi add-on"
   },
   "connect": {
     "title": "Satu endpoint, semua API",
-    "subtitle": "LocalAI menyediakan API miliknya sendiri yang lengkap — pembuatan gambar & video, depth, deteksi objek, reranking, audio, pengenalan wajah & suara, serta suara realtime melalui WebRTC dan WebSocket. Selain itu, lapisan kompatibilitas drop-in membuat aplikasi apa pun yang dibuat untuk OpenAI, Anthropic, Ollama, atau OpenAI Responses bekerja tanpa perubahan.",
+    "subtitle": "{{appName}} menyediakan API miliknya sendiri yang lengkap — pembuatan gambar & video, depth, deteksi objek, reranking, audio, pengenalan wajah & suara, serta suara realtime melalui WebRTC dan WebSocket. Selain itu, lapisan kompatibilitas drop-in membuat aplikasi apa pun yang dibuat untuk OpenAI, Anthropic, Ollama, atau OpenAI Responses bekerja tanpa perubahan.",
     "nativeTitle": "API native",
     "compatTitle": "Kompatibilitas drop-in",
     "apiReference": "Referensi API lengkap",
@@ -100,7 +110,8 @@
     "copied": "Disalin",
     "browse": "Jelajahi API",
     "hide": "Sembunyikan endpoint",
-    "dismiss": "Abaikan"
+    "dismiss": "Abaikan",
+    "agentsLink": "Hubungkan agen pemrograman: buat kunci API dan salin konfigurasinya"
   },
   "jump": {
     "heading": "Jump back in",
@@ -130,8 +141,8 @@
       "desc": "Server MCP yang bisa dipakai obrolan Anda"
     },
     "memory": {
-      "label": "Memori",
-      "desc": "Koleksi yang bisa dicari obrolan Anda"
+      "label": "Pengetahuan",
+      "desc": "Pengetahuan yang bisa dicari obrolan Anda"
     },
     "complete": "lengkapi"
   },
@@ -139,7 +150,15 @@
     "appUnavailable": "Aplikasi tidak lagi tersedia.",
     "addonsDownTitle": "Add-on tidak merespons saat ini",
     "addonsDownBody": "{{name}} adalah add-on. Coba lagi sebentar lagi.",
-    "addonsRetry": "Coba lagi"
+    "addonsRetry": "Coba lagi",
+    "setupDownTitle": "Penyiapan tidak tersedia saat ini",
+    "setupDownBody": "{{appName}} tidak dapat membuka halaman penyiapan add-on {{name}}. Anda tetap dapat memakai {{appName}}. Penyiapan belum selesai sampai add-on berjalan.",
+    "setupOpenTitle": "Penyiapan belum selesai",
+    "setupOpenBody": "Add-on {{name}} masih perlu menyiapkan server {{appName}} ini.",
+    "setupRetry": "Coba lagi",
+    "setupAddons": "Buka Add-on",
+    "setupContinue": "Lanjutkan penyiapan",
+    "setupSkip": "Lewati dulu"
   },
   "picker": {
     "aliasOf": "alias dari {{target}}",
@@ -147,9 +166,73 @@
     "disabled": "nonaktif",
     "pinned": "disematkan",
     "useTyped": "Gunakan \"{{name}}\"",
+    "chooseModel": "Pilih model",
+    "defaultMissing": "Model default Anda {{model}} tidak terpasang. Pilih model.",
     "empty": "Tidak ada model",
     "add": "Tambah model",
-    "remove": "Hapus {{name}}",
     "clear": "Kosongkan"
+  },
+  "starters": {
+    "checkingFit": "Memeriksa model yang sesuai dengan perangkat keras Anda…",
+    "title": "Disarankan untuk mesin Anda",
+    "tier": {
+      "cpu": "CPU saja",
+      "gpu-small": "GPU kecil",
+      "gpu-mid": "GPU menengah",
+      "gpu-large": "GPU besar"
+    },
+    "undetected": "Kami tidak dapat mendeteksi perangkat keras Anda, jadi ini adalah model untuk komputer tanpa GPU.",
+    "cluster": "Disesuaikan dengan mesin terbaik di klaster Anda.",
+    "nothingFits": "Tidak ada model yang disarankan yang muat di mesin ini. Ini yang terkecil; mungkin berjalan lambat atau gagal dimuat.",
+    "facts": {
+      "size": "unduhan {{size}}",
+      "window": "konteks {{window}}",
+      "memory": "sekitar {{memory}} memori"
+    },
+    "fit": {
+      "tight": "Pas-pasan",
+      "does_not_fit": "Tidak muat"
+    },
+    "reasons": {
+      "little_headroom": "Muat, tetapi menyisakan sedikit memori.",
+      "below_chat_minimum": "Jendela konteks akan terlalu kecil untuk obrolan.",
+      "exceeds_memory": "Membutuhkan memori lebih banyak daripada yang dimiliki mesin ini.",
+      "estimate_unavailable": "Penggunaan memorinya tidak dapat diperkirakan.",
+      "hardware_unknown": "Perangkat keras Anda tidak dapat dibaca, sehingga kecocokan tidak diperiksa."
+    },
+    "more": "Model lainnya",
+    "fewer": "Lebih sedikit model",
+    "askAdmin": "Hanya administrator yang dapat memasang model. Minta administrator Anda memasang salah satunya.",
+    "installModel": "Pasang {{model}}",
+    "cpuNote": "GPU tidak terdeteksi. Model ini tetap responsif di prosesor.",
+    "gpuNote": "Dipilih agar muat di kartu grafis Anda dengan ruang untuk obrolan penuh.",
+    "install": "Pasang",
+    "installing": "Memasang",
+    "installStarted": "Memasang {{model}}…",
+    "installFailed": "Pemasangan gagal: {{message}}"
+  },
+  "remoteSetup": {
+    "where": {
+      "title": "Di mana model Anda berjalan?",
+      "local": "Di mesin ini",
+      "remote": "Di server atau layanan lain",
+      "remoteIntro": "Hubungkan model yang sudah berjalan di tempat lain. Anda bisa memasang model lokal nanti.",
+      "remoteNote": "Untuk model remote, pemeriksaan model yang direkomendasikan dan ukuran konteks dilewati."
+    },
+    "step1Title": "Hubungkan remote",
+    "step1Body": "Pilih jenisnya, lalu periksa apakah {{appName}} dapat menjangkaunya.",
+    "step2Title": "Pilih model",
+    "step2Body": "Setiap model yang Anda pilih menjadi model di sini.",
+    "done": "{{name}} terhubung. {{count}} model ditambahkan.",
+    "done_other": "{{name}} terhubung. {{count}} model ditambahkan.",
+    "skipped": "{{count}} model tidak ditambahkan:",
+    "skipped_other": "{{count}} model tidak ditambahkan:"
+  },
+  "strip": {
+    "allNodes": "Semua node",
+    "nodeDown": "Tidak sehat"
+  },
+  "library": {
+    "connect": "Hubungkan aplikasi"
   }
 }

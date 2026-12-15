@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/core/services/routing/piipattern"
@@ -72,13 +73,30 @@ type ModelConfig struct {
 	// than one per request body. Unexported, so it never enters the hash it
 	// describes and never reaches YAML or JSON.
 	persistedConfigRevision string `yaml:"-" json:"-"`
+	// batchFromHardware marks a Batch that ApplyHardwareDefaults wrote, so a
+	// later consumer can tell it from a `batch:` the user set.
+	batchFromHardware bool `yaml:"-" json:"-"`
+	// threadsDefaulted marks Threads written by SetDefaults from the
+	// application default, not set by a `threads:` of the model.
+	threadsDefaulted bool `yaml:"-" json:"-"`
+	// autoContextTarget is the window the automatic context size aimed at
+	// when it chose ContextSize (ContextAutoSized), 0 otherwise.
+	autoContextTarget int `yaml:"-" json:"-"`
+	// recurrentState is the per-sequence recurrent state of a hybrid or
+	// recurrent model from its GGUF header (0 otherwise), which
+	// ApplyHardwareDefaults counts per slot and per context checkpoint.
+	recurrentState uint64 `yaml:"-" json:"-"`
 	// mcpSessionKey keys the MCP session cache when it must differ from Name.
 	// A profile alias that brings its own MCP servers resolves to its target's
 	// config (so Name, and with it the backend process, stays the target's),
 	// but its sessions must not share a cache slot with the target's: the
 	// slot is invalidated on every config change, so two server sets under one
 	// key would tear each other's sessions down. Unexported: never persisted.
-	mcpSessionKey            string `yaml:"-" json:"-"`
+	mcpSessionKey string `yaml:"-" json:"-"`
+	// llguidanceGrammars maps a GBNF grammar that SchemaGrammar built to its
+	// llguidance form. It is replaced, never written in place, because the
+	// request pipeline works on shallow copies of one ModelConfig.
+	llguidanceGrammars       map[string]string `yaml:"-" json:"-"`
 	schema.PredictionOptions `yaml:"parameters,omitempty" json:"parameters,omitempty"`
 	Name                     string                `yaml:"name,omitempty" json:"name,omitempty"`
 	Artifacts                []modelartifacts.Spec `yaml:"artifacts,omitempty" json:"artifacts,omitempty"`
@@ -95,6 +113,13 @@ type ModelConfig struct {
 	// on the target's backend process. Explicit block rather than honouring
 	// top-level fields so existing aliases keep behaving as pure redirects.
 	Profile ProfileConfig `yaml:"profile,omitempty" json:"profile,omitempty"`
+
+	// VisionAlias is only valid on an alias. When a request to the alias
+	// carries image input and the alias target cannot accept images, the
+	// request is served by this model instead, with the same profile overlay.
+	// It lets a text-only model back an alias without failing image requests.
+	// The model must exist and must not be an alias.
+	VisionAlias string `yaml:"vision_alias,omitempty" json:"vision_alias,omitempty"`
 
 	// Failover makes this config a failover chain over other models. Like an
 	// alias it has no backend of its own.
@@ -120,6 +145,9 @@ type ModelConfig struct {
 	functionCallString, functionCallNameString string         `yaml:"-" json:"-"`
 	ResponseFormat                             string         `yaml:"-" json:"-"`
 	ResponseFormatMap                          map[string]any `yaml:"-" json:"-"`
+	// ResponseFormatGrammar reports whether Grammar was compiled from
+	// ResponseFormatMap rather than supplied explicitly or generated for tools.
+	ResponseFormatGrammar bool `yaml:"-" json:"-"`
 
 	// MediaMarker is the runtime-discovered multimodal marker the backend expects
 	// in the prompt (e.g. "<__media__>" or a random "<__media_<rand>__>" picked by
@@ -151,6 +179,10 @@ type ModelConfig struct {
 	// Never persisted to YAML.
 	RequestMetadata map[string]string `yaml:"-" json:"-"`
 
+	// requestEffort records that ReasoningEffort came with the current request
+	// and is not the model's default. ApplyReasoningEffort sets it.
+	requestEffort bool
+
 	FeatureFlag FeatureFlag `yaml:"feature_flags,omitempty" json:"feature_flags,omitempty"` // Feature Flag registry. We move fast, and features may break on a per model/backend basis. Registry for (usually temporary) flags that indicate aborting something early.
 	// LLM configs (GPT4ALL, Llama.cpp, ...)
 	LLMConfig `yaml:",inline" json:",inline"`
@@ -173,12 +205,19 @@ type ModelConfig struct {
 
 	Description string `yaml:"description,omitempty" json:"description,omitempty"`
 	Usage       string `yaml:"usage,omitempty" json:"usage,omitempty"`
+
+	// LoadTimeout is how long the backend's LoadModel may run without progress
+	// (a Go duration, for example "40m"), in distributed mode. It replaces the
+	// budget derived from the checkpoint size and LOCALAI_NATS_MODEL_LOAD_TIMEOUT
+	// for this model. A backend that reports load progress extends it while
+	// the progress moves. Empty keeps the derived budget.
+	LoadTimeout string `yaml:"load_timeout,omitempty" json:"load_timeout,omitempty"`
 	Disabled    *bool  `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	Pinned      *bool  `yaml:"pinned,omitempty" json:"pinned,omitempty"`
 
 	// ConcurrencyGroups declares per-node mutual-exclusion groups: the model
 	// cannot be loaded alongside another model that shares any group name.
-	// See docs/content/advanced/vram-management.md for usage.
+	// See docs/content/models/vram-management.md for usage.
 	ConcurrencyGroups []string `yaml:"concurrency_groups,omitempty" json:"concurrency_groups,omitempty"`
 
 	Options   []string `yaml:"options,omitempty" json:"options,omitempty"`
@@ -221,7 +260,7 @@ type CompressionConfig struct {
 
 // @Description Admission-control limits applied per request. The
 // admission middleware enforces these before invoking the handler;
-// requests that exceed a limit get 503 with a Retry-After hint so
+// requests that exceed a limit get 429 with a Retry-After hint so
 // clients back off rather than pile on. Per-model so cloud passthroughs
 // can have a stricter ceiling than local models.
 type LimitsConfig struct {
@@ -316,6 +355,12 @@ type ProxyConfig struct {
 	// agentic/multi-turn workloads that re-send a large stable prefix.
 	// No effect for passthrough mode or non-Anthropic providers.
 	CachePrompt bool `yaml:"cache_prompt,omitempty" json:"cache_prompt,omitempty"`
+
+	// Remote is the id of a remote that owns this model.
+	// The key comes from the remote store when the model loads, so the
+	// config holds no credential. Mutually exclusive with APIKey, APIKeyEnv
+	// and APIKeyFile.
+	Remote string `yaml:"remote,omitempty" json:"remote,omitempty"`
 }
 
 // Proxy mode names. Validate() normalises an empty Mode to
@@ -352,6 +397,9 @@ func (p ProxyConfig) validateCredentialSources() error {
 	}
 	if sources > 1 {
 		return fmt.Errorf("proxy: api_key, api_key_env and api_key_file are mutually exclusive")
+	}
+	if sources > 0 && p.Remote != "" {
+		return fmt.Errorf("proxy: remote cannot be combined with api_key, api_key_env or api_key_file; the key comes from the remote")
 	}
 	return nil
 }
@@ -891,7 +939,8 @@ func (c *ModelConfig) PIIIsEnabled() bool {
 	if c.PII.Enabled != nil {
 		return *c.PII.Enabled
 	}
-	return c.Backend == model.CloudProxyBackend
+	b, ok := RemoteBackendFor(c.Backend)
+	return ok && b.PIIDefault
 }
 
 // PIIDetectors returns the names of the token-classification models that
@@ -922,7 +971,7 @@ var piiCoverableUsecases = []ModelConfigUsecase{FLAG_CHAT, FLAG_COMPLETION, FLAG
 // false naturally: HasUsecases short-circuits to false for any usecase a
 // declared score/token_classify model did not itself declare.
 func (c *ModelConfig) PIIFilterApplies() bool {
-	if c.Backend == model.CloudProxyBackend {
+	if b, ok := RemoteBackendFor(c.Backend); ok && b.PIIDefault {
 		return true
 	}
 	return slices.ContainsFunc(piiCoverableUsecases, c.HasUsecases)
@@ -1392,6 +1441,9 @@ type PipelineCompaction struct {
 // An empty requestEffort keeps the config's own default. With no effort set
 // anywhere it is a no-op, leaving the model's reasoning settings untouched.
 func (c *ModelConfig) ApplyReasoningEffort(requestEffort string) {
+	if requestEffort != "" {
+		c.requestEffort = true
+	}
 	effort := requestEffort
 	if effort == "" {
 		effort = c.ReasoningEffort
@@ -1407,6 +1459,18 @@ func (c *ModelConfig) ApplyReasoningEffort(requestEffort string) {
 			c.ReasoningConfig.DisableReasoning = &enable
 		}
 	}
+}
+
+// DefaultEffortOverridden reports whether effort is a model default that turns
+// thinking off while the request explicitly asks to think. The backend must
+// then not receive it: llama.cpp lets reasoning_effort "none" or "off" win over
+// enable_thinking.
+func (c *ModelConfig) DefaultEffortOverridden(effort string) bool {
+	if !strings.EqualFold(effort, "none") && !strings.EqualFold(effort, "off") {
+		return false
+	}
+	_, sentInMetadata := c.RequestMetadata["reasoning_effort"]
+	return !c.requestEffort && !sentInMetadata && c.RequestMetadata["enable_thinking"] == "true"
 }
 
 // ReasoningDisabled reports whether the effective chat-template toggle asks the
@@ -1806,7 +1870,11 @@ type LLMConfig struct {
 	TrimSpace       []string `yaml:"trimspace,omitempty" json:"trimspace,omitempty"`
 	TrimSuffix      []string `yaml:"trimsuffix,omitempty" json:"trimsuffix,omitempty"`
 
-	ContextSize          *int             `yaml:"context_size,omitempty" json:"context_size,omitempty"`
+	ContextSize *int `yaml:"context_size,omitempty" json:"context_size,omitempty"`
+	// ContextAutoSized is set when ContextSize was chosen from the GGUF
+	// metadata and the detected memory, not by the operator, the model editor
+	// or the global default. It is runtime state and is never written.
+	ContextAutoSized     bool             `yaml:"-" json:"-"`
 	NUMA                 bool             `yaml:"numa,omitempty" json:"numa,omitempty"`
 	LoraAdapter          string           `yaml:"lora_adapter,omitempty" json:"lora_adapter,omitempty"`
 	LoraBase             string           `yaml:"lora_base,omitempty" json:"lora_base,omitempty"`
@@ -2062,6 +2130,7 @@ func (cfg *ModelConfig) SetDefaults(opts ...ConfigLoaderOption) {
 
 	if cfg.Threads == nil {
 		cfg.Threads = &threads
+		cfg.threadsDefaulted = true
 	}
 
 	if cfg.F16 == nil {
@@ -2074,6 +2143,15 @@ func (cfg *ModelConfig) SetDefaults(opts ...ConfigLoaderOption) {
 
 	if debug {
 		cfg.Debug = &trueV
+	}
+
+	// A context_size of 0 means "not set", the same as leaving the key out.
+	// Editors and templates write 0 as a placeholder; kept as an explicit value
+	// it would skip the GGUF-based sizing below and pin the window to the
+	// fallback. A negative value is a different request (full trained context)
+	// and is left alone for the GGUF hook to resolve.
+	if cfg.ContextSize != nil && *cfg.ContextSize == 0 {
+		cfg.ContextSize = nil
 	}
 
 	// If a context size was provided via LoadOptions, apply it before hooks so they
@@ -2104,7 +2182,52 @@ func (cfg *ModelConfig) SetDefaults(opts ...ConfigLoaderOption) {
 	cfg.syncKnownUsecasesFromString()
 }
 
+// backendNameRe matches a backend name with no special characters, except '-'
+// and '_'. Validate runs for every request, so it is compiled once.
+var backendNameRe = regexp.MustCompile(`^[a-zA-Z0-9-_]+$`)
+
+// DirectModelURLDownload returns the download_files entry that stands in for
+// a direct http(s) URL in parameters.model, and true when the config needs
+// one: the backend opens one local file (LoadsLocalModelFile), the config
+// declares no artifacts, and the URL is one preload leaves alone.
+//
+// Preload downloads only references it can resolve to a file
+// (huggingface://, github://, ...). A plain URL resolves to itself and is
+// kept on purpose, because backends such as mlx or vllm fetch the URL or
+// repository themselves (#7460). For a single-file backend that URL can
+// never load: the backend gets it joined onto the models path.
+func (c *ModelConfig) DirectModelURLDownload() (File, bool) {
+	if len(c.Artifacts) > 0 || !LoadsLocalModelFile(c.Backend) {
+		return File{}, false
+	}
+	uri := downloader.URI(c.Model)
+	if !uri.LooksLikeHTTPURL() || uri.ResolveURL() != c.Model {
+		return File{}, false
+	}
+	fileName, _ := uri.FilenameFromUrl()
+	return File{Filename: fileName, URI: uri}, true
+}
+
+// directModelURLError refuses the configs DirectModelURLDownload matches and
+// tells the operator the form that works, instead of a load failure on every
+// request.
+func (c *ModelConfig) directModelURLError() error {
+	f, ok := c.DirectModelURLDownload()
+	if !ok {
+		return nil
+	}
+	return fmt.Errorf("parameters.model is a URL (%s), but backend %q loads a local file and LocalAI does not download a URL given there; "+
+		"list the URL under download_files and set the model to its file name: "+
+		"download_files: [{filename: %s, uri: %s}] and parameters: {model: %s}",
+		c.Model, c.Backend, f.Filename, c.Model, f.Filename)
+}
+
 func (c *ModelConfig) Validate() (bool, error) {
+	if c.LoadTimeout != "" {
+		if d, err := time.ParseDuration(c.LoadTimeout); err != nil || d <= 0 {
+			return false, fmt.Errorf("load_timeout: %q is not a positive duration such as \"40m\"", c.LoadTimeout)
+		}
+	}
 	for _, operation := range c.ThreeDOperations() {
 		for _, parameter := range operation.Parameters {
 			if parameter.Default != "" {
@@ -2188,6 +2311,10 @@ func (c *ModelConfig) Validate() (bool, error) {
 		return false, err
 	}
 
+	if err := c.directModelURLError(); err != nil {
+		return false, err
+	}
+
 	downloadedFileNames := []string{}
 	for _, f := range c.DownloadFiles {
 		downloadedFileNames = append(downloadedFileNames, f.Filename)
@@ -2206,9 +2333,7 @@ func (c *ModelConfig) Validate() (bool, error) {
 	}
 
 	if c.Backend != "" {
-		// a regex that checks that is a string name with no special characters, except '-' and '_'
-		re := regexp.MustCompile(`^[a-zA-Z0-9-_]+$`)
-		if !re.MatchString(c.Backend) {
+		if !backendNameRe.MatchString(c.Backend) {
 			return false, fmt.Errorf("invalid backend name: %s", c.Backend)
 		}
 	}
@@ -2441,6 +2566,9 @@ func (c *ModelConfig) validateProfileFields() error {
 		default:
 			return fmt.Errorf("%s: unknown value %q (allowed: %q)", key, value, ClientToolsDrop)
 		}
+	}
+	if c.VisionAlias != "" && !c.IsAlias() {
+		return fmt.Errorf("vision_alias is only valid on an alias config (model %q has no alias)", c.Name)
 	}
 	if c.Profile.IsZero() {
 		return nil
@@ -2958,4 +3086,26 @@ func (c *ModelConfig) warnRemovedAgentOptions() {
 		xlog.Warn("Deprecated agent options are ignored: the chats loop has no planning, plan re-evaluation, loop detection or reasoning switch",
 			"model", c.Name, "file", c.modelConfigFile, "options", strings.Join(removed, ", "))
 	}
+}
+
+// ThreadsAreDefault reports whether the thread count comes from the
+// application default rather than a `threads:` of the model.
+func (c *ModelConfig) ThreadsAreDefault() bool {
+	return c.threadsDefaulted
+}
+
+// AutoContextTargetUsed returns the window the automatic context size aimed at
+// when it chose the context size of this model, or 0 when the context size
+// was not chosen that way.
+func (c *ModelConfig) AutoContextTargetUsed() int {
+	if !c.ContextAutoSized {
+		return 0
+	}
+	return c.autoContextTarget
+}
+
+// BatchIsManaged reports whether the physical batch is a LocalAI default
+// (unset, or written by the hardware heuristics) rather than a user value.
+func (c *ModelConfig) BatchIsManaged() bool {
+	return c.Batch == 0 || c.batchFromHardware
 }

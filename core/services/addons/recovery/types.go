@@ -30,7 +30,11 @@ var (
 	ErrBackupCorrupt        = errors.New("backup failed verification")
 	ErrIncompatibleFormat   = errors.New("addon data format is incompatible with the package")
 	ErrIdentityChanged      = errors.New("trusted package identity changed")
+	ErrMoveSource           = errors.New("only data of an unsigned file upload can move to a library")
+	ErrMoveTarget           = errors.New("the target is not a signed library package")
+	ErrMoveOlder            = errors.New("the target version is older than the installed one")
 	ErrAddonRunning         = errors.New("addon must be stopped for this operation")
+	ErrRequired             = errors.New("addon is required by the deployment")
 	ErrMappingInvalid       = errors.New("ownership mapping is invalid")
 	ErrMappingRequired      = errors.New("ownership mapping is required")
 	ErrDowngradeUnsupported = errors.New("populated named-user data cannot return to local-owner mode")
@@ -58,6 +62,8 @@ type Info struct {
 	Receipt packages.PackageReceipt
 	// Published lists the generation numbers the journal holds.
 	Published []uint64
+	// Required is true when the deployment requires the installed package.
+	Required bool
 }
 
 // Quiesced is a stopped add-on that nothing else may start until it is

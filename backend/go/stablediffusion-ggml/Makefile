@@ -4,11 +4,15 @@ NATIVE?=false
 
 GOCMD?=go
 GO_TAGS?=
-JOBS?=$(shell nproc --ignore=1)
+# macOS runners have no GNU nproc. An empty JOBS turns `cmake --build -j` into
+# an unlimited `make -j`, which starts every compile at once, makes the runner
+# swap and stretches the darwin build past the CI time limit. Fall back to
+# sysctl, and to a fixed count when neither tool is present.
+JOBS?=$(shell nproc --ignore=1 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
 # stablediffusion.cpp (ggml)
 STABLEDIFFUSION_GGML_REPO?=https://github.com/leejet/stable-diffusion.cpp
-STABLEDIFFUSION_GGML_VERSION?=290148d2e31ca6ef9757d567905776b5f3646db5
+STABLEDIFFUSION_GGML_VERSION?=6f3aac65c75655a78a07201433b9410a669f3040
 
 CMAKE_ARGS+=-DGGML_MAX_NAME=128
 
@@ -17,6 +21,14 @@ CMAKE_ARGS+=-DGGML_MAX_NAME=128
 # llama.cpp backend). Servers are selected via the `rpc_servers` option or the
 # LLAMACPP_GRPC_SERVERS env var (populated automatically in p2p worker mode).
 CMAKE_ARGS+=-DSD_RPC=ON
+
+# ggml-rpc turns its Apple RDMA transport on whenever find_library(rdma) succeeds.
+# The macOS 26 SDK ships librdma.tbd for arm64 only, so on an Intel Mac the library
+# is found, the slice is missing, and libgosd.so fails to link on every ibv_* symbol.
+# RDMA-over-Thunderbolt needs Apple silicon anyway.
+ifeq ($(shell uname -s)-$(shell uname -m),Darwin-x86_64)
+	CMAKE_ARGS+=-DGGML_RPC_RDMA=OFF
+endif
 
 ifeq ($(NATIVE),false)
 	CMAKE_ARGS+=-DGGML_NATIVE=OFF
@@ -38,7 +50,7 @@ else ifeq ($(BUILD_TYPE),hipblas)
 	ROCM_PATH ?= /opt/rocm
 	export CXX=$(ROCM_HOME)/llvm/bin/clang++
 	export CC=$(ROCM_HOME)/llvm/bin/clang
-	AMDGPU_TARGETS?=gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1101,gfx1102,gfx1151,gfx1200,gfx1201
+	AMDGPU_TARGETS?=gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1101,gfx1102,gfx1103,gfx1150,gfx1151,gfx1152,gfx1153,gfx1200,gfx1201
 	# SD_HIPBLAS turns on ggml's HIP backend itself; GGML_HIPBLAS is the name ggml
 	# used before it was renamed to GGML_HIP, so passing it here only produced an
 	# unused-variable warning.

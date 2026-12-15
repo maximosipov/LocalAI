@@ -1,5 +1,5 @@
 /* LocalAI theme bridge.
-   The palette lives in theme-localai.css as the kit's colour roles
+   The palette lives in packages/ui-kit/themes/localai.css as the kit's colour roles
    (--dk-*), for light and dark. This file keeps the app's own variable
    names (--color-*, --shadow-*) and points each one at a role, so every
    existing rule picks up the palette without being edited. The roles
@@ -79,6 +79,9 @@
   --color-modal-backdrop: var(--dk-scrim);
 
   --color-focus-ring: var(--dk-accent);
+  /* The "AI" of the product name: logo teal on light, brand yellow on dark.
+     Both clear 4.5:1 on the canvas, the inset and the card. */
+  --color-brand-ai: var(--brand-logo-teal);
   --color-eyebrow: var(--dk-accent-text);
 
   /* Data viz: roles where one fits, fixed hues for the rest (see the
@@ -145,7 +148,6 @@
   --sp-10: 40px;
   --sp-14: 56px;
   --page-gutter: var(--sp-8);
-  --page-max-content: 1120px;
 
   --spacing-xs: var(--sp-1);
   --spacing-sm: var(--sp-2);
@@ -232,14 +234,16 @@
   --sidebar-width: 240px;
   --sidebar-width-collapsed: 64px;
 
-  /* Page-width archetypes — applied via .page / .page--narrow /
-     .page--medium / .page--wide. Default is wide-enough for ops/data
-     tables; medium suits two-column app pages (sticky nav + form);
-     narrow caps reading width. */
+  /* Page-width archetypes: the one source of every page width. A page is
+     .page plus at most one modifier (see "Page widths" in
+     src/components/ui/README.md): narrow for one record or a form, medium for
+     settings and editors, the bare default for lists and overviews, wide for
+     workbenches. The cap of wide is a number so a screen of 3440 px keeps
+     its text near the left edge of the eye. */
   --page-max-narrow: 760px;
   --page-max-medium: 1080px;
   --page-max-default: 1600px;
-  --page-max-wide: none;
+  --page-max-wide: 2000px;
 
   /* Responsive breakpoints — kept here so JS can read them via getComputedStyle. */
   --bp-mobile: 640px;
@@ -253,9 +257,9 @@
    hovered or selected card outline. */
 :root,
 [data-theme="dark"] {
-  --color-surface-raised: #1b2524;
-  --color-surface-float: #232f2e;
-  --color-border-emphasis: #3a4a47;
+  --color-surface-raised: color-mix(in srgb, var(--dk-card) 95%, var(--dk-text));
+  --color-surface-float: color-mix(in srgb, var(--dk-card) 91%, var(--dk-text));
+  --color-border-emphasis: color-mix(in srgb, var(--dk-edge) 55%, var(--dk-control-edge));
 }
 [data-theme="light"] {
   --color-surface-raised: var(--dk-card);
@@ -338,7 +342,8 @@
 /* Dark: the kit's secondary button is an inset fill, darker than the canvas,
    with at most a hairline edge, so it almost disappears. Buttons use the card
    fill and this edge, at least 3:1 against the canvas and a card. The button
-   rules that read it are in components/ui/ui.css. */
+   rules that read it are in packages/ui-kit/css/kit.css. */
 [data-theme="dark"] {
+  --color-brand-ai: var(--brand-yellow);
   --ctl-edge-dark: color-mix(in srgb, var(--dk-control-edge) 70%, var(--dk-edge));
 }

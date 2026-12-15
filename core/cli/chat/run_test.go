@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -225,6 +226,9 @@ var _ = Describe("prepare", func() {
 			},
 			Entry("plugin", "plugin", "list"),
 			Entry("skill", "skill", "list"),
+			Entry("login", "login", "--list"),
+			Entry("logout", "logout", "openai"),
+			Entry("cleanup", "cleanup"),
 			Entry("mcp add", "mcp", "add", "srv"),
 			Entry("mcp list", "mcp", "list"),
 			// The shell snippet is what a user puts in their rc file, long
@@ -311,6 +315,9 @@ var _ = Describe("prepare", func() {
 	// reparented to init.
 	Describe("shutdown signals", func() {
 		It("ends the session when the terminal goes away", func() {
+			if runtime.GOOS == "windows" {
+				Skip("Windows has no SIGHUP to deliver to the process")
+			}
 			ctx, stop := shutdownContext(context.Background())
 			defer stop()
 

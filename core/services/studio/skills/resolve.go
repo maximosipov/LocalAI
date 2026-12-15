@@ -19,9 +19,15 @@ import (
 // Layer is where a skill comes from. A nearer layer wins over a farther one.
 type Layer string
 
-// The six layers, nearest first.
+// The eight layers, nearest first.
 const (
 	LayerFolder Layer = "folder"
+	// LayerProject holds the skills of one project, in the project folder under
+	// Projects/<folder>/skills. Only a chat or an agent of that project sees
+	// them. It is nearer than the agent and personal layers, so the project's
+	// version of a skill wins over the owner's; a skill in the working folder
+	// still wins over it.
+	LayerProject Layer = "project"
 	// LayerAgent holds the skills of one saved agent, in the owner's home under
 	// LocalAI/agents/<agent>/skills. Only a chat that runs that agent sees
 	// them. It is nearer than the personal layer, so an agent's own version of
@@ -29,6 +35,11 @@ const (
 	LayerAgent    Layer = "agent"
 	LayerPersonal Layer = "personal"
 	LayerShared   Layer = "shared"
+	// LayerPlugin holds the skills of the plugins in the Claude Code plugin
+	// format that the chat may use now: one root per plugin. Its skill names
+	// carry the plugin name as a prefix ("<plugin>:<skill>"), so a plugin
+	// skill never takes the name of a skill of another layer.
+	LayerPlugin Layer = "plugin"
 	// LayerAddon holds the skills of the add-ons a chat may use now. It is
 	// below every layer a person writes and above the built-in layer.
 	LayerAddon   Layer = "addon"
@@ -40,18 +51,22 @@ func (l Layer) rank() int {
 	switch l {
 	case LayerFolder:
 		return 0
-	case LayerAgent:
+	case LayerProject:
 		return 1
-	case LayerPersonal:
+	case LayerAgent:
 		return 2
-	case LayerShared:
+	case LayerPersonal:
 		return 3
-	case LayerAddon:
+	case LayerShared:
 		return 4
-	case LayerBuiltin:
+	case LayerPlugin:
 		return 5
+	case LayerAddon:
+		return 6
+	case LayerBuiltin:
+		return 7
 	}
-	return 6
+	return 8
 }
 
 // SkillsDir is the name of the folder that holds the skills of a folder.
@@ -100,6 +115,35 @@ type Root struct {
 	// Agent names the saved agent of an agent layer root. It is copied to the
 	// skills found there, with AgentName, its display name.
 	Agent, AgentName string
+	// Project is the folder name of the project of a project layer root. It is
+	// copied to the skills found there.
+	Project string
+	// Plugin, PluginTitle and PluginInstall name the plugin of a plugin layer
+	// root: its plugin ID ("<name>@<marketplace>"), its name (the prefix of
+	// its skills) and the install it comes from. They are copied to the
+	// skills of the root.
+	Plugin, PluginTitle, PluginInstall string
+	// PluginSkills are the skills of a plugin layer root, as the Plugins
+	// service parsed them at install. Resolve reads no file for this layer:
+	// Path is the folder of an immutable package, named by its digest.
+	PluginSkills []PluginSkill
+}
+
+// PluginSkill is one skill of a plugin, as its package declares it.
+type PluginSkill struct {
+	// Name is the skill name without the plugin prefix.
+	Name        string
+	Description string
+	// Dir is the folder of the skill, relative to the root's Path.
+	Dir string
+	// Requires are the capabilities the skill needs.
+	Requires []string
+	// NoModel keeps the skill out of the model's index: only the user starts
+	// it, with /<plugin>:<skill>.
+	NoModel bool
+	// NoMenu keeps the skill out of the user's / menu.
+	NoMenu       bool
+	ArgumentHint string
 }
 
 // Skill is one skill that Resolve saw.
@@ -118,9 +162,17 @@ type Skill struct {
 	// Off is true when Options.Off turned the skill off. An off skill takes
 	// no part in the precedence rule and is not in the index.
 	Off bool
+	// Provider names the provider slot that grants the skill to every chat
+	// that uses the slot ("memory"), and Locked is true then: the person does
+	// not grant it in an agent, the host does. Set by the product.
+	Provider string
+	Locked   bool
 	// Requires are the capabilities the skill needs (the "requires" key of
 	// its frontmatter), for example RequireExec.
 	Requires []string
+	// Sandbox is the sandbox profile the skill prefers (the "sandbox" key of
+	// its frontmatter), or "". It is a hint: nothing switches the profile.
+	Sandbox string
 	// Unavailable, set by the product, says why the skill cannot be used in
 	// this chat, for example "needs command execution". Index lists such a
 	// skill with the reason, so the model explains instead of starting it.
@@ -130,6 +182,18 @@ type Skill struct {
 	Addon, AddonTitle string
 	// Agent names the saved agent that owns a skill of the agent layer.
 	Agent, AgentName string
+	// Project is the folder name of the project that owns a skill of the
+	// project layer.
+	Project string
+	// Plugin, PluginTitle and PluginInstall name the plugin of a skill of the
+	// plugin layer (see Root). PluginRoot is the guest folder of the
+	// plugin's package, the value of CLAUDE_PLUGIN_ROOT.
+	Plugin, PluginTitle, PluginInstall, PluginRoot string
+	// NoModel and NoMenu are the plugin flags of PluginSkill. Index leaves a
+	// NoModel skill out; the / menu leaves a NoMenu skill out.
+	NoModel, NoMenu bool
+	// ArgumentHint is the hint of a plugin skill's arguments, for the / menu.
+	ArgumentHint string
 	// Fallback, set by the product, names the add-on whose own skill of this
 	// name would replace this built-in one but is off or not running here.
 	Fallback string
@@ -160,6 +224,11 @@ type Options struct {
 	// layer in the same call is Invalid. Nil: no add-on skill may replace a
 	// built-in one.
 	Replaceable func(name string) bool
+	// Ignore reports a workspace folder whose skills Resolve leaves out, as
+	// if it did not exist: a folder of skills, or the folder of one skill.
+	// The host passes the folders that another person may write, so their
+	// text never becomes the owner's skill. Nil leaves nothing out.
+	Ignore func(folder string) bool
 }
 
 // ErrNotReplaceable is the reason of an add-on skill that has the name of a
@@ -176,6 +245,7 @@ type container struct {
 	title     string
 	agent     string
 	agentName string
+	project   string
 }
 
 // Resolve reads the skills that the actor can see in roots and applies the
@@ -206,7 +276,12 @@ func Resolve(ctx context.Context, s workspace.Store, a workspace.Actor, roots []
 	}
 	var boxes []container
 	walked := 0
+	var out []Skill
 	for _, r := range roots {
+		if r.Layer == LayerPlugin {
+			out = append(out, pluginSkills(r)...)
+			continue
+		}
 		if r.Layer == LayerFolder {
 			rskip := skip
 			if len(r.Skip) > 0 {
@@ -228,7 +303,7 @@ func Resolve(ctx context.Context, s workspace.Store, a workspace.Actor, roots []
 			boxes = append(boxes, found...)
 			continue
 		}
-		boxes = append(boxes, container{layer: r.Layer, path: cleanPath(r.Path), guest: strings.TrimSuffix(r.Guest, "/"), addon: r.Addon, title: r.AddonTitle, agent: r.Agent, agentName: r.AgentName})
+		boxes = append(boxes, container{layer: r.Layer, path: cleanPath(r.Path), guest: strings.TrimSuffix(r.Guest, "/"), addon: r.Addon, title: r.AddonTitle, agent: r.Agent, agentName: r.AgentName, project: r.Project})
 	}
 	if o.Logger != nil {
 		o.Logger.Debug("skills: folder walk", "folders", walked, "limit", maxWalkFolders)
@@ -237,10 +312,12 @@ func Resolve(ctx context.Context, s workspace.Store, a workspace.Actor, roots []
 	// Nearest first, so that the cap on files never drops a skill that would win.
 	sort.SliceStable(boxes, func(i, j int) bool { return less(boxes[i].key(), boxes[j].key()) })
 
-	var out []Skill
 	reads, probes := 0, 0
 scan:
 	for _, b := range boxes {
+		if o.Ignore != nil && o.Ignore(b.path) {
+			continue
+		}
 		kids, err := s.List(ctx, a, b.path)
 		if err != nil {
 			// ErrInvalid: the layer folder is a file, for example a user wrote
@@ -259,6 +336,9 @@ scan:
 				break scan
 			}
 			probes++
+			if o.Ignore != nil && o.Ignore(skillDir(b, k)) {
+				continue
+			}
 			sk, ok, err := readSkill(ctx, s, a, b, k)
 			if err != nil {
 				return nil, nil, err
@@ -384,13 +464,18 @@ func walk(ctx context.Context, s workspace.Store, a workspace.Actor, r Root, ski
 	return found, cut, nil
 }
 
+// skillDir is the workspace path of the skill folder dir of the container b.
+func skillDir(b container, dir workspace.Node) string {
+	if dir.Path != "" {
+		return dir.Path
+	}
+	return path.Join(b.path, dir.Name)
+}
+
 // readSkill reads <container>/<dir>/SKILL.md. ok is false when the folder has
 // no SKILL.md, which is not an error.
 func readSkill(ctx context.Context, s workspace.Store, a workspace.Actor, b container, dir workspace.Node) (Skill, bool, error) {
-	dp := dir.Path
-	if dp == "" {
-		dp = path.Join(b.path, dir.Name)
-	}
+	dp := skillDir(b, dir)
 	sk := Skill{
 		Name:       dir.Name,
 		Layer:      b.layer,
@@ -401,6 +486,7 @@ func readSkill(ctx context.Context, s workspace.Store, a workspace.Actor, b cont
 		AddonTitle: b.title,
 		Agent:      b.agent,
 		AgentName:  b.agentName,
+		Project:    b.project,
 	}
 	rc, node, err := s.Open(ctx, a, dp+"/"+SkillFile)
 	if err != nil {
@@ -433,6 +519,7 @@ func readSkill(ctx context.Context, s workspace.Store, a workspace.Actor, b cont
 	}
 	sk.Name, sk.Description = name, desc
 	sk.Requires = Requires(data)
+	sk.Sandbox = Sandbox(data)
 	return sk, true, nil
 }
 

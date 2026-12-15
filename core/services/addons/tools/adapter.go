@@ -25,8 +25,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mudler/LocalAI/core/services/addons/apps"
@@ -35,6 +37,7 @@ import (
 	addonruntime "github.com/mudler/LocalAI/core/services/addons/runtime"
 	"github.com/mudler/LocalAI/core/services/addons/toolargs"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
+	"github.com/mudler/xlog"
 )
 
 const (
@@ -54,7 +57,8 @@ const (
 	// made at once. The chat keeps a tool result capped at 2 KiB, so the whole
 	// document must stay well under it to remain valid JSON there.
 	MaxAppliedBytes = 512
-	// MaxTools bounds the tools one discovery returns.
+	// MaxTools is the default of the tool cap: the most tools one discovery
+	// returns while no limit is set (see WithToolLimit).
 	MaxTools = 64
 	// MaxSummaryBytes bounds the effect sample copied into a proposal
 	// reference. The approval card loads the full preview from the host.
@@ -109,6 +113,9 @@ type ToolDefinition struct {
 	Kind        string         `json:"kind"`
 	Description string         `json:"description"`
 	Parameters  map[string]any `json:"parameters"`
+	// ParameterOrder is the schema of the manifest, for its key order (see
+	// jsonorder).
+	ParameterOrder json.RawMessage `json:"-"`
 	// Shadows is the built-in chat tool this tool replaces in a chat (see
 	// contract.ToolDefinition.Shadows), or empty. Only the chat consumer acts
 	// on it; every other consumer keeps the namespaced Name.
@@ -128,10 +135,42 @@ type ToolDefinition struct {
 	// run with the token of a connection that the person selects. A chat
 	// offers them only after a connection is selected.
 	Credentialed bool `json:"credentialed,omitempty"`
+	// OwnerData is true when the add-on keeps the owner's own data (see
+	// contract.Capabilities.OwnerData). Its write tools carry Permission
+	// tools.write; the owner and paired senders of a messaging chat hold it
+	// without a tick, as for an add-on the agent is connected to.
+	OwnerData bool `json:"ownerData,omitempty"`
+	// ApprovalOverridable is true for a write tool that declares approval
+	// "always" and lets the person relax it with their own setting (see
+	// contract.ToolDefinition). The chat consumer shows it; the broker decides.
+	ApprovalOverridable bool `json:"approvalOverridable,omitempty"`
+	// Deferred is true for a tool the add-on marked deferred (see
+	// contract.ToolDefinition). Only the chat consumer acts on it, to put the
+	// tool behind the tool search; every other consumer lists it as before.
+	// It is not part of the wire form.
+	Deferred bool `json:"-"`
 	// ResourceArgument and ResourceLabel come from the credential slot of the
 	// add-on. They only shape the line that says which connection acted.
 	ResourceArgument string `json:"-"`
 	ResourceLabel    string `json:"-"`
+	// ResourceScoped is true when the manifest opts in to per-agent resources
+	// (capabilities.resources.agentScoped). A chat of a saved agent then
+	// reaches only the resources on the list of the agent.
+	ResourceScoped bool `json:"-"`
+	// Title and SummaryFields come from the tool definition of the add-on
+	// (see contract.ToolDefinition). They shape what a chat repeats of a
+	// call that waits for a confirmation; the model never sees them.
+	Title         string   `json:"-"`
+	SummaryFields []string `json:"-"`
+	// Effects are what the tool declares it does (see
+	// contract.ToolDefinition.Effects). The chat consumer reads them to
+	// decide whether a call of an unattended run waits for a person.
+	Effects []string `json:"-"`
+	// ChatFiles is true for a write tool that saves files into the folder of
+	// the chat that called it (see contract.ToolDefinition.ChatFiles). The
+	// chat consumer lists those files on the call's card. It is not part of
+	// the wire form.
+	ChatFiles bool `json:"-"`
 }
 
 // ResultKind says what a ToolResult carries.
@@ -167,6 +206,15 @@ const InvalidNote = "The add-on refused this request as invalid. Nothing was cha
 // ReasonedNote is what the model is told when the add-on refused and said why.
 const ReasonedNote = "The add-on cannot do this now, and says why in message. Nothing was changed. Tell the person what it said in plain words; do not repeat the same call and do not report an outage."
 
+// CodeUpstreamRefused is the Code of a ResultError for a call that the service
+// behind the add-on refused (a permission its token lacks, a name that does
+// not exist, a value it does not accept). Upstream holds the status and Message
+// the sentence the add-on wrote for the person. Nothing was changed.
+const CodeUpstreamRefused = "upstream_refused"
+
+// UpstreamNote is what the model is told when the service behind the add-on refused.
+const UpstreamNote = "The service behind the add-on refused this call, and message says what to change. Nothing was changed. Tell the person what message says in plain words, with the status in upstream; do not repeat the same call and do not report an outage."
+
 // CodeNotRunning is the Code of a ResultError for a call that found the add-on
 // not running. Nothing was sent.
 const CodeNotRunning = "not_running"
@@ -196,6 +244,11 @@ const CodeResourceNotAllowed = gateway.CodeResourceNotAllowed
 // ResourceNotAllowedNote is what the model is told for a resource that is not on the list.
 const ResourceNotAllowedNote = "That resource is not on the list the person allowed for this add-on, so nothing was sent to it. Use one of the resources in allowed, or tell the person to add it to the list on the add-on page. Do not repeat the call and do not report an outage."
 
+// ResourceNotListedNote is the Note of a ResultError for a resource that is
+// not on the list of a connection another person shared, whose list is not
+// shown to the caller.
+const ResourceNotListedNote = "That resource is not on the list of this connection, so nothing was sent to it. The connection was shared by another person, who keeps its list; tell the person to ask its owner to add the resource. Do not repeat the call and do not report an outage."
+
 // CodeNoCredential is the Code of a ResultError for an add-on that needs a
 // credential the person has not given.
 const CodeNoCredential = gateway.CodeNoCredential
@@ -216,8 +269,43 @@ func WithConnection(ctx context.Context, bindingID string) context.Context {
 	return gateway.WithConnection(ctx, bindingID)
 }
 
+type holdKey struct{}
+
+// HoldForPerson returns a context for a call whose write must wait for a
+// person: the adapter stores the proposal and returns it, and does not apply
+// it, even for a chat that applies its writes at once. The host sets it when a
+// rule of its own, such as the save level of a person, says the write needs a
+// confirmation. A read tool is not affected.
+func HoldForPerson(ctx context.Context) context.Context {
+	return context.WithValue(ctx, holdKey{}, true)
+}
+
+// HeldForPerson reports whether HoldForPerson marked the context.
+func HeldForPerson(ctx context.Context) bool { return heldForPerson(ctx) }
+
+func heldForPerson(ctx context.Context) bool {
+	v, _ := ctx.Value(holdKey{}).(bool)
+	return v
+}
+
 // NoCredentialNote is what the model is told when the person has no credential for the add-on.
 const NoCredentialNote = "The person has not connected this add-on yet, so nothing was sent. Tell them to add a connection on the add-on page. Do not repeat the call and do not report an outage."
+
+// CodeReconnectNeeded is the Code of a ResultError for a call of an add-on
+// whose connection to the service expired or was revoked, and the host could
+// not renew it.
+const CodeReconnectNeeded = gateway.CodeReconnectNeeded
+
+// ReconnectNeededNote is what the model is told when the person must connect again.
+const ReconnectNeededNote = "The person's connection to this service has expired or was revoked, so nothing was sent. Tell them to reconnect on the Connectors page. Do not repeat the call and do not report an outage."
+
+// CodeOwnerReconnectNeeded is the Code of a ResultError for a call through a
+// connection that another person shared, when the login of its owner ended.
+const CodeOwnerReconnectNeeded = gateway.CodeOwnerReconnectNeeded
+
+// OwnerReconnectNeededNote is what the model is told when the owner of a shared
+// connection must connect it again. The person can do nothing about it.
+const OwnerReconnectNeededNote = "This connection was shared with the person, and its owner's login to the service has ended, so nothing was sent. Tell them that the owner of the connection must connect it again; they cannot do it. Do not repeat the call and do not report an outage."
 
 // CodeWriteNotAllowed is the Code of a ResultError for a write tool of an add-on
 // whose binding has its write mode off. The add-on was not called.
@@ -248,9 +336,18 @@ type ProposalRef struct {
 	Count      uint64          `json:"count"`
 	Summary    json.RawMessage `json:"summary,omitempty"`
 	ExpiresAt  time.Time       `json:"expiresAt"`
+	// Hold says why the proposal waits for a person: write_mode_propose (the
+	// connection only proposes), approval_always (the tool always asks) or
+	// held_by_host (a rule of the host).
+	Hold string `json:"hold,omitempty"`
 	// Connection names the connection the change will be made with, as
 	// "as Work, repository acme/widgets"; empty for an add-on with no credential.
 	Connection string `json:"connection,omitempty"`
+	// Title and Facts are what the tool definition lets a chat repeat of the
+	// call: the title of the tool and the listed keys of the preview. They
+	// are not sent to the model, which already wrote the call.
+	Title string          `json:"-"`
+	Facts []contract.Fact `json:"-"`
 }
 
 // AppliedRef is what a chat learns of a change it made. The person enabled the
@@ -260,6 +357,7 @@ type ProposalRef struct {
 // chat with a button, and the model cannot, because the undo route accepts the
 // person's own browser session only. When it kept none, Reason says why.
 type AppliedRef struct {
+	ChatOutputs bool `json:"chatOutputs,omitempty"`
 	// ID is the operation ID of the change.
 	ID         string          `json:"id"`
 	AddonID    string          `json:"addonId"`
@@ -291,8 +389,10 @@ type ArtifactRef struct {
 // ToolResult discriminates a read result, a host proposal reference and
 // private artifact references.
 type ToolResult struct {
-	Kind      ResultKind      `json:"kind"`
-	Tool      string          `json:"tool"`
+	Kind ResultKind `json:"kind"`
+	Tool string     `json:"tool"`
+	// Result is the read payload. For ResultArtifact it is an optional excerpt
+	// of the content that Artifacts refer to, under the same size limit.
 	Result    json.RawMessage `json:"result,omitempty"`
 	Proposal  *ProposalRef    `json:"proposal,omitempty"`
 	Applied   *AppliedRef     `json:"applied,omitempty"`
@@ -315,6 +415,12 @@ type ToolResult struct {
 	ConnectionID string `json:"connectionId,omitempty"`
 	// RetryAfter is how many seconds to wait, for the code rate_limited.
 	RetryAfter int `json:"retryAfter,omitempty"`
+	// Upstream is the status that the service behind the add-on answered, for
+	// the code upstream_refused. Message says in a sentence what to change.
+	Upstream int `json:"upstream,omitempty"`
+	// Payload is the whole payload of the receipt of a ResultApplied, for a
+	// host caller that reads the result itself. A model never gets it.
+	Payload json.RawMessage `json:"-"`
 }
 
 // ProposalNote is what the model is told after a proposal.
@@ -339,8 +445,8 @@ const noUndoReason = "the add-on keeps no change set for it"
 type Applier interface {
 	// ConfirmProposal applies the stored proposal once.
 	ConfirmProposal(ctx context.Context, actor contract.Actor, id, digest string) (gateway.Proposal, error)
-	// CancelProposal withdraws a pending proposal.
-	CancelProposal(ctx context.Context, actor contract.Actor, id string) (gateway.Proposal, error)
+	// WithdrawProposal takes back the proposal the adapter has just stored.
+	WithdrawProposal(ctx context.Context, actor contract.Actor, id string) error
 }
 
 var _ Applier = (*gateway.Gateway)(nil)
@@ -357,6 +463,17 @@ type ToolAdapter struct {
 	apply   Applier
 	backend Backend
 	newID   func() (string, error)
+	// limit is the tool cap now, or nil for MaxTools. It is read on every
+	// discovery, so a change applies without a restart.
+	limit func() int
+}
+
+// capLog remembers, per actor, the last cap report that was logged, so a
+// truncation is logged when it starts or changes and not on every call. It is
+// shared by every adapter because the host builds a new one per request.
+var capLog struct {
+	sync.Mutex
+	seen map[string]string
 }
 
 // ConnectionNamer returns the display name of the binding that a call of the
@@ -585,6 +702,40 @@ func (t *ToolAdapter) ContextFiles(ctx context.Context, actor contract.Actor) ([
 	return out, nil
 }
 
+// AddonProviders is the provider slots one add-on declares, with the title and
+// description it shows to people.
+type AddonProviders struct {
+	AddonID, Title, Description string
+	Provides                    []contract.ProviderDeclaration
+	// ModelSearch is the source the add-on declares for the model-search slot.
+	ModelSearch *contract.ModelSearch
+	// Running is true when the add-on may serve now: enabled and running.
+	Running bool
+}
+
+// Providers lists the installed add-ons that declare provider slots and that
+// the actor can see, running or not. The host decides which one serves a slot;
+// the add-on is not called.
+func (t *ToolAdapter) Providers(ctx context.Context, actor contract.Actor) ([]AddonProviders, error) {
+	if err := checkActor(actor); err != nil {
+		return nil, err
+	}
+	list, err := t.backend.Apps(ctx, actor)
+	if err != nil {
+		return nil, gateway.ClassifyCheck(err)
+	}
+	var out []AddonProviders
+	for _, a := range list.Apps {
+		if len(a.Provides) == 0 {
+			continue
+		}
+		running := a.Enabled && a.State == "running" && a.Generation > 0
+		out = append(out, AddonProviders{AddonID: a.ID, Title: a.Title, Description: a.Description, Provides: slices.Clone(a.Provides), ModelSearch: a.ModelSearch, Running: running})
+	}
+	slices.SortFunc(out, func(x, y AddonProviders) int { return strings.Compare(x.AddonID, y.AddonID) })
+	return out, nil
+}
+
 // AddonUserSettings is the per-person settings one add-on declares.
 type AddonUserSettings struct {
 	AddonID  string
@@ -619,6 +770,16 @@ func (t *ToolAdapter) UserSettings(ctx context.Context, actor contract.Actor) ([
 // AddonListing is the title and description an add-on declares for people.
 type AddonListing struct {
 	AddonID, Title, Description string
+	// Resources is set for an add-on that scopes its resources per agent.
+	Resources *ResourceLabel
+}
+
+// ResourceLabel is the word an add-on uses for one of its resources, as its
+// manifest declares it.
+type ResourceLabel struct {
+	Noun, NounPlural string
+	// Translations are the translated nouns by language tag.
+	Translations map[string]contract.ResourceText
 }
 
 // Listings returns the title and description of every add-on the actor can
@@ -633,7 +794,11 @@ func (t *ToolAdapter) Listings(ctx context.Context, actor contract.Actor) ([]Add
 	}
 	out := make([]AddonListing, 0, len(list.Apps))
 	for _, a := range list.Apps {
-		out = append(out, AddonListing{AddonID: a.ID, Title: a.Title, Description: a.Description})
+		l := AddonListing{AddonID: a.ID, Title: a.Title, Description: a.Description}
+		if r := a.Resources; r != nil && r.AgentScoped {
+			l.Resources = &ResourceLabel{Noun: r.Noun, NounPlural: r.NounPlural, Translations: maps.Clone(a.ResourceTexts)}
+		}
+		out = append(out, l)
 	}
 	return out, nil
 }
@@ -699,8 +864,9 @@ func definition(a apps.App, d contract.ToolDefinition) (ToolDefinition, bool) {
 	if json.Unmarshal(d.InputSchema, &params) != nil {
 		return ToolDefinition{}, false
 	}
-	def := ToolDefinition{Name: name, AddonID: a.ID, Tool: d.Name, Kind: d.Kind, Description: d.Description, Parameters: params, InstalledAt: a.InstalledAt, Permission: contract.ToolPermission(a.Credentialed, d), Credentialed: a.Credentialed,
-		ResourceArgument: a.ResourceArgument, ResourceLabel: a.ResourceLabel}
+	def := ToolDefinition{Name: name, AddonID: a.ID, Tool: d.Name, Kind: d.Kind, Description: d.Description, Parameters: params, ParameterOrder: slices.Clone(d.InputSchema), InstalledAt: a.InstalledAt, OwnerData: a.OwnerData, Permission: contract.ToolPermission(a.Credentialed || a.OwnerData || (a.Resources != nil && a.Resources.AgentScoped), d), Credentialed: a.Credentialed, ApprovalOverridable: d.ApprovalOverridable && d.Approval == contract.ApprovalAlways,
+		ResourceArgument: a.ResourceArgument, ResourceLabel: a.ResourceLabel, ResourceScoped: a.Resources != nil && a.Resources.AgentScoped,
+		Title: d.Title, SummaryFields: slices.Clone(d.SummaryFields), Deferred: d.Deferred, Effects: slices.Clone(d.Effects), ChatFiles: d.ChatFiles && d.Kind == contract.ToolKindWrite}
 	// Checked again for the same reason as the schema: a manifest that names a
 	// tool outside the list, or a shadow of the wrong kind or schema, never
 	// shadows it.
@@ -727,29 +893,143 @@ func executionOf(a apps.App, d contract.ToolDefinition) *contract.ExecutionDescr
 	return &e
 }
 
+// WithToolLimit makes the adapter read its tool cap from f on every
+// discovery. A value below 1 means MaxTools. It returns t.
+func (t *ToolAdapter) WithToolLimit(f func() int) *ToolAdapter {
+	t.limit = f
+	return t
+}
+
+// toolLimit is the tool cap that applies now.
+func (t *ToolAdapter) toolLimit() int {
+	if t.limit != nil {
+		if n := t.limit(); n >= 1 {
+			return n
+		}
+	}
+	return MaxTools
+}
+
+// CapAddon is one add-on that lost tools to MaxTools.
+type CapAddon struct {
+	ID    string `json:"id"`
+	Title string `json:"title,omitempty"`
+	// Cut is how many tool definitions of the add-on were left out.
+	Cut int `json:"cut"`
+}
+
+// CapReport says whether the tool cap left tool definitions out of one discovery.
+// It never changes which tools are offered.
+type CapReport struct {
+	// Cap is the tool cap that applied (MaxTools unless it was set).
+	Cap int `json:"cap"`
+	// Offered is how many definitions the discovery returned.
+	Offered int `json:"offered"`
+	// Cut is how many were left out. Zero means nothing was cut.
+	Cut int `json:"cut"`
+	// Addons lists the add-ons that lost tools, by ID.
+	Addons []CapAddon `json:"addons,omitempty"`
+}
+
+// Total is how many definitions the actor's add-ons declared before the cap.
+func (r CapReport) Total() int { return r.Offered + r.Cut }
+
+// Truncated reports whether at least one definition was left out.
+func (r CapReport) Truncated() bool { return r.Cut > 0 }
+
 // Discover returns the tools the actor may offer a model now, in a stable
 // order. A model is never told about a tool it could not call.
 func (t *ToolAdapter) Discover(ctx context.Context, actor contract.Actor) ([]ToolDefinition, error) {
+	out, _, err := t.DiscoverWithReport(ctx, actor, nil)
+	return out, err
+}
+
+// DiscoverWithReport is Discover that applies the cap to what a chat would
+// really be offered and reports what the cap left out. excluded says which
+// add-ons the chat does not use (switched off for it, outside its agent, or
+// not allowed for the person): their tools neither count against the cap nor
+// are returned, so switching an add-on off frees room for the others. A nil
+// excluded keeps every add-on. A truncation is logged once when it starts or
+// changes for the actor, from the calls that exclude nothing.
+func (t *ToolAdapter) DiscoverWithReport(ctx context.Context, actor contract.Actor, excluded func(addonID string) bool) ([]ToolDefinition, CapReport, error) {
+	limit := t.toolLimit()
 	list, err := t.visible(ctx, actor)
 	if err != nil {
-		return nil, err
+		return nil, CapReport{}, err
 	}
-	var out []ToolDefinition
+	// The apps list is ordered by add-on ID, so a plain cap would drop the
+	// tools of whichever add-ons sort last, however many are installed. A tool
+	// that replaces a built-in chat tool is what lets a chat run commands or
+	// reach the web at all: it is admitted first, then the rest in order.
+	var replacing, others []ToolDefinition
+	titles := map[string]string{}
 	for _, a := range list {
-		if l, ok := t.listingOf(a); ok && len(out) < MaxTools {
-			out = append(out, resourceListingDefinition(a, l))
+		if excluded != nil && excluded(a.ID) {
+			continue
+		}
+		titles[a.ID] = a.Title
+		if l, ok := t.listingOf(a); ok {
+			others = append(others, resourceListingDefinition(a, l))
 		}
 		for _, d := range a.ToolDefinitions {
 			if d.Kind == contract.ToolKindAction && !t.actions {
 				continue
 			}
-			if def, ok := definition(a, d); ok && len(out) < MaxTools {
-				out = append(out, def)
+			if def, ok := definition(a, d); ok {
+				if def.Shadows != "" {
+					replacing = append(replacing, def)
+				} else {
+					others = append(others, def)
+				}
 			}
 		}
 	}
+	keptReplacing := replacing[:min(len(replacing), limit)]
+	room := max(0, limit-len(replacing))
+	out := append(slices.Clone(keptReplacing), others[:min(len(others), room)]...)
+	dropped := append(slices.Clone(replacing[len(keptReplacing):]), others[min(len(others), room):]...)
 	slices.SortFunc(out, func(x, y ToolDefinition) int { return strings.Compare(x.Name, y.Name) })
-	return out, nil
+	report := CapReport{Cap: limit, Offered: len(out), Cut: len(dropped)}
+	if len(dropped) > 0 {
+		counts := map[string]int{}
+		for _, d := range dropped {
+			counts[d.AddonID]++
+		}
+		for id, n := range counts {
+			report.Addons = append(report.Addons, CapAddon{ID: id, Title: titles[id], Cut: n})
+		}
+		slices.SortFunc(report.Addons, func(x, y CapAddon) int { return strings.Compare(x.ID, y.ID) })
+	}
+	if excluded == nil {
+		t.logCap(actor, report)
+	}
+	return out, report, nil
+}
+
+// logCap warns when the cap cuts tools, once per change of the cut for an
+// actor, and forgets the actor once nothing is cut so a new truncation warns
+// again. It names add-on IDs and counts only.
+func (t *ToolAdapter) logCap(actor contract.Actor, r CapReport) {
+	capLog.Lock()
+	defer capLog.Unlock()
+	if !r.Truncated() {
+		delete(capLog.seen, actor.UserID)
+		return
+	}
+	var parts []string
+	for _, a := range r.Addons {
+		parts = append(parts, fmt.Sprintf("%s=%d", a.ID, a.Cut))
+	}
+	sig := fmt.Sprintf("%d:%s", r.Cap, strings.Join(parts, ","))
+	if capLog.seen[actor.UserID] == sig {
+		return
+	}
+	if capLog.seen == nil {
+		capLog.seen = map[string]string{}
+	}
+	capLog.seen[actor.UserID] = sig
+	xlog.Warn("add-on tool cap reached: some add-on tools are not offered to chats",
+		"cap", r.Cap, "offered", r.Offered, "cut", r.Cut, "addons", sig)
 }
 
 // Execute runs one tool call as actor. The actor is the authenticated
@@ -784,6 +1064,31 @@ func (t *ToolAdapter) ExecuteChat(ctx context.Context, actor contract.Actor, cal
 	return t.execute(hostops.WithBinding(ctx, b), actor, call.conversation, name, arguments)
 }
 
+// IsAction says whether name is an action tool of an add-on the actor can
+// see. An action works for one conversation, so a caller that is no chat has
+// to name one with ExecuteChat.
+func (t *ToolAdapter) IsAction(ctx context.Context, actor contract.Actor, name string) (bool, error) {
+	addonID, tool, ok := ParseToolName(name)
+	if !ok {
+		return false, ErrUnknownTool
+	}
+	list, err := t.visible(ctx, actor)
+	if err != nil {
+		return false, err
+	}
+	for _, a := range list {
+		if a.ID != addonID {
+			continue
+		}
+		for _, d := range a.ToolDefinitions {
+			if d.Name == tool {
+				return d.Kind == contract.ToolKindAction, nil
+			}
+		}
+	}
+	return false, ErrUnknownTool
+}
+
 // ExecuteIn runs one tool call of a conversation. The conversation ID comes
 // from the consumer's authenticated request, never from the arguments: it is
 // used only when the call names no resource, to resolve the conversation's
@@ -800,11 +1105,18 @@ func (t *ToolAdapter) ExecuteIn(ctx context.Context, actor contract.Actor, conve
 func (t *ToolAdapter) execute(ctx context.Context, actor contract.Actor, conversationID, name string, arguments json.RawMessage) (ToolResult, error) {
 	var acted connectionUse
 	res, err := t.executeTool(ctx, actor, conversationID, name, arguments, &acted)
+	if o := OutcomeFrom(ctx); o != nil {
+		result, reason, status := Classify(res, err)
+		o.Finish(result, reason, status)
+	}
 	if err == nil && acted.line != "" && res.Connection == "" {
 		res.Connection, res.ConnectionID = acted.line, acted.id
 		if res.Proposal != nil {
 			res.Proposal.Connection = acted.line
 		}
+	}
+	if res.Applied != nil && res.Applied.ChatOutputs {
+		fitOutputReceipt(&res, res.Applied.Result)
 	}
 	return res, err
 }
@@ -849,20 +1161,34 @@ func (t *ToolAdapter) executeTool(ctx context.Context, actor contract.Actor, con
 	if !found {
 		return ToolResult{}, ErrUnknownTool
 	}
+	out := OutcomeFrom(ctx)
+	out.Call(def.Kind, "")
 	resource, body, err := toolargs.Bind(def.Tool, def.Parameters, arguments, conversationID != "")
 	if err != nil {
 		return ToolResult{}, err
 	}
-	if def.Credentialed && conversationID != "" && t.connection != nil {
-		if id := gateway.ConnectionOverride(ctx); id != "" {
-			cname := t.connection(ctx, conversationID, id)
-			key := ""
-			if def.ResourceArgument != "" {
-				var in map[string]json.RawMessage
-				if json.Unmarshal(body, &in) == nil {
-					_ = json.Unmarshal(in[def.ResourceArgument], &key)
-				}
+	out.Call("", resource)
+	if def.Execution != nil {
+		// The host decided the environment of a commands call (the profile of
+		// the chat). It goes in after the arguments were checked, so the model
+		// cannot name it.
+		body = withExecutionCall(ctx, body)
+	}
+	if def.Credentialed {
+		id := gateway.ConnectionOverride(ctx)
+		key := ""
+		if id != "" && def.ResourceArgument != "" {
+			var in map[string]json.RawMessage
+			if json.Unmarshal(body, &in) == nil {
+				_ = json.Unmarshal(in[def.ResourceArgument], &key)
 			}
+		}
+		out.Connection(id)
+		// The name the person gave the resource of the connection (a
+		// repository), never the text of the call.
+		out.Call("", key)
+		if id != "" && conversationID != "" && t.connection != nil {
+			cname := t.connection(ctx, conversationID, id)
 			*acted = connectionUse{id: id, line: connectionLine(cname, def.ResourceLabel, key)}
 		}
 	}
@@ -886,11 +1212,18 @@ func (t *ToolAdapter) executeTool(ctx context.Context, actor contract.Actor, con
 		}
 		resource = id
 	}
+	// The list of the agent of the chat, on top of what the person may use.
+	// It binds the resource the model named and the one the chat selected.
+	if res, refused := limitedResult(ctx, def, name, resource); refused {
+		return res, nil
+	}
 	op, err := t.newID()
 	if err != nil {
 		return ToolResult{}, gateway.ErrUnavailable
 	}
 	request := contract.Request{AddonID: app.ID, ResourceID: resource, OperationID: op, Generation: app.Generation, Arguments: body}
+	stopProgress := watchToolProgress(ctx, t.backend.Dispatch, t.newID, actor, request, def.Kind, app.ToolDefinitions)
+	defer stopProgress()
 	if def.Kind == contract.ToolKindAction {
 		ab, ok := t.backend.(ActBackend)
 		if !ok {
@@ -924,11 +1257,14 @@ func (t *ToolAdapter) executeTool(ctx context.Context, actor contract.Actor, con
 	if err != nil {
 		return refusedResult(name, err)
 	}
-	if t.apply != nil && !p.AwaitsPerson {
+	if t.apply != nil && !p.AwaitsPerson && !heldForPerson(ctx) {
 		return t.applyNow(ctx, actor, name, p)
 	}
 	ref := ProposalRef{ID: p.ID, AddonID: p.AddonID, ResourceID: p.ResourceID, Action: p.Action, Digest: p.Digest,
-		State: string(p.State), Count: p.Effects.Count, ExpiresAt: p.ExpiresAt}
+		State: string(p.State), Count: p.Effects.Count, ExpiresAt: p.ExpiresAt, Hold: p.Hold}
+	if ref.Hold == "" {
+		ref.Hold = HoldByHost
+	}
 	if p.ConnectionName != "" {
 		// What the owner stored, so the card says it on every frontend.
 		ref.Connection = "as " + p.ConnectionName
@@ -936,6 +1272,9 @@ func (t *ToolAdapter) executeTool(ctx context.Context, actor contract.Actor, con
 	if len(p.Effects.Sample) <= MaxSummaryBytes {
 		ref.Summary = p.Effects.Sample
 	}
+	ref.Title, ref.Facts = def.Title, contract.DisplayFacts(contract.ToolDefinition{SummaryFields: def.SummaryFields}, p.Effects.Sample)
+	out.Held(HeldProposal{ID: p.ID, Digest: p.Digest, AddonID: p.AddonID, Tool: name, Hold: ref.Hold, ExpiresAt: p.ExpiresAt,
+		Title: ref.Title, Facts: ref.Facts, Connection: p.ConnectionName, Resource: out.Data().Resource})
 	return ToolResult{Kind: ResultProposal, Tool: name, Proposal: &ref, Note: ProposalNote}, nil
 }
 
@@ -951,7 +1290,7 @@ func (t *ToolAdapter) applyNow(ctx context.Context, actor contract.Actor, name s
 		var unavailable *gateway.ProposalUnavailable
 		if !errors.As(err, &unknown) && !errors.As(err, &unavailable) {
 			// The caller's context may be over; the withdrawal must still run.
-			_, _ = t.apply.CancelProposal(context.WithoutCancel(ctx), actor, p.ID)
+			_ = t.apply.WithdrawProposal(context.WithoutCancel(ctx), actor, p.ID)
 		}
 		return refusedResult(name, err)
 	}
@@ -967,8 +1306,18 @@ func (t *ToolAdapter) applyNow(ctx context.Context, actor contract.Actor, name s
 	if done.Receipt != nil && len(done.Receipt.Result.Payload) <= MaxAppliedBytes {
 		ref.Result = done.Receipt.Result.Payload
 	}
+	note := applyUndoNote(&ref, receiptPayload(done))
+	result := ToolResult{Kind: ResultApplied, Tool: name, Applied: &ref, Note: note, Payload: receiptPayload(done)}
+	if done.ChatOutputs {
+		result.Applied.ChatOutputs = true
+		result.Applied.Result = receiptPayload(done)
+	}
+	return result, nil
+}
+
+func applyUndoNote(ref *AppliedRef, payload json.RawMessage) string {
 	note := AppliedNote
-	n, _ := contract.ParseUndoNote(receiptPayload(done))
+	n, _ := contract.ParseUndoNote(payload)
 	switch {
 	case n.Available:
 		ref.Undoable, ref.ChangeID, ref.Undo = true, n.ID, n.Summary
@@ -978,7 +1327,7 @@ func (t *ToolAdapter) applyNow(ctx context.Context, actor contract.Actor, name s
 	default:
 		ref.Reason = noUndoReason
 	}
-	return ToolResult{Kind: ResultApplied, Tool: name, Applied: &ref, Note: note}, nil
+	return note
 }
 
 func receiptPayload(p gateway.Proposal) json.RawMessage {
@@ -986,6 +1335,17 @@ func receiptPayload(p gateway.Proposal) json.RawMessage {
 		return nil
 	}
 	return p.Receipt.Result.Payload
+}
+
+// refusalNotes is what the model is told for each refusal code of the host
+// that needs no more than a note. The code of the result is the code of the
+// refusal.
+var refusalNotes = map[string]string{
+	gateway.CodeWriteNotAllowed:      WriteNotAllowedNote,
+	gateway.CodeSelectConnection:     SelectConnectionNote,
+	gateway.CodeReconnectNeeded:      ReconnectNeededNote,
+	gateway.CodeOwnerReconnectNeeded: OwnerReconnectNeededNote,
+	gateway.CodeNoCredential:         NoCredentialNote,
 }
 
 // refusedResult turns the add-on's own refusal, a missing permission and an
@@ -998,20 +1358,28 @@ func refusedResult(name string, err error) (ToolResult, error) {
 	switch {
 	case errors.As(err, &limited):
 		return ToolResult{Kind: ResultError, Tool: name, Code: CodeRateLimited, Note: RateLimitedNote, RetryAfter: limited.Seconds()}, nil
+	case errors.As(err, &refusal) && refusal.Code == gateway.CodeResourceNotAllowed && len(refusal.Allowed) == 0:
+		// The host shows the list only to the owner of the connection.
+		return ToolResult{Kind: ResultError, Tool: name, Code: CodeResourceNotAllowed, Note: ResourceNotListedNote}, nil
 	case errors.As(err, &refusal) && refusal.Code == gateway.CodeResourceNotAllowed:
 		return ToolResult{Kind: ResultError, Tool: name, Code: CodeResourceNotAllowed, Note: ResourceNotAllowedNote, Allowed: refusal.Allowed}, nil
-	case errors.As(err, &refusal) && refusal.Code == gateway.CodeWriteNotAllowed:
-		return ToolResult{Kind: ResultError, Tool: name, Code: CodeWriteNotAllowed, Note: WriteNotAllowedNote}, nil
-	case errors.As(err, &refusal) && refusal.Code == gateway.CodeSelectConnection:
-		return ToolResult{Kind: ResultError, Tool: name, Code: CodeSelectConnection, Note: SelectConnectionNote}, nil
-	case errors.As(err, &refusal) && refusal.Code == gateway.CodeNoCredential:
-		return ToolResult{Kind: ResultError, Tool: name, Code: CodeNoCredential, Note: NoCredentialNote}, nil
+	case errors.As(err, &refusal) && refusalNotes[refusal.Code] != "":
+		// The result carries the code of the refusal and the note for it.
+		return ToolResult{Kind: ResultError, Tool: name, Code: refusal.Code, Note: refusalNotes[refusal.Code]}, nil
 	case errors.Is(err, gateway.ErrNotPermitted):
 		return ToolResult{Kind: ResultError, Tool: name, Code: CodeNotPermitted, Note: NotPermittedNote}, nil
 	case errors.Is(err, gateway.ErrNotSent):
 		return ToolResult{Kind: ResultError, Tool: name, Code: CodeNotRunning, Note: NotRunningNote}, nil
 	case errors.Is(err, gateway.ErrResourceUnreachable):
 		return ToolResult{Kind: ResultError, Tool: name, Code: CodeResourceUnreachable, Note: ResourceUnreachableNote}, nil
+	}
+	var upstream *addonruntime.Refusal
+	if errors.As(err, &upstream) && upstream.Upstream != 0 {
+		msg := upstream.Hint
+		if msg == "" {
+			msg = refusalMessage(err)
+		}
+		return ToolResult{Kind: ResultError, Tool: name, Code: CodeUpstreamRefused, Note: UpstreamNote, Message: msg, Upstream: upstream.Upstream}, nil
 	}
 	if errors.Is(err, gateway.ErrInvalidRequest) || errors.Is(err, contract.ErrRefused) {
 		res := ToolResult{Kind: ResultError, Tool: name, Code: CodeInvalidRequest, Note: InvalidNote, Message: refusalMessage(err)}
@@ -1053,15 +1421,17 @@ func requiresResource(def ToolDefinition) bool {
 func ValidConversationID(id string) bool { return toolargs.ValidConversationID(id) }
 
 func readResult(name string, out contract.Result) (ToolResult, error) {
+	if len(out.Payload) > MaxResultBytes {
+		return ToolResult{}, ErrResultTooLarge
+	}
 	if len(out.Outputs) > 0 {
 		refs := make([]ArtifactRef, 0, len(out.Outputs))
 		for _, o := range out.Outputs {
 			refs = append(refs, ArtifactRef{ID: o.Handle, Name: o.Name, MediaType: o.MediaType, Size: o.Size})
 		}
-		return ToolResult{Kind: ResultArtifact, Tool: name, Artifacts: refs}, nil
-	}
-	if len(out.Payload) > MaxResultBytes {
-		return ToolResult{}, ErrResultTooLarge
+		// A payload next to the handles is a small excerpt of the content the
+		// handles stand for. It travels in Result so the model reads it.
+		return ToolResult{Kind: ResultArtifact, Tool: name, Artifacts: refs, Result: out.Payload}, nil
 	}
 	return ToolResult{Kind: ResultData, Tool: name, Result: out.Payload}, nil
 }
@@ -1077,3 +1447,27 @@ func (r ToolResult) JSON() string {
 
 // String describes a definition for logs.
 func (d ToolDefinition) String() string { return fmt.Sprintf("%s (%s)", d.Name, d.Kind) }
+
+// withExecutionCall adds the ExecutionCall of ctx to the arguments of a
+// commands tool, under contract.ExecutionCallArgKey. A call without options
+// is left as it is.
+func withExecutionCall(ctx context.Context, body json.RawMessage) json.RawMessage {
+	c, ok := contract.ExecutionCallFrom(ctx)
+	if !ok || c == (contract.ExecutionCall{}) {
+		return body
+	}
+	var in map[string]json.RawMessage
+	if json.Unmarshal(body, &in) != nil {
+		return body
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return body
+	}
+	in[contract.ExecutionCallArgKey] = raw
+	out, err := json.Marshal(in)
+	if err != nil {
+		return body
+	}
+	return out
+}

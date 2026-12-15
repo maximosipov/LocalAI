@@ -5,14 +5,22 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/http/auth"
 	"github.com/mudler/LocalAI/core/library"
+	"github.com/mudler/LocalAI/core/services/addons/catalog"
 	"github.com/mudler/LocalAI/core/services/addons/gateway"
+	"github.com/mudler/LocalAI/pkg/credentials"
+	"github.com/mudler/LocalAI/pkg/system"
 	"github.com/mudler/xlog"
 )
+
+// containerPermissionsDocs is the docs section on the user a container runs
+// as and the folders it must be able to write.
+const containerPermissionsDocs = "https://localai.io/docs/start/install/containers/#container-user-and-permissions"
 
 // localAddonOwnerID names the one instance of a single-node run. It is also the
 // owner, so the node supervises the add-ons itself.
@@ -97,6 +105,16 @@ func addonConfigFor(enabled bool, mode, dataPath string, authEnabled bool, roleF
 	if err != nil {
 		return config.AddonConfig{}, err
 	}
+	// A container started as a user that does not own the data folder
+	// (docker --user, Kubernetes runAsUser) cannot create the add-on folder.
+	// The rest of LocalAI can still serve the models it has, so start without
+	// add-ons and say why, as the startup check of the other folders does,
+	// instead of stopping the server.
+	if bad := system.CheckWritable([]system.Folder{{Name: "addons", Path: root}}); len(bad) > 0 {
+		xlog.Error("Add-ons are off: LocalAI cannot write the add-on folder. Give the data folder to the user LocalAI runs as, or run it as its owner, and restart. See "+containerPermissionsDocs,
+			"folder", system.FormatUnwritable(bad), "uid", os.Getuid(), "gid", os.Getgid())
+		return config.AddonConfig{Unwritable: true}, nil
+	}
 	transport, address, err := gateway.NewLoopbackCarrierConfig(localAddonOwnerID, root)
 	if err != nil {
 		return config.AddonConfig{}, fmt.Errorf("add-on owner transport: %w", err)
@@ -173,5 +191,32 @@ func libraryOptionFor(r *RunCMD) config.AppOption {
 		xlog.Info("Add-on frontend: library sources are managed on the add-on owner; reading only --galleries and --backend-galleries")
 		return func(*config.ApplicationConfig) {}
 	}
-	return library.Option(r.DataPath, r.AddonsOfficialLibrary, r.AddonsBackendLibrary, r.OfficialLibraries)
+	apply := library.Option(r.DataPath, r.AddonsOfficialLibrary, r.AddonsBackendLibrary, r.OfficialLibraries)
+	return func(o *config.ApplicationConfig) {
+		apply(o)
+		warnOCISourcesWithoutCredentials(r.DataPath, r.AddonsOfficialLibrary, r.AddonsBackendLibrary)
+	}
+}
+
+// warnOCISourcesWithoutCredentials logs one warning when an enabled oci://
+// add-on library is configured and this process loaded no credentials file.
+// Such a library is read from a registry, and a private one answers 401
+// without a rule. Saying so at start is cheaper than a refresh error the
+// admin finds later. Only the add-on owner process reads sources, so the
+// frontend role never calls this.
+func warnOCISourcesWithoutCredentials(dataPath string, official, backendLibrary bool) {
+	if credentials.Default() != nil {
+		return
+	}
+	store, err := library.Open(dataPath, official, backendLibrary)
+	if err != nil {
+		return
+	}
+	for _, e := range store.Entries() {
+		if e.Kind == catalog.KindAddon && e.Format != catalog.FormatGallery && e.Enabled && !e.Removed && !e.Suspended &&
+			catalog.IsOCIAddress(e.URL) {
+			xlog.Warn("An add-on library is read from an oci:// address and no credentials file is loaded: a private registry needs a credentials file rule (in <data-path>/credentials.yaml or the file LOCALAI_CREDENTIALS_FILE names) or a docker login", "source", e.ID)
+			return
+		}
+	}
 }

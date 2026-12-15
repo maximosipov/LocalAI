@@ -42,6 +42,7 @@ func (h *Handlers) draftQuery(c echo.Context) (model, agentID string, ok bool) {
 // @Tags chats
 // @Param model query string false "the model of the new chat"
 // @Param agent_id query string false "a saved agent of yours"
+// @Param addons_off query string false "comma-separated add-on IDs the draft switched off; they free room under the limit on add-on tools (tool_cap)"
 // @Success 200 {object} schema.ChatsToolsPanel "The tools and their default switches"
 // @Failure 400 {object} schema.ErrorResponse "The request is not valid"
 // @Failure 403 {object} schema.ErrorResponse "Refused"
@@ -52,11 +53,34 @@ func (h *Handlers) DraftTools(c echo.Context) error {
 	if !ok {
 		return nil
 	}
-	p, err := h.svc.DraftTools(c.Request().Context(), userID(c), model, agentID)
+	p, err := h.svc.DraftTools(c.Request().Context(), userID(c), model, agentID, draftSwitches(c))
 	if err != nil {
 		return failFor(c, err)
 	}
 	return writeToolsPanel(c, p)
+}
+
+// DraftEgress returns the network a new chat would start with.
+// @Summary Read the network a new chat would start with.
+// @Description What GET /api/chats/{id}/egress returns, for a chat that does not exist yet, as GET /api/chats/draft/tools takes it: the preset the chat would start with (the instance default, or the saved agent's, under the administrator's ceiling), the ceiling, the add-on that would run its commands and draw the network controls (addon), and applies, which stays false before the chat exists because no sandbox is bound to it yet and so nothing reports enforcement: use addon, and the profiles of GET /api/chats/sandbox-profiles, to decide whether to offer the presets. It has no rules and no cards. The composer of a new chat shows the presets from it and sets the chosen one with PUT /api/chats/{id}/egress after the chat is created.
+// @Tags chats
+// @Param model query string false "the model of the new chat"
+// @Param agent_id query string false "a saved agent of yours"
+// @Success 200 {object} schema.ChatsEgress "The network of the new chat"
+// @Failure 400 {object} schema.ErrorResponse "The request is not valid"
+// @Failure 403 {object} schema.ErrorResponse "Refused"
+// @Failure 404 {object} schema.ErrorResponse "No such agent"
+// @Router /api/chats/draft/egress [get]
+func (h *Handlers) DraftEgress(c echo.Context) error {
+	model, agentID, ok := h.draftQuery(c)
+	if !ok {
+		return nil
+	}
+	v, err := h.svc.DraftEgress(c.Request().Context(), userID(c), model, agentID)
+	if err != nil {
+		return failFor(c, err)
+	}
+	return c.JSON(http.StatusOK, v.JSON())
 }
 
 // DraftAddons lists the add-ons a new chat could use.
@@ -82,7 +106,7 @@ func (h *Handlers) DraftAddons(c echo.Context) error {
 	if err != nil {
 		return failFor(c, err)
 	}
-	return writeAddonList(c, list, cmds)
+	return writeAddonList(c, h, list, cmds)
 }
 
 // draftSwitches reads the switches of a draft from the query: comma-separated
@@ -99,7 +123,7 @@ func draftSwitches(c echo.Context) studiosvc.Switches {
 		}
 		return out
 	}
-	sw := studiosvc.Switches{AddonsOff: list("addons_off"), BuiltinsOff: list("builtins_off"), BuiltinsOn: list("builtins_on")}
+	sw := studiosvc.Switches{AddonsOff: list("addons_off"), McpOff: list("mcp_off"), BuiltinsOff: list("builtins_off"), BuiltinsOn: list("builtins_on")}
 	// connections=<addon>:<binding>, comma-separated; an add-on appears once
 	// per binding it may use. The service checks them.
 	for _, pair := range list("connections") {

@@ -2,10 +2,9 @@ package auth
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +20,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/mudler/LocalAI/pkg/httpclient"
+	"github.com/mudler/LocalAI/pkg/randtoken"
 )
 
 // oidcSupportedSigningAlgs is the set of ID-token signature algorithms the OIDC
@@ -68,6 +68,10 @@ type oauthUserInfo struct {
 // OAuthManager manages multiple OAuth/OIDC providers.
 type OAuthManager struct {
 	providers map[string]*providerEntry
+	// localAuth and linkVerifiedEmail decide what a first OAuth/OIDC sign-in
+	// does when a local account has the same email; see localAccountDecision.
+	localAuth         bool
+	linkVerifiedEmail bool
 }
 
 // OAuthParams groups the parameters needed to create an OAuthManager.
@@ -77,11 +81,19 @@ type OAuthParams struct {
 	OIDCIssuer         string
 	OIDCClientID       string
 	OIDCClientSecret   string
+	// LocalAuth is true when local email and password sign-in is enabled.
+	// A first OAuth/OIDC sign-in with the email of a local account is then
+	// refused, or linked to it when LinkVerifiedEmail allows.
+	LocalAuth bool
+	// LinkVerifiedEmail lets a first OAuth/OIDC sign-in whose email the
+	// provider verified sign in to the local account with that email,
+	// instead of being refused. Off by default.
+	LinkVerifiedEmail bool
 }
 
 // NewOAuthManager creates an OAuthManager from the given params.
 func NewOAuthManager(baseURL string, params OAuthParams) (*OAuthManager, error) {
-	m := &OAuthManager{providers: make(map[string]*providerEntry)}
+	m := &OAuthManager{providers: make(map[string]*providerEntry), localAuth: params.LocalAuth, linkVerifiedEmail: params.LinkVerifiedEmail}
 
 	if params.GitHubClientID != "" {
 		m.providers[ProviderGitHub] = &providerEntry{
@@ -144,7 +156,7 @@ func (m *OAuthManager) LoginHandler(providerName string) echo.HandlerFunc {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "unknown provider"})
 		}
 
-		state, err := generateState()
+		state, err := randtoken.Hex(16)
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to generate state"})
 		}
@@ -254,7 +266,24 @@ func (m *OAuthManager) CallbackHandler(providerName string, db *gorm.DB, adminEm
 		userExists := db.Where("provider = ? AND subject = ?", providerName, userInfo.Subject).First(&existingUser).Error == nil
 
 		var user *User
-		if userExists {
+		if !userExists {
+			// One email must not silently become two accounts: a first
+			// sign-in with the email of a local account signs in to it only
+			// when the operator allowed it and the provider verified the
+			// email; otherwise it is refused.
+			local, decision := localAccountDecision(db, userInfo.Email, userInfo.EmailVerified, m.localAuth, m.linkVerifiedEmail)
+			switch decision {
+			case localAccountRefuse:
+				xlog.Info("OAuth sign-in refused: a local account has this email", "provider", providerName)
+				return c.Redirect(http.StatusTemporaryRedirect, "/login?error="+ErrLocalAccountExists)
+			case localAccountLink:
+				xlog.Info("OAuth sign-in linked to the local account with the verified email", "provider", providerName, "user", local.ID)
+				user = local
+			}
+		}
+		// A linked local account (user set above) keeps its provider,
+		// password and profile as they are.
+		if user == nil && userExists {
 			// Existing user — update profile fields, no invite gating needed
 			existingUser.Name = userInfo.Name
 			existingUser.AvatarURL = userInfo.AvatarURL
@@ -263,10 +292,17 @@ func (m *OAuthManager) CallbackHandler(providerName string, db *gorm.DB, adminEm
 			}
 			db.Save(&existingUser)
 			user = &existingUser
-		} else {
+		} else if user == nil {
 			// New user — validate invite BEFORE creating, inside a transaction
 			var validInvite *InviteCode
-			txErr := db.Transaction(func(tx *gorm.DB) error {
+			txErr := WithUserSeats(db, func(tx *gorm.DB) error {
+				// Refuse a first sign-in when the user limit is reached.
+				if err := LockUserSeats(tx); err != nil {
+					return err
+				}
+				if err := CheckUserSeat(tx); err != nil {
+					return err
+				}
 				email := ""
 				if userInfo.Email != "" {
 					email = strings.ToLower(strings.TrimSpace(userInfo.Email))
@@ -320,6 +356,9 @@ func (m *OAuthManager) CallbackHandler(providerName string, db *gorm.DB, adminEm
 			})
 
 			if txErr != nil {
+				if errors.Is(txErr, ErrUserLimit) {
+					return c.Redirect(http.StatusTemporaryRedirect, "/login?error=user_limit_reached")
+				}
 				msg := txErr.Error()
 				if msg == "invite_required" {
 					return c.Redirect(http.StatusTemporaryRedirect, "/login?error=invite_required")
@@ -487,12 +526,4 @@ func fetchGitHubPrimaryEmail(ctx context.Context, accessToken string) (string, e
 	}
 
 	return "", fmt.Errorf("no verified email found")
-}
-
-func generateState() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }

@@ -1,72 +1,949 @@
 {
-  "proposal": {
-    "loading": "正在读取建议的触发器...",
-    "unread": "无法读取建议的触发器：{{message}}",
-    "removed": "此触发器已被删除。",
-    "retry": "重试",
-    "inactive": "建议的触发器。在你创建它之前不会运行任何内容。",
-    "name": "名称",
-    "schedule": "何时（例如 daily 08:00）",
-    "folder": "要监视的文件夹",
-    "saveEdit": "保存",
-    "cancelEdit": "取消",
-    "create": "创建触发器",
+  "title": "聊天",
+  "list": {
+    "new": "新建聊天",
+    "label": "你的聊天",
+    "empty": "还没有聊天。",
+    "untitled": "新建聊天",
+    "delete": "删除聊天",
+    "deleteNamed": "删除聊天 {{title}}",
+    "toggle": "聊天",
+    "working": "工作中",
+    "agentPicker": "智能体",
+    "noAgent": "不使用智能体",
+    "agents": "智能体",
+    "triggers": "触发器",
+    "library": "库",
+    "automation": "自动化",
+    "files": "文件",
+    "inbox": "收件箱",
+    "automatic": "由触发器启动",
+    "unread": "未读",
+    "connectors": "连接器"
+  },
+  "empty": {
+    "title": "开始对话",
+    "body": "选择模型后即可提问。模型工作时，你仍可继续输入。"
+  },
+  "model": "模型",
+  "transcript": "对话",
+  "composer": {
+    "label": "消息",
+    "placeholder": "消息。按 Enter 发送，Shift+Enter 换行。",
+    "send": "发送",
+    "stop": "停止",
+    "sendNow": "立即发送"
+  },
+  "pending": {
+    "header_one": "1 条消息等待中",
+    "header_other": "{{count}} 条消息等待中",
+    "note": "模型会在下一步按顺序一起收到这些消息。",
+    "afterStop": "你已停止本轮。这些消息正在等待你处理。",
+    "afterFailure": "本轮提前结束。这些消息正在等待你处理。",
     "edit": "编辑",
-    "dismiss": "拒绝",
-    "receipt": {
-      "scheduled": "已安排：",
-      "watching": "监视中：",
-      "next": "下次运行 {{when}}",
-      "view": "查看触发器",
-      "undo": "撤销",
-      "undone": "已撤销：",
-      "again": "重新安排",
-      "declined": "已拒绝：",
-      "expired": "已过期：",
-      "restore": "恢复",
-      "blocked": {
-        "ran": "它已经运行过一次；请在触发器页面中删除。",
-        "edited": "之后你编辑过它；请在触发器页面中修改或删除。"
+    "cancel": "取消",
+    "save": "保存",
+    "discard": "放弃"
+  },
+  "status": {
+    "working": "处理中…",
+    "stopped": "已停止",
+    "failed": "上一轮执行失败。",
+    "interrupted": "上一轮已中断。",
+    "done": "完成"
+  },
+  "tool": {
+    "running": "运行中",
+    "failed": "失败",
+    "undo": "撤销",
+    "undoing": "正在撤销。",
+    "undoDone": "已撤销。",
+    "undoAlready": "已撤销。",
+    "undoStale": "未撤销。此更改之后数据发生了变化，撤销会覆盖后续工作。{{detail}}",
+    "undoNotFound": "未撤销。此更改的记录已不存在。",
+    "undoExpired": "未撤销。此更改已超出可撤销期限。",
+    "undoCannot": "未撤销。{{detail}}",
+    "undoDenied": "未撤销。你对这些数据的角色不允许此操作。",
+    "undoUnknown": "无法确定撤销是否成功。点击「撤销」检查；不会重复执行。",
+    "undoUnavailable": "未撤销。无法连接到附加组件。",
+    "refused": {
+      "anAddon": "附加组件",
+      "not_permitted": "你没有 {{addon}} 执行此操作所需的权限。未做任何更改。管理员可以授予该权限。",
+      "resource_unreachable": "{{addon}} 找不到该资源，或你无权访问。未做任何更改。",
+      "not_running": "{{addon}} 正在启动或已停止，因此未发送任何内容。请稍后重试。",
+      "invalid_request": "{{addon}} 拒绝了请求：",
+      "said": "返回信息：{{message}}"
+    },
+    "card": {
+      "ran_one": "运行了 1 条命令",
+      "ran_other": "运行了 {{count}} 条命令",
+      "ranOn_one": "在 {{name}} 上运行了 1 条命令",
+      "ranOn_other": "在 {{name}} 上运行了 {{count}} 条命令",
+      "changed_one": "做了 1 项更改",
+      "changed_other": "做了 {{count}} 项更改",
+      "changedOn_one": "在 {{name}} 中做了 1 项更改",
+      "changedOn_other": "在 {{name}} 中做了 {{count}} 项更改",
+      "files_one": "1 个输出文件",
+      "files_other": "{{count}} 个输出文件",
+      "failed_one": "1 个失败",
+      "failed_other": "{{count}} 个失败",
+      "waiting_one": "1 项未应用",
+      "waiting_other": "{{count}} 项未应用",
+      "canUndo_one": "1 项可撤销",
+      "canUndo_other": "{{count}} 项可撤销",
+      "applied_one": "已应用 {{count}} 项",
+      "applied_other": "已应用 {{count}} 项",
+      "noUndoRun_one": "命令已运行，无法撤销。",
+      "noUndoRun_other": "命令已运行，无法撤销。",
+      "noUndo_one": "此更改无法撤销。",
+      "noUndo_other": "这些更改无法撤销。",
+      "noUndoWhy_one": "此更改无法撤销：{{reason}}。",
+      "noUndoWhy_other": "这些更改无法撤销：{{reason}}。",
+      "someNoUndo_one": "其中 1 项更改无法撤销。",
+      "someNoUndo_other": "其中 {{count}} 项更改无法撤销。",
+      "noUndoTag": "无法撤销",
+      "download": "这里只显示文件的开头部分。下载文件可查看全部内容。",
+      "exit": "退出代码 {{code}}",
+      "notApplied": "未应用",
+      "previewStart": "文件的开头部分。",
+      "pageNoDownload": "网页不提供下载。",
+"pageSealed": "此文件无法下载或预览。",
+      "downloadButton": "下载",
+      "downloadFile": "下载 {{name}}",
+      "review": "检查并确认",
+      "reviewUnavailable": "该附加组件已关闭，或无法在这里显示其审批，因此无法从聊天中打开此更改。",
+      "held_one": "1 项更改等待你确认",
+      "held_other": "{{count}} 项更改等待你确认"
+    }
+  },
+  "app": {
+    "title": "{{tool}} 的交互视图",
+    "loading": "正在加载视图",
+    "unavailable": "无法加载视图（{{reason}}）。以下是文本形式的结果。",
+    "notRead": "暂时无法读取结果；本轮结束时将重试加载页面",
+    "suggests": "应用建议发送此消息",
+    "send": "发送",
+    "dismiss": "关闭",
+    "wantsLink": "应用请求打开 {{host}}",
+    "open": "打开"
+  },
+  "reasoning": "思考",
+  "notes": {
+    "compacted": "为腾出空间，对话已压缩（从 {{before}} 个词元降至 {{after}} 个）。",
+    "subAgentDone": "子智能体已完成：{{title}}"
+  },
+  "errors": {
+    "send": "无法发送消息。",
+    "delete": "无法删除聊天。",
+    "dismiss": "关闭"
+  },
+  "confirmDelete": {
+    "title": "删除 {{name}}？",
+    "chat": "聊天及其消息将被永久删除。",
+    "agent": "使用此智能体的聊天会保留。使用它的触发器将无法运行。",
+    "trigger": "触发器将停止，其运行历史将被删除。",
+    "skill": "技能将被永久删除。",
+    "confirm": "删除",
+    "pending": "正在删除",
+    "mcp": "连接器及其保存的令牌、请求头和环境变量将被删除。引用它的已保存智能体将无法再使用它。",
+    "task": "任务将被删除，其作业会保留到保留期限结束。",
+    "connector": "连接器将停止，其设置将被删除。",
+    "workflow": "将删除该工作流、其运行记录和起点。"
+  },
+  "memoryNotice": "聊天仅保存在内存中，服务器重启后将丢失。",
+  "attach": {
+    "button": "附加文件",
+    "busy": "文件需随启动一轮对话的消息发送。请等待本轮结束或将其停止。",
+    "list": "附件",
+    "remove": "移除 {{name}}",
+    "off": "此服务器已关闭文件功能。",
+    "queued": "此时发送的文件会与消息一起等待，直到模型在下一步接收它。"
+  },
+  "skills": {
+    "summary": "技能（已启用 {{on}}/{{total}}）",
+    "none": "尚无技能。",
+    "manage": "管理技能",
+    "off": "对此聊天关闭"
+  },
+  "addons": {
+    "summary": "附加组件（已启用 {{on}}/{{total}}）",
+    "tools": "{{count}} 个工具"
+  },
+  "skillsPage": {
+    "title": "技能",
+    "intro": "技能告诉模型如何执行某类任务。聊天会列出可用技能，任务匹配时模型会读取相应技能。同名技能中，距离最近的技能优先。",
+    "new": "新技能",
+    "edit": "编辑技能",
+    "editButton": "编辑",
+    "delete": "删除",
+    "save": "保存",
+    "cancel": "取消",
+    "layer": "位置",
+    "name": "名称",
+    "description": "描述",
+    "body": "指令",
+    "groups": {
+      "personal": "个人",
+      "folder": "你的文件夹中",
+      "shared": "共享",
+      "builtin": "内置"
+    },
+    "shadowed": "被 {{layer}} 覆盖",
+    "invalid": "已跳过：{{reason}}",
+    "empty": "您还没有任何技能。",
+    "back": "返回聊天列表"
+  },
+  "agentsPage": {
+    "title": "智能体",
+    "new": "新建智能体",
+    "edit": "编辑智能体",
+    "intro": "智能体是一组保存的指令和工具。与智能体的聊天只能使用其列表列出且你当时有权使用的内容。",
+    "name": "名称",
+    "description": "描述",
+    "instructions": "指令",
+    "model": "模型",
+    "grants": "与此智能体的聊天可使用的内容。空列表表示不授予任何权限。",
+    "addons": "附加组件",
+    "addonsHint": "附加组件 ID",
+    "mcp": "模型的 MCP 服务器",
+    "mcpHint": "模型 MCP 配置中的服务器名称",
+    "collections": "集合",
+    "collectionsHint": "集合名称",
+    "skills": "技能",
+    "skillsHint": "技能名称",
+    "save": "保存",
+    "cancel": "取消",
+    "editButton": "编辑",
+    "delete": "删除",
+    "chat": "聊天",
+    "empty": "尚无智能体。",
+    "noGrants": "不授予任何工具",
+    "fixModel": "始终使用同一个模型（否则每次聊天时自行选择模型）",
+    "mcpConnectors": "你的 MCP 连接器",
+    "connectorOff": "已关闭",
+    "connectorGone": "{{id}}（已删除）",
+    "noConnectors": "你尚无 MCP 连接器。",
+    "manageConnectors": "管理连接器"
+  },
+  "title_agent": "智能体：{{name}}",
+  "triggersPage": {
+    "title": "触发器",
+    "new": "新建触发器",
+    "edit": "编辑触发器",
+    "intro": "触发器会以你的身份，在指定时间或文件到达文件夹时自动发起聊天。每次运行都是可以打开和撤销操作的普通聊天。",
+    "name": "名称",
+    "when": "运行时间",
+    "time": "时间",
+    "dayOfMonth": "每月几号",
+    "date": "日期",
+    "minute": "每小时的第几分钟",
+    "everyHours": "间隔（小时）",
+    "everyMinutes": "间隔（分钟）",
+    "cron": "Cron（五个字段）",
+    "zone": "时区",
+    "days": "日期",
+    "folder": "你的文件中的文件夹",
+    "quiet": "静默期（秒）",
+    "prompt": "执行任务",
+    "agent": "智能体",
+    "dailyCap": "每日最多运行次数",
+    "on": "已打开",
+    "onFor": "{{name}} on",
+    "runNow": "立即运行",
+    "runs": "运行记录",
+    "noRuns": "尚无运行记录。",
+    "neverRan": "从未运行",
+    "openChat": "打开聊天",
+    "next": "下次 {{time}}",
+    "nextRuns": "下次：{{times}}",
+    "empty": "尚无触发器。",
+    "noAgentNote": "未选择智能体时，运行会使用创建它的聊天所用的模型和开关设置，且不使用会立即执行操作的工具。选择智能体可授予更多能力。",
+    "proposals": "聊天提出的建议",
+    "proposalsNote": "建议在你确认前不会执行任何操作。",
+    "confirm": "确认",
+    "dismiss": "关闭",
+    "status": {
+      "queued": "等待中",
+      "running": "运行中",
+      "done": "完成",
+      "failed": "失败",
+      "skipped": "已跳过"
+    },
+    "presets": {
+      "daily": "每天",
+      "weekdays": "每个工作日",
+      "weekly": "每周指定日期",
+      "monthly": "每月一次",
+      "hourly": "每小时",
+      "everyHours": "每隔几小时",
+      "everyMinutes": "每隔几分钟",
+      "once": "一次",
+      "cron": "高级（cron）",
+      "file": "文件到达时",
+      "event": "收到事件时"
+    },
+    "day": {
+      "mon": "周一",
+      "tue": "周二",
+      "wed": "周三",
+      "thu": "周四",
+      "fri": "周五",
+      "sat": "周六",
+      "sun": "周日"
+    },
+    "runLimit": "单次运行的时间限制"
+  },
+  "inbox": {
+    "unread": "{{count}} 条未读",
+    "markAll": "全部标为已读",
+    "delete": "删除",
+    "pushOn": "开启浏览器通知",
+    "pushOff": "关闭浏览器通知",
+    "pushDenied": "此网站的浏览器通知已被阻止。",
+    "pushUnavailable": "此服务器无法保存推送订阅。",
+    "clearAll": "全部清除",
+    "clearRead": "清除已读",
+    "cancel": "取消",
+    "markRead": "标为已读",
+    "cleared_one": "已删除 {{count}} 条通知。",
+    "cleared_other": "已删除 {{count}} 条通知。",
+    "confirmAll_one": "删除全部 {{count}} 条通知？此操作无法撤销。",
+    "confirmAll_other": "删除全部 {{count}} 条通知？此操作无法撤销。",
+    "confirmRead_one": "删除 {{count}} 条已读通知？未读通知会保留。",
+    "confirmRead_other": "删除 {{count}} 条已读通知？未读通知会保留。",
+    "onlyRead": "仅 {{count}} 条已读",
+    "showing": "显示 {{shown}} / {{total}}",
+    "showMore": "显示更多",
+    "title": "通知",
+    "buttonUnread_one": "通知，{{count}} 条未读",
+    "buttonUnread_other": "通知，{{count}} 条未读",
+    "filterLabel": "显示通知",
+    "filterAll": "全部",
+    "filterUnread": "未读",
+    "filterFailed": "失败",
+    "more": "更多操作",
+    "close": "关闭",
+    "day": {
+      "today": "今天",
+      "yesterday": "昨天",
+      "earlier": "更早"
+    },
+    "emptyTitle": "还没有通知",
+    "emptyBody": "触发器和连接器的结果会显示在这里，包括你不在时完成的工作。",
+    "caughtUp": "你已全部看完。",
+    "caughtUpTitle": "你已全部看完",
+    "caughtUpBody": "没有未读通知。",
+    "noFailedTitle": "没有失败的项目",
+    "noFailedBody": "失败的运行和连接器会显示在这里。",
+    "loadError": "无法加载你的通知。",
+    "source": {
+      "trigger": "触发器",
+      "connector": "连接器",
+      "system": "LocalAI",
+      "addon": "插件：{{name}}"
+    },
+    "itemUnread": "{{title}}，未读",
+    "arrived": "新通知：{{title}}",
+    "arrivedMany_one": "{{count}} 条新通知",
+    "arrivedMany_other": "{{count}} 条新通知",
+    "proposalsWaiting_one": "{{count}} 项更改等待你处理",
+    "proposalsWaiting_other": "{{count}} 项更改等待你处理",
+    "proposalsBody": "模型提议了一项更改。在你回应之前不会保存任何内容。",
+    "codes": {
+      "digest": {
+        "title_one": "有 {{count}} 个后端更新可用",
+        "title_other": "有 {{count}} 个后端更新可用",
+        "more": "{{items}} 等另外 {{count}} 个"
+      },
+      "result": {
+        "family": {
+          "backends": "后端",
+          "addons": "附加组件"
+        },
+        "title": "{{family}}：{{parts}}",
+        "join": "，",
+        "updated_one": "{{count}} 个已自动更新",
+        "updated_other": "{{count}} 个已自动更新",
+        "failed_one": "{{count}} 个失败",
+        "failed_other": "{{count}} 个失败",
+        "held_one": "{{count}} 个等待批准",
+        "held_other": "{{count}} 个等待批准",
+        "bodyUpdated": "已更新：{{items}}。",
+        "bodyFailed": "失败：{{items}}。",
+        "bodyHeld": "等待你批准：{{items}}。",
+        "more": "{{items}} 等另外 {{count}} 个"
+      },
+      "checkFailed": {
+        "title": "更新检查失败",
+        "body": "无法检查：{{sources}}。最近两次自动检查都失败了，列表中可能缺少一些更新。",
+        "source": {
+          "gallery": "后端库",
+          "library": "后端资源库",
+          "addons": "附加组件"
+        }
+      },
+      "op": {
+        "kind": {
+          "model": "模型",
+          "backend": "后端",
+          "addon": "附加组件",
+          "plugin": "插件"
+        },
+        "done": {
+          "install": "{{kind}} {{name}} 已安装",
+          "delete": "{{kind}} {{name}} 已移除",
+          "upgrade": "{{kind}} {{name}} 已升级"
+        },
+        "failed": {
+          "install": "{{kind}} {{name}}: 安装失败",
+          "delete": "{{kind}} {{name}}: 移除失败",
+          "upgrade": "{{kind}} {{name}}: 升级失败"
+        },
+        "cancelled": {
+          "install": "{{kind}} {{name}}: 安装已取消",
+          "delete": "{{kind}} {{name}}: 移除已取消",
+          "upgrade": "{{kind}} {{name}}: 升级已取消"
+        },
+        "needsReview": {
+          "install": "附加组件 {{name}} 需要你检查后才能安装"
+        }
+      },
+      "models": {
+        "available": {
+          "title_one": "{{count}} 个模型更新可用",
+          "title_other": "{{count}} 个模型更新可用"
+        },
+        "done": {
+          "title": "模型 {{name}} 已升级",
+          "body": "从 {{from}} 到 {{to}}。"
+        },
+        "failed": {
+          "title": "模型 {{name}}：升级失败",
+          "rolledBack": "已恢复旧版本，并继续提供服务。原因：{{error}}",
+          "rolledBackPlain": "已恢复旧版本，并继续提供服务。",
+          "kept": "旧版本继续提供服务。原因：{{error}}",
+          "keptPlain": "旧版本继续提供服务。"
+        },
+        "removed": {
+          "title": "模型 {{name}}：已删除旧版本",
+          "body_one": "已删除 {{count}} 个旧文件。",
+          "body_other": "已删除 {{count}} 个旧文件。"
+        },
+        "evicted": {
+          "title": "已在 {{node}} 上卸载 {{names}} 以加载 {{model}}"
+        }
+      },
+      "run": {
+        "title_one": "正在更新 {{count}} 项",
+        "title_other": "正在更新 {{count}} 项",
+        "titleAuto_one": "自动更新:{{count}} 项",
+        "titleAuto_other": "自动更新:{{count}} 项",
+        "updated_one": "{{count}} 项已更新",
+        "updated_other": "{{count}} 项已更新",
+        "running_one": "{{count}} 项进行中",
+        "running_other": "{{count}} 项进行中",
+        "waiting_one": "{{count}} 项等待中",
+        "waiting_other": "{{count}} 项等待中",
+        "done": "已完成 {{done}}/{{total}}",
+        "end": {
+          "attention_one": "{{updated}} 项已更新,{{count}} 项需要处理",
+          "attention_other": "{{updated}} 项已更新,{{count}} 项需要处理",
+          "done_one": "{{count}} 项已更新",
+          "done_other": "{{count}} 项已更新",
+          "auto": "自动:{{text}}",
+          "first": "{{name}} 仍是 {{version}}。",
+          "firstWhy": "{{name}} 仍是 {{version}}:{{reason}}。",
+          "cancelled_one": "本次更新已取消:{{count}} 项已更新",
+          "cancelled_other": "本次更新已取消:{{count}} 项已更新",
+          "cancelledAttention_one": "本次更新已取消:{{updated}} 项已更新,{{count}} 项需要处理",
+          "cancelledAttention_other": "本次更新已取消:{{updated}} 项已更新,{{count}} 项需要处理",
+          "firstStart": "{{name}} 仍是 {{version}}:新版本未能启动:{{reason}}。"
+        }
+      },
+      "watch": {
+        "set": "已为“{{title}}”设置提醒：{{when}}。",
+        "changed": "已更改“{{title}}”的提醒：{{when}}。",
+        "cancelled": "已取消“{{title}}”的提醒。",
+        "snoozed": "已将“{{title}}”的提醒推迟到 {{when}}。",
+        "snoozeUndone": "已撤回“{{title}}”提醒的推迟。",
+        "skipped": "已跳过“{{title}}”的提醒。",
+        "skipUndone": "已撤回“{{title}}”提醒的跳过。",
+        "taskChanged": "已更改“{{title}}”提醒的任务。",
+        "restored": "已恢复“{{title}}”的提醒：{{when}}。",
+        "next": "已为下一次“{{title}}”设置提醒：{{when}}。",
+        "moved": "已将“{{title}}”的提醒移到 {{when}}。",
+        "movedStarted": "“{{title}}”已移动且已开始，因此没有提醒。",
+        "removed": "已取消“{{title}}”的提醒：它已被删除。",
+        "woken": "“{{title}}”有变化，正在检查它的提醒。",
+        "movedBy": "“{{title}}”已移动。我会在 {{when}} 提醒你。",
+        "movedByStarted": "“{{title}}”已移动且已开始。",
+        "removedBy": "“{{title}}”已被删除，所以我取消了它的提醒。",
+        "wokenBy": "“{{title}}”有变化。我正在确认提醒是否仍然合适。",
+        "missed": "错过：{{title}}。提醒时服务器未运行。",
+        "onHold": "此监视暂停期间，“{{title}}”的提醒会等待。",
+        "dropped": "“{{title}}”的提醒已随监视一起删除。",
+        "lastKnown": "已为下一次“{{title}}”设置提醒：{{when}}。这是已知的最后一次；修改该项目后会设置之后的提醒。",
+        "seriesEnded": "不知道“{{title}}”之后的时间，所以现在没有提醒。修改该项目会设置下一次提醒。"
+      },
+      "approval": {
+        "title": "{{workflow}} 正在等你",
+        "step": "{{step}}：请在运行前批准或拒绝。",
+        "agentCall": "{{step}}：智能体想进行一次发送或删除的调用。",
+        "message": "{{step}}：{{message}}"
       }
     },
-    "announce": {
-      "accepted": "已安排 {{name}}。",
-      "undone": "已撤销 {{name}}。它未被安排。",
-      "declined": "已拒绝 {{name}}。",
-      "reopened": "{{name}} 再次等待你的答复。"
+    "tabs": {
+      "label": "通知和活动",
+      "notifications": "通知",
+      "activity": "活动"
     },
-    "plan": {
-      "whenLabel": "时间",
-      "runsAsLabel": "运行身份",
-      "readsLabel": "读取",
-      "writesLabel": "写入",
-      "costLabel": "成本",
-      "stopLabel": "如何停止",
-      "when": "{{schedule}}，{{zone}}。首次运行 {{when}}。",
-      "whenNoFirst": "{{schedule}}，{{zone}}。",
-      "whenFile": "当有文件进入 {{folder}} 时。",
-      "runsAs": "你",
-      "runsAsModel": "你，使用 {{model}}",
-      "writesWidget": "，显示在主页的“{{widget}}”小组件中",
-      "costLocal_other": "在本地模型上每次运行约 {{tokens}} 个 token。每天最多 {{count}} 次。",
-      "costRemote_other": "在远程服务 {{model}} 上每次运行约 {{tokens}} 个 token。每天最多 {{count}} 次。",
-      "costUnknown_other": "每次运行的 token 数在首次运行后可知。每天最多 {{count}} 次。",
-      "costLocal_one": "在本地模型上每次运行约 {{tokens}} 个 token。每天最多 {{count}} 次。",
-      "costRemote_one": "在远程服务 {{model}} 上每次运行约 {{tokens}} 个 token。每天最多 {{count}} 次。",
-      "costUnknown_one": "每次运行的 token 数在首次运行后可知。每天最多 {{count}} 次。",
-      "remoteNote": "{{model}} 是远程服务：运行读取的内容会离开此服务器。",
-      "stopWidget": "在小组件中暂停，或在触发器中删除",
-      "stop": "在触发器中关闭或删除",
-      "actsLabel": "权限"
+    "ops": {
+      "needsAttention": "需要处理",
+      "inProgress": "进行中",
+      "seeAll": "查看全部活动",
+      "waiting": "等待中",
+      "node": "第 {{current}} 个节点，共 {{total}} 个",
+      "emptyTitle": "没有进行中的操作",
+      "emptyBody": "安装、更新和移除在进行时显示在这里，完成后保留一天。",
+      "title": {
+        "installing": "正在安装 {{name}}",
+        "upgrading": "正在更新 {{name}}",
+        "removing": "正在移除 {{name}}",
+        "staging": "正在传输 {{name}}"
+      },
+      "failedTitle": {
+        "installing": "无法安装 {{name}}",
+        "upgrading": "无法更新 {{name}}",
+        "removing": "无法移除 {{name}}",
+        "staging": "无法传输 {{name}}"
+      },
+      "recent": {
+        "title": "最近",
+        "installed": "已安装 {{name}}",
+        "upgraded": "已更新 {{name}}",
+        "removed": "已移除 {{name}}",
+        "staged": "已传输 {{name}}"
+      }
+    },
+    "chatsOff": "聊天会话已关闭",
+    "emptyBodyNoChats": "更新和已完成的操作会显示在这里。",
+    "runProgress": "进度:{{title}}",
+    "runStarted": "开始于{{when}}",
+    "viewProgress": "查看进度",
+    "seeRun": "查看本次更新",
+    "openUpdates": "打开更新",
+    "updatesPending_one": "有 {{count}} 项可用更新",
+    "updatesPending_other": "有 {{count}} 项可用更新",
+    "updatesNone": "全部已是最新",
+    "approvals": {
+      "title": "等待你处理",
+      "stepTitle": "{{workflow}}：{{step}}",
+      "callTitle": "{{workflow}} 想要使用 {{tool}}",
+      "ofOwner": "由 {{name}} 共享",
+      "until": "{{when}}关闭",
+      "readOnly": "你可以查看此请求，但只有能编辑该项目的人才能回复。",
+      "approve": "批准",
+      "approveEdited": "修改后批准",
+      "reject": "拒绝",
+      "edit": "先修改",
+      "badJson": "{{field}} 的格式不正确。请检查括号和引号。",
+      "offTitle": "此服务器已关闭审批。",
+      "offBody": "管理员已关闭审批：自动化会在不询问任何人的情况下发送和删除。",
+      "receipt": {
+        "approved": "已批准。自动化继续运行。",
+        "rejected": "已拒绝。该步骤不会运行。",
+        "closed": "已有人回复，或请求已关闭。"
+      }
     }
+  },
+  "connectorsPage": {
+    "title": "连接",
+    "empty": "尚无连接器。",
+    "agentOf": "智能体：{{name}}",
+    "accepts": "接受：{{who}}",
+    "modes": {
+      "anyone": "任何人",
+      "nobody": "暂不接受任何人",
+      "listed_one": "1 个列出的发送者",
+      "listed_other": "{{count}} 个列出的发送者"
+    },
+    "on": "已打开",
+    "onFor": "{{name}} on",
+    "intro": "连接器将消息平台连接到你的聊天，让人们可以在该平台与你的智能体对话。每个平台由相应的连接器附加组件提供。",
+    "manage": "添加或更改绑定",
+    "noAddon": "尚未安装连接器附加组件。",
+    "noAddonHint": "连接器附加组件负责传递 Telegram 等平台的消息。从附加组件库安装一个，即可添加绑定。",
+    "gallery": "打开附加组件库",
+    "inactive": "未运行：{{reason}}。",
+    "bindingsOf": "{{name}} 的绑定",
+    "loadFailed": "无法加载你的连接器。",
+    "waitingTitle": "等待对应的插件",
+    "waitingText": "这些绑定会被保留，但要等对应插件安装并开启后才会运行。",
+    "oauth": {
+      "connected": "已连接",
+      "connectedAs": "已以 {{account}} 连接",
+      "access": "权限：{{scopes}}",
+      "expires": "到期：{{time}}",
+      "disconnect": "断开连接",
+      "disconnecting": "正在断开…",
+      "disconnectTitle": "断开 {{name}}？",
+      "disconnectText": "LocalAI 会请求服务撤销此登录，然后忘记它。在你重新连接之前，使用此连接的工具将停止工作。",
+      "disconnected": "{{name}} 已断开。服务已撤销登录。",
+      "disconnectedNotTold": "{{name}} 已在此处断开，但服务没有确认已撤销登录。请也在你的服务账户中移除此访问权限。",
+      "notConnected": "尚未连接。",
+      "connect": "连接",
+      "alsoAllow": "同时允许：",
+      "reconnectTitle": "请重新连接。",
+      "reconnect": "重新连接",
+      "reason": {
+        "revoked": "服务结束了登录，或访问权限已被撤销。",
+        "client_rejected": "服务不再接受此服务器的客户端。可能需要管理员更新它。",
+        "refused": "服务拒绝续期登录。",
+        "needs_approval": "此插件的登录已更改，需要重新批准。",
+        "credential_rejected": "即使续期之后，服务仍拒绝了访问。",
+        "expired": "登录已过期，无法续期。",
+        "write_failed": "无法保存续期后的登录。",
+        "unreadable": "无法读取已保存的登录。",
+        "unknown": "登录已不再有效。",
+        "scopes_missing": "服务不再授予此插件所需的全部权限。请重新连接并允许。",
+        "endpoint_changed": "该插件现在将登录发送到服务的另一个地址，因此此登录无法随之迁移。请重新连接。",
+        "token_too_large": "服务续期登录时签发的访问令牌超过了 LocalAI 可使用的大小（4096 字节）。"
+      },
+      "approvalUser": "必须先由管理员批准此插件。",
+      "approvalUserChanged": "此插件的登录已更改。必须由管理员重新批准。",
+      "approvalAdmin": "在你批准此插件的登录之前，任何人都无法连接。",
+      "approvalAdminChanged": "此插件的登录在批准后已更改。请检查并重新批准。",
+      "review": "检查并批准",
+      "returned": {
+        "ok": "已连接。此连接现在可以使用。",
+        "denied": "你在服务上拒绝了。没有任何更改。",
+        "error": {
+          "invalid_state": "无法完成登录：登录已过期，或此浏览器中开始了另一次登录。请重新连接。",
+          "provider_error": "服务报告了错误。请稍后再试。",
+          "exchange_failed": "服务没有完成登录。请重新连接。",
+          "scopes_missing": "服务没有授予此插件所需的全部权限。请重新连接并允许。",
+          "unavailable": "无法访问该插件。请稍后再试。",
+          "unknown": "无法完成登录。请重新连接。",
+          "token_too_large": "服务签发的访问令牌超过了 LocalAI 可使用的大小（4096 字节），因此未保存此登录。管理员可能需要更改服务为此客户端签发令牌的方式。"
+        }
+      },
+      "errors": {
+        "baseUrlRequired": "此服务器不知道自己的公开地址，因此无法将你转到服务。请让管理员设置服务器的外部基础 URL。",
+        "needsApproval": "必须先由管理员批准此插件。",
+        "approvalStale": "此插件的登录已更改。请重新加载页面。",
+        "unavailable": "无法访问该插件。请稍后再试。",
+        "tooManyLogins": "启动的登录过多。请完成另一个标签页中的登录，或等待几分钟后重试。"
+      },
+      "add": {
+        "open": "新建连接",
+        "title": "新的 {{name}} 连接",
+        "name": "名称",
+        "hint": "一个便于识别的名称，例如“工作”或“个人”。添加连接后，选择“连接”登录你的账户。",
+        "cancel": "取消",
+        "submit": "添加",
+        "failed": "无法添加连接。请重试。",
+        "added": "已添加 {{name}}。选择“连接”登录你的账户。",
+        "empty": "还没有连接。请添加一个，然后连接你的账户。",
+        "manage": "编辑连接"
+      },
+      "login": {
+        "hint": "取一个你认得出的名字，例如“工作”或“个人”。接下来你会前往该服务登录。"
+      }
+    },
+    "duplicate": {
+      "text": "这个机器人也以 {{name}} 的名称连接。两个连接都会回复同一条消息。",
+      "turnOff": "关闭这个连接",
+      "open": "打开 {{name}}"
+    },
+    "new": "新建连接",
+    "newMenu": "选择新连接的平台",
+    "state": {
+      "running": "运行中",
+      "off": "已关闭",
+      "attention": "需要处理"
+    },
+    "share": {
+      "label": "共享",
+      "button": "共享 {{name}}",
+      "intro": "你添加的人可以在自己的聊天和智能体中使用此连接。他们能看到它的名称和状态，但永远看不到令牌或设置。发给机器人的消息仍由你的智能体接收。",
+      "roleUse": "可以使用",
+      "roleUseHelp": "可以在自己的聊天和智能体中使用。无法查看令牌、修改或再次共享。"
+    },
+    "shared": {
+      "title": "与你共享",
+      "text": "其他人允许你在自己的聊天和智能体中使用这些连接。只有所有者可以修改它们。",
+      "on": "监听中",
+      "off": "已关闭"
+    },
+    "introAccounts": "只需连接一次，聊天和智能体就能把这些账号当作工具使用。每个账号都来自一个插件。",
+    "noAddonAccounts": "尚未安装账号插件。",
+    "noAddonAccountsHint": "账号插件把一个服务连接到你的聊天和智能体。从插件库安装一个，即可添加连接。",
+    "noAddonMessaging": "尚未安装消息插件。",
+    "noAddonMessagingHint": "消息插件负责传递聊天平台的消息。从插件库安装一个，即可添加绑定。"
+  },
+  "conversionPage": {
+    "title": "从旧聊天转换",
+    "intro": "服务器启动时已转换旧聊天、智能体、任务和技能。触发器默认关闭，需由你手动开启。连接器不会转换：请在「连接器」页面重新添加机器人。聊天会保留对话内容，但不保留模型记忆。",
+    "notRun": "此服务器尚未执行过转换。",
+    "nothing": "你的内容无需转换。",
+    "allUsers": "所有用户：",
+    "count": {
+      "converted": "已转换 {{count}} 项",
+      "skipped": "已跳过 {{count}} 项",
+      "failed": "{{count}} 项失败",
+      "dropped": "已丢弃 {{count}} 项"
+    },
+    "kind": {
+      "agent": "智能体",
+      "trigger": "触发器",
+      "skill": "技能",
+      "chat": "聊天",
+      "connector": "连接器"
+    },
+    "status": {
+      "converted": "已转换",
+      "skipped": "已跳过",
+      "failed": "失败",
+      "dropped": "已丢弃"
+    },
+    "openTriggers": "触发器",
+    "openConnectors": "连接器"
+  },
+  "tools": {
+    "summary": "工具（已启用 {{on}}/{{total}}）",
+    "builtins": "内置工具",
+    "grants": "其他权限",
+    "grantSensitive": "敏感：这会改变智能体之后可以做或可以访问的内容。",
+    "builtin": {
+      "web": "网页",
+      "saved_agents": "已保存的智能体",
+      "triggers": "创建和管理触发器",
+      "shell": "运行命令",
+      "files": "你的文件",
+      "media": "图片和音频",
+      "collections": "知识库",
+      "subagents": "子代理",
+      "changes": "建议的更改",
+      "memory": "记忆",
+      "history": "以前的对话",
+      "localai_client": "{{appName}} 客户端",
+      "localai_admin": "{{appName}} 管理"
+    },
+    "builtinBy": "{{tools}} · 内置",
+    "onDemand": "按需加载",
+    "builtinByAddon": "{{tools}} · 由 {{provider}} 提供",
+    "servedBy": "由附加组件 {{provider}} 提供",
+    "servedByTool": "{{tool}}: {{provider}}",
+    "servedByBuiltin": "内置",
+    "fallbackBuiltin": "{{addon}} 替代了 {{tool}}，但现在无法为此聊天提供服务（已停止、在此关闭或未授权）：使用内置 {{tool}}。",
+    "fallbackNone": "{{addon}} 替代了 {{tool}}，但现在无法为此聊天提供服务，且内置 {{tool}} 已关闭：此聊天没有 {{tool}}。",
+    "toolCap": {
+      "title": "此聊天中有些插件工具不可用",
+      "reason": "共 {{total}} 个插件工具，其中 {{offered}} 个可用。一个聊天只能使用有限数量的插件工具。",
+      "who": "在此聊天中关闭不需要的插件以腾出空间，或请管理员调高上限。",
+      "whoAdmin": "在此聊天中关闭不需要的插件以腾出空间，或在设置中调高上限。",
+      "fix": "打开设置",
+      "addon": "{{name}}：{{count}} 个不可用",
+      "lost": "丢失了工具的插件"
+    },
+    "addons": "附加组件",
+    "servers": "模型的 MCP 服务器",
+    "connectors": "你的连接器",
+    "manage": "管理连接器",
+    "tools": "{{count}} 个工具",
+    "commands": {
+      "title": "此处无法运行命令",
+      "none": "未安装可运行代码的插件，因此助手可以写入文件，但无法运行脚本或命令。",
+      "askFix": "请联系管理员修复。",
+      "hide": "隐藏",
+      "hideLabel": "隐藏此提示",
+      "chipTitle": "此对话无法运行代码或命令。选择以查看详情。",
+      "hostTitle": "命令在这台机器上运行",
+      "hostChipTitle": "此聊天中的命令在这台机器上运行，没有隔离。选择以查看详情。",
+      "providerHost": "命令在服务器上运行，未隔离。",
+      "unknown": "执行就绪状态或隔离状态未知。",
+      "unknownBy": {
+        "owner_unreachable": "执行就绪状态或隔离状态未知：无法联系插件的所有者。",
+        "not_reported": "执行就绪状态或隔离状态未知：插件尚未报告其执行状态。",
+        "stale": "执行就绪状态或隔离状态未知：状态与插件的当前版本不一致。",
+        "invalid_status": "执行就绪状态或隔离状态未知：插件发送了主机无法接受的状态。",
+        "not_selected": "执行就绪状态或隔离状态未知：该插件不是运行此聊天命令的插件。",
+        "no_answer": "执行就绪状态或隔离状态未知：插件未在规定时间内响应。",
+        "reported_unknown": "执行就绪状态或隔离状态未知：插件报告无法确定。"
+      },
+      "providerUnavailable": "所选执行提供程序不可用。",
+      "disabled": "此聊天已关闭命令执行。",
+      "hostOff": {
+        "reason": "服务器内置的 bash 已关闭，所以助手可以写文件，但不能运行脚本或命令。",
+        "whoAdmin": "你是管理员。在设置的工具中，打开“命令 (bash)”一行。“每次询问”是更安全的选择。之后命令会在服务器上无隔离地运行，并且可以读取服务器能读取的内容。",
+        "whoMember": "请让此服务器的管理员打开它。",
+        "fix": "打开设置",
+        "sandboxText": "如需隔离的命令，请改为安装能隔离运行命令的附加组件。",
+        "sandbox": "打开附加组件"
+      }
+    },
+    "consent": {
+      "title": "在这台机器上运行此命令？",
+      "body": "命令在这台机器上运行，没有隔离。它们可以读取 {{appName}} 能读取的文件，并访问互联网和你的网络。",
+      "once": "运行一次",
+      "always": "在此实例上始终允许",
+      "deny": "不运行",
+      "alwaysHint": "“在此实例上始终允许”会让所有用户的聊天无需询问即可在此运行命令（设置 > 工具）。",
+      "askAdmin": "只有管理员可以允许在这台机器上运行命令。请询问管理员，或自己运行该命令。",
+      "job": "这会启动一个后台作业。它在本次调用后继续运行；允许它也就允许模型之后写入该作业的输入，不会再次询问。",
+      "expired": "未回应：提出请求的这一轮已结束，因此命令没有运行。"
+    },
+    "provider": {
+      "addon": "插件 {{name}}",
+      "host": "这台机器，未隔离",
+      "hostOnce": "这台机器，已允许一次",
+      "hostDenied": "未运行：已拒绝",
+      "hostTimeout": "未运行：无应答",
+      "hostAdmin": "未运行：需要管理员"
+    },
+    "shell": {
+      "machine": "本机",
+      "isolated": "命令在隔离环境中运行"
+    },
+    "describe": {
+      "shell": "模型可以运行 shell 命令和脚本。",
+      "files": "模型可以列出、读取、写入和搜索你的文件。",
+      "web": "模型可以搜索网页并读取公开页面。",
+      "media": "模型可以描述图片，并转写你文件中的录音。",
+      "collections": "模型可以搜索你的集合。",
+      "subagents": "模型可以为一项任务启动子智能体并获取其报告。",
+      "saved_agents": "模型可以把你已保存的智能体之一作为子智能体启动。",
+      "triggers": "模型可以提议、列出、修改和删除触发器。每个新触发器或修改都由你确认。",
+      "changes": "模型可以提议修改你的笔记、它自己的规则、技能、页面和仪表板。每一项都由你确认。",
+      "memory": "模型可以在回答前读取你的笔记并保存新的笔记。关闭后此聊天为私密聊天：不读取也不保存你的笔记。你的其他聊天不受影响。",
+      "history": "允许模型搜索并读取你以前的对话。",
+      "localai_client": "允许模型使用此处安装的模型生成图像、语音、声音和视频，并进行转写、嵌入、重排序和检测。",
+      "localai_admin": "允许模型管理此服务器：模型、后端、设置和状态。仅限管理员；模型在更改任何内容之前会先询问你。"
+    },
+    "whenOff": {
+      "shell": "模型可以写文件,但不能运行任何东西。",
+      "files": "模型看不到也无法更改你的文件。",
+      "web": "模型无法在线查询任何内容。",
+      "media": "模型无法自行读取图片或录音。",
+      "collections": "模型无法读取你的集合。",
+      "subagents": "模型独自工作。",
+      "saved_agents": "模型看不到也无法启动你保存的智能体。",
+      "triggers": "模型无法提议或管理触发器。",
+      "changes": "模型无法提议修改你的笔记、它自己的规则、技能、页面或仪表板。",
+      "memory": "这是私密聊天。模型不会读取或保存你的笔记。",
+      "history": "模型看不到你以前的对话。",
+      "localai_client": "模型无法自行运行这些模型。",
+      "localai_admin": "模型无法管理此服务器。"
+    },
+    "addonDescribe_one": "向模型提供此附加组件的 {{count}} 个工具。",
+    "addonDescribe_other": "向模型提供此附加组件的 {{count}} 个工具。",
+    "serverDescribe": "模型的一个 MCP 服务器:其工具会提供给模型。",
+    "connectorDescribe": "你的 MCP 连接器之一:其工具会提供给模型。",
+    "gone": "此处已不可用。关闭它即可移除。",
+    "connection": {
+      "label": "连接",
+      "help": "选择此聊天可以使用的连接。助手只能使用你勾选的连接。",
+      "helpMany": "助手会在每次操作中指明连接，并且只能指明已勾选的连接。",
+      "sole": "这是你唯一的连接，因此会使用它。",
+      "choose": "至少选择一个连接以使用这些工具",
+      "none": "还没有连接",
+      "create": "新建连接",
+      "byAgent": "此聊天的智能体决定连接。请在智能体上更改。",
+      "agentLabel": "此智能体的聊天可用的连接",
+      "agentHelp": "此智能体的聊天只能使用这些连接，且不能更改。",
+      "perChatHelp": "未选择：每个聊天自行选择。",
+      "reconnectNeeded": "需要重新连接：{{names}}",
+      "ownerReconnectNeeded": "需要所有者重新连接：{{names}}",
+      "reconnect": "重新连接"
+    },
+    "optionNeeds": "打开“{{name}}”才能使用此项。",
+    "connectionMissing": "{{name}} 尚未允许此项。",
+    "connectionOpen": "打开其权限",
+    "section": {
+      "messaging": {
+        "title": "消息应用",
+        "intro": "适用于从消息应用开始的聊天。该连接必须在自己的权限页面允许同样的事。"
+      },
+      "unattended": {
+        "title": "无人看管时",
+        "intro": "适用于由触发器或消息应用启动的运行，这类运行中无人能确认某一步。"
+      }
+    },
+    "grant": {
+      "memory_write": {
+        "title": "记住事情",
+        "description": "模型可以提议一条笔记，存入你的记忆或智能体自己的记忆。每条笔记由你确认。"
+      },
+      "profile_write": {
+        "title": "修改自身规则",
+        "description": "模型可以提议修改智能体的长期规则。每次修改由你确认。"
+      },
+      "skills_write": {
+        "title": "编写技能",
+        "description": "模型可以提议新的或修改后的技能。每一项由你确认。"
+      },
+      "pages_write": {
+        "title": "创建页面",
+        "description": "模型可以提议一个在沙箱框架中打开的小应用。由你确认。"
+      },
+      "dashboard_write": {
+        "title": "修改仪表板",
+        "description": "模型可以提议你首页仪表板的新布局。每次修改由你确认。"
+      },
+      "knowledge_write": {
+        "title": "添加到知识库",
+        "description": "允许模型为你的知识库中的某个集合提出一段文本。每一条都由你确认，绝不会立即添加。"
+      },
+      "triggers_propose": {
+        "title": "也可从消息应用提议",
+        "description": "有人在消息应用中提出请求时，模型可以提议触发器。由你确认。"
+      },
+      "triggers_run": {
+        "title": "允许触发器从消息应用启动",
+        "description": "绑定到消息连接的触发器可以启动运行，并把结果送到那里。"
+      },
+      "talkback_channels": {
+        "title": "在已知频道回复",
+        "description": "模型可以向它已在其中交流的频道发送消息。"
+      },
+      "talkback_new_channel": {
+        "title": "开启新频道",
+        "description": "模型可以在它从未用过的频道上开始对话。"
+      },
+      "files_upload": {
+        "title": "从消息应用接收文件",
+        "description": "发送者可以附上文件供模型读取。模型不能向外发送文件。"
+      },
+      "act_files": {
+        "title": "自行写入文件",
+        "description": "无人看管的运行可以在智能体的文件夹中写入文件。"
+      },
+      "act_addons": {
+        "title": "自行使用插件动作",
+        "description": "无人看管的运行可以调用智能体插件的动作。"
+      },
+      "act_send": {
+        "title": "自行发送消息",
+        "description": "无人看管的运行可以在其投递目标之外发送消息。"
+      },
+      "act_spend": {
+        "title": "自行使用付费或外部工具",
+        "description": "无人看管的运行可以使用付费或外部工具以及网络。"
+      },
+      "history_read": {
+        "title": "读取你以前的对话",
+        "description": "允许模型搜索并读取你以前的对话。在某个文件夹中工作的智能体只能读取自己的对话。"
+      }
+    },
+    "fromProject": "来自项目",
+    "fromProjectTitle": "此工具由项目附加，因此在这里始终开启。要关闭，请在项目中取消附加。"
   },
   "mcpPage": {
     "title": "MCP 连接器",
     "supporting": "连接 MCP 服务器，为你的对话和智能体提供更多工具，例如搜索或你自己的 API。",
-    "family": "Telegram 或 Slack 机器人属于<go>消息连接器</go>。",
     "related": "相关",
     "chats": "对话",
-    "add": "添加连接器",
+    "add": "新建连接器",
     "learn": "MCP 如何工作",
     "loading": "正在加载你的连接器",
     "loadFailed": "无法加载你的连接器。",
@@ -143,6 +1020,11 @@
       "testedAt": "测试于{{when}}。",
       "errorTitle": "上次测试无法连接。",
       "authTitle": "服务器拒绝了登录。",
+      "output": "命令的最后输出",
+      "outputCopy": "复制",
+      "outputCopied": "已复制",
+      "outputMore": "显示全部 {{count}} 行",
+      "outputLess": "收起",
       "tools": "工具",
       "toolsUnknown": "测试连接后可查看工具。",
       "toolsNone": "服务器没有提供工具。",
@@ -164,7 +1046,7 @@
       "encrypted": "在服务器上加密保存，不会再次显示。"
     },
     "sheet": {
-      "addTitle": "添加连接器",
+      "addTitle": "新建连接器",
       "editTitle": "编辑 {{name}}",
       "addDesc": "连接一个 MCP 服务器。在对话使用前先测试它。",
       "editDesc": "已保存的密钥会保留，除非你更换或移除它们。",
@@ -178,6 +1060,8 @@
       "basics": "连接",
       "name": "名称",
       "nameHelp": "显示在对话的“工具”菜单中。",
+      "agentsOnly": "仅供智能体使用",
+      "agentsOnlyHelp": "不会在没有智能体的对话中提供。指定它的已保存智能体仍会使用它。",
       "url": "地址",
       "urlHelp": "私有网络中的服务器会被拒绝，除非管理员允许。",
       "command": "命令",
@@ -261,120 +1145,108 @@
       "done": "已导入 {{count}} 个。它们处于关闭状态：请在下方测试并开启。",
       "failed": "{{name}} 未导入：{{error}}",
       "left": "未导入的服务器仍保留在此浏览器中。"
+    },
+    "plugin": {
+      "tag": "插件：{{name}}",
+      "switch": "{{name}} 随插件 {{plugin}} 一起开启和关闭",
+      "title": "由插件 {{name}} 管理",
+      "body": "此连接器由插件创建，关闭插件时会将其移除。你无法在这里更改它。",
+      "manage": "打开插件"
     }
   },
-  "connectorsPage": {
-    "loadFailed": "无法加载你的连接器。",
-    "waitingTitle": "等待对应的插件",
-    "waitingText": "这些绑定会被保留，但要等对应插件安装并开启后才会运行。"
+  "proposal": {
+    "loading": "正在读取建议的触发器...",
+    "unread": "无法读取建议的触发器：{{message}}",
+    "removed": "此触发器已被删除。",
+    "retry": "重试",
+    "inactive": "建议的触发器。在你创建它之前不会运行任何内容。",
+    "name": "名称",
+    "schedule": "何时（例如 daily 08:00）",
+    "folder": "要监视的文件夹",
+    "saveEdit": "保存",
+    "cancelEdit": "取消",
+    "edit": "编辑",
+    "receipt": {
+      "scheduled": "已安排：",
+      "watching": "监视中：",
+      "next": "下次运行 {{when}}",
+      "view": "查看触发器",
+      "undo": "撤销",
+      "undone": "已撤销：",
+      "again": "重新安排",
+      "declined": "已拒绝：",
+      "expired": "已过期：",
+      "restore": "恢复",
+      "blocked": {
+        "ran": "它已经运行过一次；请在触发器页面中删除。",
+        "edited": "之后你编辑过它；请在触发器页面中修改或删除。"
+      }
+    },
+    "announce": {
+      "accepted": "已安排 {{name}}。",
+      "undone": "已撤销 {{name}}。它未被安排。",
+      "declined": "已拒绝 {{name}}。",
+      "reopened": "{{name}} 再次等待你的答复。"
+    },
+    "plan": {
+      "whenLabel": "时间",
+      "runsAsLabel": "运行身份",
+      "readsLabel": "读取",
+      "writesLabel": "写入",
+      "costLabel": "成本",
+      "deliveryLabel": "结果发送到",
+      "deliveryInbox": "你的收件箱",
+      "deliveryChat": "此聊天",
+      "deliveryThread": "此线程",
+      "deliveryChannel": "{{channel}}，频道顶层",
+      "deliveryChannelIn": "{{connection}} 中的 {{channel}}，频道顶层",
+      "deliveryModeOnChange": "仅当答案与上一次运行不同时。",
+      "deliveryModeOnProblem": "仅当运行失败时。成功的运行不会报告任何内容。",
+      "stopLabel": "如何停止",
+      "when": "{{schedule}}，{{zone}}。首次运行 {{when}}。",
+      "whenNoFirst": "{{schedule}}，{{zone}}。",
+      "whenFile": "当有文件进入 {{folder}} 时。",
+      "runsAs": "你",
+      "runsAsModel": "你，使用 {{model}}",
+      "writesWidget": "，显示在主页的“{{widget}}”小组件中",
+      "costLocal_one": "在本地模型上每次运行约 {{tokens}} 个 token。每天最多 {{count}} 次。",
+      "costLocal_other": "在本地模型上每次运行约 {{tokens}} 个 token。每天最多 {{count}} 次。",
+      "costRemote_one": "在远程服务 {{model}} 上每次运行约 {{tokens}} 个 token。每天最多 {{count}} 次。",
+      "costRemote_other": "在远程服务 {{model}} 上每次运行约 {{tokens}} 个 token。每天最多 {{count}} 次。",
+      "costUnknown_one": "每次运行的 token 数在首次运行后可知。每天最多 {{count}} 次。",
+      "costUnknown_other": "每次运行的 token 数在首次运行后可知。每天最多 {{count}} 次。",
+      "remoteNote": "{{model}} 是远程服务：运行读取的内容会离开此服务器。",
+      "stopWidget": "在小组件中暂停，或在触发器中删除",
+      "stop": "在触发器中关闭或删除",
+      "actsLabel": "权限",
+      "limitLabel": "时间限制",
+      "limitClamped": "{{limit}}，管理员限制为 {{ceiling}}",
+      "doesLabel": "做什么",
+      "tellsYouLabel": "何时通知你",
+      "doesWatch": "为 {{source}} 保持提醒，默认{{offset}}。",
+      "tellsWatch": "只在有用时：别人做了改动、安排了简报或时间冲突。",
+      "tellsEvery": "每次运行后。",
+      "tellsOnChange": "回答与上次运行不同时。",
+      "tellsOnProblem": "仅在运行失败时。"
+    },
+    "approve": "批准",
+    "notNow": "暂不"
   },
-  "tools": {
-    "commands": {
-      "title": "此处无法运行命令",
-      "none": "未安装可运行代码的插件，因此助手可以写入文件，但无法运行脚本或命令。",
-      "askFix": "请联系管理员修复。",
-      "hide": "隐藏",
-      "hideLabel": "隐藏此提示",
-      "chipTitle": "此对话无法运行代码或命令。选择以查看详情。",
-      "hostTitle": "命令在这台机器上运行",
-      "hostChipTitle": "此聊天中的命令在这台机器上运行，没有隔离。选择以查看详情。",
-      "providerHost": "命令在服务器上运行，未隔离。",
-      "unknown": "执行就绪状态或隔离状态未知。",
-      "unknownBy": {
-        "owner_unreachable": "执行就绪状态或隔离状态未知：无法联系插件的所有者。",
-        "not_reported": "执行就绪状态或隔离状态未知：插件尚未报告其执行状态。",
-        "stale": "执行就绪状态或隔离状态未知：状态与插件的当前版本不一致。",
-        "invalid_status": "执行就绪状态或隔离状态未知：插件发送了主机无法接受的状态。",
-        "not_selected": "执行就绪状态或隔离状态未知：该插件不是运行此聊天命令的插件。",
-        "no_answer": "执行就绪状态或隔离状态未知：插件未在规定时间内响应。",
-        "reported_unknown": "执行就绪状态或隔离状态未知：插件报告无法确定。"
-      },
-      "providerUnavailable": "所选执行提供程序不可用。",
-      "disabled": "此聊天已关闭命令执行。"
-    },
-    "consent": {
-      "title": "在这台机器上运行此命令？",
-      "body": "命令在这台机器上运行，没有隔离。它们可以读取 LocalAI 能读取的文件，并访问互联网和你的网络。",
-      "once": "运行一次",
-      "always": "在此实例上始终允许",
-      "deny": "不运行",
-      "alwaysHint": "“在此实例上始终允许”会让所有用户的聊天无需询问即可在此运行命令（设置 > 工具）。",
-      "askAdmin": "只有管理员可以允许在这台机器上运行命令。请询问管理员，或自己运行该命令。",
-      "expired": "未回应：提出请求的这一轮已结束，因此命令没有运行。"
-    },
-    "provider": {
-      "addon": "插件 {{name}}",
-      "host": "这台机器，未隔离",
-      "hostOnce": "这台机器，已允许一次",
-      "hostDenied": "未运行：已拒绝",
-      "hostTimeout": "未运行：无应答",
-      "hostAdmin": "未运行：需要管理员"
-    },
-    "builtins": "内置工具",
-    "builtin": {
-      "web": "网页",
-      "saved_agents": "已保存的智能体",
-      "triggers": "触发器",
-      "shell": "运行命令",
-      "files": "你的文件",
-      "media": "图片和音频",
-      "collections": "知识库",
-      "subagents": "子代理",
-      "changes": "记忆和配置文件的修改"
-    },
-    "builtinBy": "{{tools}} · 内置",
-    "builtinByAddon": "{{tools}} · 由 {{provider}} 提供",
-    "servedBy": "由附加组件 {{provider}} 提供",
-    "servedByTool": "{{tool}}: {{provider}}",
-    "servedByBuiltin": "内置",
-    "fallbackBuiltin": "{{addon}} 替代了 {{tool}}，但现在无法为此聊天提供服务（已停止、在此关闭或未授权）：使用内置 {{tool}}。",
-    "fallbackNone": "{{addon}} 替代了 {{tool}}，但现在无法为此聊天提供服务，且内置 {{tool}} 已关闭：此聊天没有 {{tool}}。",
-    "shell": {
-      "machine": "本机",
-      "isolated": "命令在隔离环境中运行"
-    },
-    "describe": {
-      "shell": "模型可以运行 shell 命令和脚本。若已安装能隔离命令的附加组件,命令在其中运行;否则直接在这台机器上运行。",
-      "files": "模型可以列出、读取、写入、编辑、移动、删除和搜索你的文件,并读取文档。只在一个文件夹中工作的智能体,其聊天只能访问该文件夹。",
-      "web": "模型可以搜索网页,并通过地址读取公开页面。你网络内部的地址会被拒绝,除非管理员允许。",
-      "media": "模型可以用辅助模型描述你文件中的图片,或转写其中的录音。",
-      "collections": "模型可以列出你的集合,并在其中搜索与问题匹配的段落。",
-      "subagents": "模型可以启动一个子智能体,用与本聊天相同的开关处理一项任务并汇报结果。",
-      "saved_agents": "模型可以列出你保存的智能体,并将其中一个作为子智能体启动,使用该智能体自己的指令和模型。",
-      "triggers": "模型可以提议、列出、修改和删除触发器:在设定时间或有文件到达文件夹时自动运行的任务。新触发器或修改会在聊天的卡片上等待你确认;暂停或恢复触发器立即生效,且可以撤销。",
-      "changes": "模型可以提议修改你的记忆笔记或智能体的固定规则,并撤销你已确认的修改。在你于聊天的卡片上确认提议之前,不会有任何改变。"
-    },
-    "whenOff": {
-      "shell": "模型可以写文件,但不能运行任何东西。",
-      "files": "模型看不到也无法更改你的文件。",
-      "web": "模型无法在线查询任何内容。",
-      "media": "模型无法自行读取图片或录音。",
-      "collections": "模型无法读取你的集合。",
-      "subagents": "模型独自工作。",
-      "saved_agents": "模型看不到也无法启动你保存的智能体。",
-      "triggers": "模型无法创建或管理触发器。由触发器或连接器启动的运行永远没有这些工具。",
-      "changes": "模型无法提议修改你的记忆或智能体的规则。"
-    },
-    "addonDescribe_one": "向模型提供此附加组件的 {{count}} 个工具。",
-    "addonDescribe_other": "向模型提供此附加组件的 {{count}} 个工具。",
-    "serverDescribe": "模型的一个 MCP 服务器:其工具会提供给模型。",
-    "connectorDescribe": "你的 MCP 连接器之一:其工具会提供给模型。",
-    "gone": "此处已不可用。关闭它即可移除。",
-    "grants": "智能体可以更改的内容",
-    "grantSensitive": "敏感：这会改变智能体之后可以做或可以访问的内容。",
-    "connection": {
-      "label": "连接",
-      "help": "选择此聊天可以使用的连接。助手只能使用你勾选的连接。",
-      "helpMany": "助手会在每次操作中指明连接，并且只能指明已勾选的连接。",
-      "sole": "这是你唯一的连接，因此会使用它。",
-      "choose": "至少选择一个连接以使用这些工具",
-      "none": "还没有连接",
-      "create": "添加连接",
-      "byAgent": "此聊天的智能体决定连接。请在智能体上更改。",
-      "agentLabel": "此智能体的聊天可用的连接",
-      "agentHelp": "此智能体的聊天只能使用这些连接，且不能更改。",
-      "perChatHelp": "未选择：每个聊天自行选择。"
-    }
+  "subAgents": {
+    "label": "子代理",
+    "title": "此聊天启动的子智能体",
+    "heading": "{{running}} 个正在运行，后台最多 {{limit}} 个",
+    "running": "运行中",
+    "untitled": "子智能体",
+    "show": "显示",
+    "hide": "隐藏",
+    "stop": "停止",
+    "loading": "正在读取…",
+    "empty": "暂无内容。",
+    "task": "任务",
+    "answer": "回答",
+    "waiting": "正在等待：{{what}}",
+    "looping": "循环中"
   },
   "vision": {
     "describedBy": "此模型无法查看图片。请选择其他模型，否则图片将由 {{model}} 描述。",
@@ -384,21 +1256,24 @@
     "label": "网络",
     "preset": {
       "off": "关闭",
-      "registries": "软件包仓库",
+      "registries": "自定义",
       "all": "所有公共网站"
     },
     "presetHint": {
       "off": "命令无法访问任何网络。",
-      "registries": "命令只能访问软件包仓库（PyPI、npm、Go、crates.io、RubyGems、Maven Central、GitHub 发布）。",
+      "registries": "命令可以访问软件包仓库（PyPI、npm、Go、crates.io、RubyGems、Maven Central、GitHub 发布）以及管理员添加的域名。",
       "all": "命令可以访问所有公共网站。"
     },
     "limited": "受管理员限制",
     "limitedBy": "管理员最多允许：{{limit}}。",
     "hostNetwork": "命令在这台机器上运行，并使用它的网络。网络限制需要可隔离命令的插件。",
     "panel": "规则和请求（{{count}}）",
+    "panelCustom": "自定义域名",
     "rules": "此聊天的规则",
     "cards": "此聊天的请求",
     "ruleAllow": "在此聊天中允许",
+    "removeSandboxLabel": "解除对隔离命令访问 {{host}} 的限制",
+    "ruleSandboxDeny": "已阻止此聊天中的隔离命令访问此目标",
     "ruleDeny": "在此聊天中拒绝",
     "aboveLimit": "超出限制，不生效",
     "remove": "移除",
@@ -435,69 +1310,19 @@
       "rowOff": "关闭：管理员尚未允许网络访问。",
       "runner": "运行命令的附加组件"
     },
-    "allowedHosts": "管理员始终允许：",
-    "allowedHostsOff": "网络开启时生效。",
-    "allowedHostsNote": "管理员始终允许 {{count}} 个主机。",
+    "allowedHostsOff": "除非你在此聊天中把网络切换为关闭，否则无需询问即被允许。",
+    "allowedHostsNote": "管理员添加的域名：{{count}} 个。",
+    "customDomains": "自定义可以访问软件包仓库和管理员设置的以下域名：",
+    "denyDestination": "在此聊天中屏蔽 {{host}}",
+    "customEmpty": "自定义只能访问软件包仓库。管理员尚未添加其他域名。",
+    "customLabel": "自定义域名",
+    "customEdit": "编辑域名",
+    "customAdmin": "此列表由管理员管理。",
     "limitNote": "此对话的网络。管理员决定对话最多能访问的范围。",
+    "draftNote": "聊天将以此设置开始。管理员决定聊天最多能访问的范围，该限制同样适用。",
     "asksAbove": "此对话请求“{{choice}}”；管理员的限制是“{{limit}}”。",
     "unverified": "尚未验证实际提供程序是否实施网络策略。这些设置目前不适用于其命令。",
     "configuredPolicy": "已配置的网络策略：{{preset}}（未实施）。"
-  },
-  "inbox": {
-    "unread": "{{count}} 条未读",
-    "markAll": "全部标为已读",
-    "delete": "删除",
-    "pushOn": "开启浏览器通知",
-    "pushOff": "关闭浏览器通知",
-    "pushDenied": "此网站的浏览器通知已被阻止。",
-    "pushUnavailable": "此服务器无法保存推送订阅。",
-    "clearAll": "全部清除",
-    "clearRead": "清除已读",
-    "cancel": "取消",
-    "markRead": "标为已读",
-    "cleared_other": "已删除 {{count}} 条通知。",
-    "confirmAll_other": "删除全部 {{count}} 条通知？此操作无法撤销。",
-    "confirmRead_other": "删除 {{count}} 条已读通知？未读通知会保留。",
-    "onlyRead": "仅 {{count}} 条已读",
-    "showing": "显示 {{shown}} / {{total}}",
-    "showMore": "显示更多",
-    "cleared_one": "已删除 {{count}} 条通知。",
-    "confirmAll_one": "删除全部 {{count}} 条通知？此操作无法撤销。",
-    "confirmRead_one": "删除 {{count}} 条已读通知？未读通知会保留。",
-    "title": "通知",
-    "buttonUnread_one": "通知，{{count}} 条未读",
-    "buttonUnread_other": "通知，{{count}} 条未读",
-    "filterLabel": "显示通知",
-    "filterAll": "全部",
-    "filterUnread": "未读",
-    "filterFailed": "失败",
-    "more": "更多操作",
-    "close": "关闭",
-    "day": {
-      "today": "今天",
-      "yesterday": "昨天",
-      "earlier": "更早"
-    },
-    "emptyTitle": "还没有通知",
-    "emptyBody": "触发器和连接器的结果会显示在这里，包括你不在时完成的工作。",
-    "caughtUp": "你已全部看完。",
-    "caughtUpTitle": "你已全部看完",
-    "caughtUpBody": "没有未读通知。",
-    "noFailedTitle": "没有失败的项目",
-    "noFailedBody": "失败的运行和连接器会显示在这里。",
-    "loadError": "无法加载你的通知。",
-    "source": {
-      "trigger": "触发器",
-      "connector": "连接器",
-      "system": "LocalAI"
-    },
-    "itemUnread": "{{title}}，未读",
-    "arrived": "新通知：{{title}}",
-    "arrivedMany_one": "{{count}} 条新通知",
-    "arrivedMany_other": "{{count}} 条新通知",
-    "proposalsWaiting_one": "{{count}} 项更改等待你处理",
-    "proposalsWaiting_other": "{{count}} 项更改等待你处理",
-    "proposalsBody": "模型提议了一项更改。在你回应之前不会保存任何内容。"
   },
   "change": {
     "loading": "正在读取触发器更改...",
@@ -536,8 +1361,11 @@
       "writes": "写入",
       "widget": "主页小组件",
       "estimated_tokens": "每次运行的令牌数",
+      "acts": "运行可以做的事",
+      "delivery": "回复发送到哪里",
       "agent": "智能体",
-      "model": "模型"
+      "model": "模型",
+      "run_limit": "时间限制"
     },
     "receipt": {
       "update": "已更改：",
@@ -601,6 +1429,10 @@
       "ended": "已结束",
       "wait": "正在等待：{{wait}}"
     },
+    "report": {
+      "on_done": "完成时通知：{{channel}} · {{connection}}",
+      "on_problem": "出现问题时通知：{{channel}} · {{connection}}"
+    },
     "actions": {
       "pause": "暂停",
       "resume": "继续",
@@ -625,6 +1457,119 @@
       "noChat": "先发送第一条消息，然后在此聊天中启动循环。",
       "stopped_one": "已停止 {{count}} 个循环。",
       "stopped_other": "已停止 {{count}} 个循环。"
+    },
+    "wait": {
+      "name": "正在等待",
+      "kind": "等待",
+      "pending": "等待你确认",
+      "paused": "等待已暂停",
+      "stop": "停止等待",
+      "details": "等待详情",
+      "watching": "正在监视 {{source}}",
+      "until": "直到 {{condition}}",
+      "notChecked": "尚未检查",
+      "checked_one": "已检查 {{count}} 次",
+      "checked_other": "已检查 {{count}} 次",
+      "checkedAgo_one": "已检查 {{count}} 次，最近一次在 {{ago}}",
+      "checkedAgo_other": "已检查 {{count}} 次，最近一次在 {{ago}}",
+      "outcome": {
+        "unchanged": "无变化",
+        "changed": "已变化",
+        "error": "失败"
+      },
+      "ago": "{{span}}前",
+      "justNow": "刚刚",
+      "in": "{{span}}后",
+      "now": "现在",
+      "next": "下次检查 {{when}}",
+      "deadline": "将在 {{time}} 放弃（{{when}}）",
+      "errorStreak": "最近一次检查失败（连续 {{count}}/{{max}} 次）",
+      "errorStreakMsg": "最近一次检查失败（连续 {{count}}/{{max}} 次）：{{message}}",
+      "lastError": "最近的错误：{{message}}",
+      "sources": {
+        "tool": "工具 {{name}}",
+        "url": "{{name}}",
+        "script": "一个脚本",
+        "job": "{{name}}",
+        "agent": "子代理 {{name}}"
+      },
+      "end": {
+        "met": "完成：条件已满足",
+        "failing_one": "已停止：数据源连续失败 {{count}} 次",
+        "failing_other": "已停止：数据源连续失败 {{count}} 次",
+        "timedOut": "已超时，条件未满足",
+        "stopped": "等待已停止",
+        "jobGone": "已中止：作业随其节点一起消失"
+      },
+      "waking": {
+        "met": "条件已满足。正在询问模型下一步做什么。",
+        "failing": "数据源失败。正在询问模型下一步做什么。",
+        "timedOut": "已超时，条件未满足。正在询问模型下一步做什么。"
+      },
+      "phase": {
+        "waiting": "等待中",
+        "waking": "正在唤醒模型",
+        "paused": "已暂停",
+        "ended": "已结束",
+        "pending": "等待你确认"
+      },
+      "endShort": {
+        "condition_met": "条件已满足",
+        "source_failing": "数据源失败",
+        "timed_out": "已超时",
+        "stopped": "已停止"
+      },
+      "group": {
+        "collapse": "隐藏等待",
+        "deadline": "最近的截止时间 {{time}}（{{when}}）",
+        "expand": "显示等待",
+        "lastCheck": "上次检查 {{ago}}",
+        "paused_one": "{{count}} 个已暂停",
+        "paused_other": "{{count}} 个已暂停",
+        "stopAll": "全部停止",
+        "title_one": "{{count}} 个等待",
+        "title_other": "{{count}} 个等待"
+      }
+    },
+    "job": {
+      "stop": "停止",
+      "details": "作业详情",
+      "done_one": "{{count}} 个已结束的作业",
+      "done_other": "{{count}} 个已结束的作业",
+      "runTime": "已运行 {{span}}",
+      "ranFor": "运行了 {{span}}",
+      "lastOutput": "{{ago}}前最后输出",
+      "endedAgo": "{{ago}}前结束",
+      "byAgent": "由子代理启动",
+      "where": {
+        "machine": "在本机",
+        "sandbox": "在隔离环境中"
+      },
+      "status": {
+        "starting": "正在启动",
+        "running": "运行中",
+        "ending": "正在停止",
+        "stalled": "运行中，已 {{span}} 没有输出",
+        "lost": "已丢失：其所在节点已消失",
+        "notStarted": "无法启动",
+        "killed": "已被强制终止",
+        "stopped": "已被你停止",
+        "ended": "已结束",
+        "exitedOk": "已退出，状态 0",
+        "exitedCode": "已退出，状态 {{code}}",
+        "exitedUnknown": "已退出，状态未知"
+      },
+      "end": {
+        "lifetime": "已结束：达到时间上限",
+        "chat_deleted": "已结束：对话已被删除",
+        "shell_off": "已结束：命令已被关闭",
+        "group_off": "已结束：此对话的命令工具已被关闭",
+        "fenced": "已结束：此对话不能再运行命令",
+        "sandbox_remade": "已结束：其环境已重新创建",
+        "agent_ended": "已结束：其子代理已完成",
+        "shutdown": "已结束：服务器已停止",
+        "start_failed": "无法启动"
+      }
     }
   },
   "changes": {
@@ -636,20 +1581,27 @@
       "profile": "配置文件",
       "skill": "技能",
       "page": "页面",
-      "dashboard": "仪表板"
+      "dashboard": "仪表板",
+      "knowledge": "知识库",
+      "voice_profile": "语音档案",
+      "plugin": "插件"
     },
     "scope": {
       "user": "你的所有聊天",
       "agent": "智能体 {{agent}}",
       "agentAny": "一个智能体",
-      "channel": "此对话"
+      "channel": "此对话",
+      "project": "此项目"
     },
     "help": "确认之前不会保存任何内容。",
     "row": {
       "kind": "类型",
       "target": "文件",
       "source": "来源",
-      "expires": "剩余时间"
+      "expires": "剩余时间",
+      "collection": "集合",
+      "proposedBy": "提议者",
+      "note": "笔记"
     },
     "source": {
       "chat": "聊天",
@@ -698,13 +1650,61 @@
       "dismissed": "更改已拒绝。",
       "undone": "更改已撤销。",
       "asked": "已请助手重新提议。"
+    },
+    "knowledge": {
+      "label": "要添加到 {{collection}} 的文本",
+      "size": "{{size}}，上限 {{max}}",
+      "note": "确认之前不会添加任何内容。确认后文本会被切分为段落并建立索引，所有搜索此集合的聊天都能使用它。",
+      "editLabel": "要添加到 {{target}} 的文本",
+      "embed_one": "1 个段落将使用 {{model}} 做嵌入。",
+      "embed_other": "约 {{count}} 个段落将使用 {{model}} 做嵌入。",
+      "serverModel": "服务器的嵌入模型"
+    },
+    "warning": {
+      "title": "确认之前请检查这段文字。",
+      "secret": "它看起来包含密钥、令牌或密码之类的机密。添加之后，搜索这个集合的每个聊天都能读到它。消息聊天无法确认它，只有你能在这里确认。",
+      "other": "服务器将这段文字标记为有风险。消息聊天无法确认它，只有你能在这里确认。"
+    },
+    "voice": {
+      "label": "要克隆的声音",
+      "name": "名称",
+      "file": "录音",
+      "clip": "锁定的录音",
+      "language": "语言",
+      "transcript": "文字稿",
+      "consentTitle": "仅在说话人同意时才确认。",
+      "consent": "录音将保存为语音档案，供你的聊天用来说话。你可以在语音库中删除它。",
+      "consentAdmin": "你是管理员，因此该语音将对此服务器的所有用户可用。",
+      "confirm": "说话人已同意：保存声音"
+    },
+    "fromOther": {
+      "title": "{{name}} 为 {{project}} 提议了一条笔记",
+      "titleNoProject": "{{name}} 提议了一条笔记",
+      "help": "在你确认之前不会写入任何内容。{{name}} 是在引入了此项目的聊天中提出的。",
+      "by": "{{name}}，来自其自己的聊天",
+      "voided": "{{name}} 已无法再编辑此项目。",
+      "noteFor": "{{project}} 的笔记",
+      "thisProject": "此项目",
+      "why": "请重新以编辑权限共享项目，如果仍然需要，再请对方重新提议这条笔记。",
+      "nameHint": "项目名称取自其文件夹"
+    },
+    "plugin": {
+      "label": "插件操作",
+      "help": "这是助手请求的。你确认后会以你的身份运行。请确认你需要它:助手会读取插件市场中的文本,而任何人都可以发布插件市场。",
+      "action": "操作",
+      "plugin": "插件",
+      "scope": "对象",
+      "install": "安装",
+      "source": "来源",
+      "ref": "分支或标签",
+      "marketplace": "市场 ID"
     }
   },
   "proposalsPage": {
     "title": "提议",
     "supporting": "模型提出、等待你回应的更改。",
     "emptyTitle": "没有待处理的内容",
-    "emptyBody": "当模型提议更改你的记忆或智能体配置文件时，会显示在这里，直到你作出回应。",
+    "emptyBody": "当模型提议更改你的笔记、智能体配置文件、技能、页面或仪表板时，会显示在这里，直到你作出回应。",
     "loadError": "无法加载提议。"
   },
   "memoryPage": {
@@ -723,7 +1723,9 @@
       "user": "你的笔记",
       "agent": "智能体 {{key}} 的笔记",
       "channel": "对话 {{key}} 的笔记",
-      "profile": "智能体 {{key}} 的配置文件"
+      "profile": "智能体 {{key}} 的配置文件",
+      "agentNamed": "智能体 {{name}} 的笔记",
+      "profileNamed": "智能体 {{name}} 的资料"
     },
     "edit": "编辑",
     "save": "保存",
@@ -738,13 +1740,25 @@
     "deleteYes": "删除",
     "confirmDelete": "删除 {{name}}？",
     "deleted": "已将 {{name}} 移到回收站。",
-    "clear": "清除所有笔记",
+    "clear": "全部忘记",
     "clearAsk_one": "删除 {{count}} 个文件？文件会移到回收站，可在“文件”中恢复。",
     "clearAsk_other": "删除 {{count}} 个文件？文件会移到回收站，可在“文件”中恢复。",
     "clearYes_one": "删除 {{count}} 个文件",
     "clearYes_other": "删除 {{count}} 个文件",
     "cleared_one": "已将 {{count}} 个文件移到回收站。",
-    "cleared_other": "已将 {{count}} 个文件移到回收站。"
+    "cleared_other": "已将 {{count}} 个文件移到回收站。",
+    "tabs": {
+      "label": "笔记归属",
+      "mine": "我的",
+      "deleted": "已删除的智能体",
+      "channels": "对话",
+      "channelsNote": "从消息应用聊天中保存的笔记。打开笔记可阅读，也可删除。来自未与你验证的发送者的笔记，始终等待你的确认。",
+      "export": "导出这些笔记",
+      "clearAgent": "删除此智能体的笔记",
+      "clearDeleted": "删除这些笔记"
+    },
+    "deletedNote": "这些智能体已被删除。它们的笔记会保留，直到你在这里删除。",
+    "tabEmpty": "这里没有笔记。"
   },
   "triggerActs": {
     "help": "运行会自行开始，没有人批准每一步。它可以读取并汇报。勾选它还可以做什么。它得到的权限不会超过其代理。",
@@ -767,5 +1781,505 @@
       "declared": "它被设置为只读取并汇报。在此勾选不会改变这一点。",
       "binding": "它由只读模式的连接创建。在此勾选不会改变这一点。"
     }
+  },
+  "memorySettings": {
+    "titleOn": "记忆已开启",
+    "titleOff": "记忆已关闭",
+    "ledeOn": "你的聊天会保留关于你的简短笔记，并在回答前读取。关闭后，任何地方都不再读取或保存。笔记保持原样。",
+    "ledeOff": "在任何聊天或智能体中，都不会读取或保存你的笔记。如果你让助手记住某事，它会说明记忆已关闭。笔记仍然保留，你仍可查看、导出和删除。",
+    "on": "开",
+    "off": "关",
+    "unavailable": "笔记是文件，而此服务器已关闭文件，因此记忆无法在这里工作。",
+    "saveTitle": "保存笔记",
+    "saveLede": "助手想要保留某些内容时会发生什么。始终以最严格的规则为准。",
+    "save": {
+      "ask": {
+        "title": "先问我",
+        "body": "聊天中会出现一张卡片。你可以确认、编辑或忽略。"
+      },
+      "auto": {
+        "title": "保存并告知我",
+        "body": "在你自己的聊天中，笔记会立即保存。聊天会显示“已保存到记忆”和撤销。每次回复最多 5 条。过长或看起来像机密的笔记仍需你确认。"
+      },
+      "always": {
+        "title": "始终确认",
+        "body": "与“先问我”相同，且任何设置都不能放宽它。撤销和忘记也要等你确认。智能体或消息应用的设置都不能覆盖它。"
+      },
+      "never": {
+        "title": "从不",
+        "body": "助手不能保存笔记，并会告诉你保存已关闭。"
+      }
+    },
+    "default": "默认",
+    "saveNote": "后台运行和触发器从不保存笔记。已保存的智能体可以比这里的选择问得更多，但不会更少。",
+    "messaging": {
+      "title": "在消息应用中",
+      "lede": "当消息应用的聊天中有人建议保存笔记、而发送者不一定是你时会发生什么。",
+      "ask": {
+        "title": "先问我",
+        "body": "机器人会在聊天中询问：“回复“是”即可保存。”名单中的发送者可以在那里回答，其他人要等你在应用中确认。"
+      },
+      "paired_private": {
+        "title": "在私聊中为已验证的人直接保存",
+        "body": "只有发送者是已验证的人且聊天为一对一时才会立即保存。笔记会存入该对话，并可撤销。看起来像机密的笔记仍然要等待。"
+      },
+      "never": {
+        "title": "从不",
+        "body": "不会从消息应用保存任何笔记。"
+      },
+      "limit": "永远不会比上面的设置更宽松。",
+      "lockedAlways": "你上面的设置是“始终确认”，所以这一项不能立即保存笔记。",
+      "lockedNever": "你上面的设置是“从不”，所以不会从消息应用保存任何笔记。"
+    },
+    "saveFailed": "无法保存你的选择。",
+    "loadError": "无法加载你的记忆设置。",
+    "notesTitle": "管理你的笔记",
+    "notesLede": "可以查看、编辑、导出或删除。记忆关闭时同样可用。",
+    "export": "导出"
+  },
+  "memoryOff": {
+    "title": "此处记忆已关闭。",
+    "line": {
+      "chat": "这是私密聊天：不读取也不保存任何内容，你的笔记不受影响。可在工具菜单中开启。",
+      "user": "没有任何聊天或智能体会读取或保存笔记，你的笔记不受影响。",
+      "agent": "此聊天的智能体已关闭记忆。",
+      "files": "笔记是文件，而此服务器已关闭文件。",
+      "provider": "提供记忆的附加组件不可用，因此不会读取或保存任何内容。请在设置的“记忆”中选择提供方。"
+    },
+    "chip": "记忆已关",
+    "chipPrivate": "私密聊天",
+    "fixUser": "设置，记忆",
+    "userRow": "已在你的设置中关闭。请在“设置，记忆”中开启。"
+  },
+  "agentMemory": {
+    "title": "记忆",
+    "lede": "选择这个智能体读取哪些笔记，以及把新笔记存到哪里。",
+    "offUser": "你的设置中记忆已关闭，所以这个选择在你重新开启前不会生效。",
+    "offUserFix": "设置，记忆",
+    "recommended": "推荐",
+    "mine_and_own": {
+      "title": "我的和它自己的",
+      "body": "读取你的笔记和它自己的笔记，只保存到它自己的笔记。"
+    },
+    "own": {
+      "title": "仅它自己的",
+      "body": "只读取和保存它自己的笔记，你的笔记不会被触及。"
+    },
+    "mine": {
+      "title": "我的",
+      "body": "读取并保存你的笔记。"
+    },
+    "none": {
+      "title": "无",
+      "body": "不读取也不保存任何内容。"
+    },
+    "mineWarn": "这个智能体可以向你的记忆添加笔记，对所有聊天生效。每条都需要你确认。",
+    "asBefore": {
+      "title": "保持原样",
+      "body": "这个智能体保存于这个选项出现之前。如果它的插件列表包含 Memory，它会读取你的笔记，并由模型决定笔记存到哪里。选择下面的某个选项即可更改。"
+    },
+    "copyNote": "导出智能体，或将其作为新智能体导入，会保留这个选择，但不会复制它的笔记。",
+    "summary": {
+      "mine_and_own": "我的和它自己的",
+      "own": "仅它自己的",
+      "mine": "我的",
+      "none": "无",
+      "asBefore": "保持原样",
+      "withAuto": "{{choice}}，立即保存",
+      "level": {
+        "off": "关闭",
+        "reads": "读取笔记",
+        "saves": "读取并保存笔记"
+      },
+      "combined": "{{level}}，{{choice}}"
+    },
+    "delete": {
+      "title": "删除 {{name}}？",
+      "ask": "这个智能体有自己的笔记（{{count}} 条）。要如何处理？",
+      "legend": "如何处理这些笔记",
+      "default": "默认",
+      "confirm": "删除智能体",
+      "keep": {
+        "title": "保留笔记",
+        "body": "笔记会留在“记忆”页面的“已删除的智能体”下，直到你删除它们。"
+      },
+      "export": {
+        "title": "导出后删除",
+        "body": "将笔记下载为 zip 文件，然后移到回收站。"
+      },
+      "delete": {
+        "title": "同时删除笔记",
+        "body": "笔记会移到回收站，可从“文件”中恢复。"
+      }
+    },
+    "rule": {
+      "title": "当它想保存笔记时",
+      "use_mine": {
+        "title": "使用我的设置",
+        "body": "你的设置是 <b>{{level}}</b>。<settings>可在 设置 > 记忆 中更改。</settings>"
+      },
+      "auto": {
+        "title": "保存并告知我",
+        "body": "即使你的设置是“先问我”，也会立即保存每条笔记，并在聊天中告知你，可撤销。过长或看起来像密钥的笔记仍会等待。"
+      },
+      "always": {
+        "title": "始终确认",
+        "body": "比我的设置更严格。"
+      },
+      "never": {
+        "title": "从不",
+        "body": "只读取，从不保存。"
+      },
+      "hint": "在消息聊天中，笔记先存入该对话，只有已验证的人才能写入这个智能体自己的笔记。即时保存在消息聊天中仅适用于一对一聊天中已验证的人。",
+      "offReason": "记忆关闭时，保存级别不适用。",
+      "readsReason": "保存级别不适用：此智能体只读取笔记，无法保存。"
+    },
+    "level": {
+      "title": "它如何使用笔记",
+      "off": {
+        "title": "关闭",
+        "body": "不读取也不保存笔记。"
+      },
+      "reads": {
+        "title": "读取笔记",
+        "body": "用你的笔记来回答，从不保存。"
+      },
+      "saves": {
+        "title": "读取并保存笔记",
+        "body": "使用笔记，并按你的保存级别保存新笔记。"
+      }
+    },
+    "whose": "谁的笔记",
+    "whoseOff": "此智能体的记忆已关闭，没有可选的笔记。"
+  },
+  "providerPicker": {
+    "title": "提供方",
+    "lede": "同一时间只有一个提供方在服务。切换时，你现有的数据保持原样。",
+    "off": "关闭",
+    "unavailable": "不可用",
+    "loadError": "无法加载提供方",
+    "saveFailed": "无法更改提供方",
+    "failedTitle": "{{name}}不可用",
+    "failedReason": "在你选择提供方之前，这项功能保持关闭。没有任何内容转移到内置提供方，因此不会在你未选择的地方保存任何内容。",
+    "useBuiltin": "使用内置提供方",
+    "facts": {
+      "local": "本地",
+      "remote": "远程",
+      "undoHost": "在此撤销",
+      "undoProvider": "由服务撤销",
+      "undoNone": "无法撤销"
+    },
+    "slots": {
+      "memory": {
+        "builtin": "内置",
+        "builtinBody": "你的 Memory 文件夹中的普通文件。数据不会离开这台机器。",
+        "offBody": "不读取、不提供、不保存也不发送任何内容。现有笔记保留不变。"
+      }
+    },
+    "healthTitle": "该提供方已暂停",
+    "forget": {
+      "lede": "请 {{name}} 忘记它为你保存的笔记。你在 Memory 文件夹中的文件不会被改动。",
+      "action": "忘记此提供方的全部内容",
+      "confirmTitle": "忘记 {{name}} 的全部内容？",
+      "confirmBody": "将请 {{name}} 忘记它为你保存的每条笔记。它可能会保留该更改，直到你在 Add-ons 页面确认。",
+      "confirmBodyFinal": "将请 {{name}} 忘记它为你保存的每条笔记。此操作无法撤销。",
+      "confirm": "全部忘记",
+      "pending": "正在忘记...",
+      "done": "{{name}} 已忘记其笔记",
+      "waiting": "该更改正等待你在 Add-ons 页面确认",
+      "failed": "提供方无法忘记：{{message}}"
+    }
+  },
+  "connectionsTabs": {
+    "label": "连接的分区",
+    "accounts": "账号",
+    "messaging": "消息",
+    "mcp": "MCP 服务器"
+  },
+  "sandboxProfile": {
+    "label": "沙箱配置",
+    "tools": "程序：{{tools}}",
+    "notAllowed": "管理员没有授权你使用此配置",
+    "absent": "此版本没有该配置的镜像",
+    "customAbsent": "此主机无法运行自定义镜像",
+    "unavailable": "{{title}} 不可用：{{reason}}。",
+    "draft": "新聊天从 {{title}} 开始。你可以在此选择配置，也可以稍后在聊天中更改。",
+    "source": {
+      "chat": "此聊天使用 {{title}}，由你选择。",
+      "agent": "此聊天使用 {{title}}，由其智能体设定。",
+      "default": "此聊天使用 {{title}}，即默认配置。"
+    },
+    "switchWarning": "切换会重启沙箱。你的文件会保留，正在运行的进程和已安装的软件包会丢失。",
+    "switchTo": "切换到 {{title}}",
+    "cancel": "取消",
+    "preparing": "正在准备 {{title}} 镜像",
+    "failed": "无法准备 {{title}} 镜像：{{error}}",
+    "fallback": "无法使用 {{title}}，因此命令在 {{base}} 中运行。",
+    "newerImage": "有更新的镜像。沙箱重启后生效。",
+    "notAllowedError": "你不能使用此配置。",
+    "unknownError": "此配置不存在。",
+    "saveError": "无法更改配置。",
+    "admin": {
+      "title": "沙箱配置",
+      "intro": "配置是带有自己程序的环境。在你限制之前，所有人都可以使用每个配置。",
+      "default": "默认配置",
+      "defaultBase": "基础",
+      "profiles": "配置",
+      "limits": "{{cpus}} 个 CPU，{{memory}} MiB 内存，{{disk}} MiB 磁盘",
+      "baseAlways": "所有用户都可以使用基础配置。其他配置无法使用时，会改用它。",
+      "who": "谁可以使用",
+      "everyone": "所有人",
+      "restricted": "仅限下方的角色和用户",
+      "role": {
+        "admin": "管理员",
+        "user": "普通用户"
+      },
+      "users": "指定用户",
+      "usersPlaceholder": "用逗号分隔的名称",
+      "pin": "固定到上一个镜像",
+      "noPrevious": "还没有上一个镜像",
+      "memory": "单个沙箱的内存上限，单位 MiB",
+      "disk": "单个沙箱的磁盘上限，单位 MiB",
+      "noLimit": "不限制",
+      "quotaHelp": "上限只会降低配置的限制，不会提高。留空表示不设上限。",
+      "badQuota": "请输入整数 MiB，或留空。",
+      "reload": "重新加载",
+      "ownerError": "所有者设置不可用或已更改：{{message}}",
+      "save": "保存",
+      "loadError": "无法读取沙箱配置。",
+      "custom": {
+        "title": "自定义配置",
+        "intro": "使用您自己镜像的配置。只有管理员可以添加。每个镜像必须用摘要指定，并位于允许匿名拉取的镜像仓库中。",
+        "new": "新配置",
+        "providerDefault": "提供方默认值",
+        "toolsPlaceholder": "go, make",
+        "field": {
+          "id": "ID",
+          "title": "名称",
+          "description": "说明",
+          "image": "镜像（名称@sha256:…）",
+          "cpus": "CPU",
+          "memory_mib": "内存（MiB）",
+          "disk_mib": "磁盘（MiB）",
+          "tools": "镜像新增的程序，用逗号分隔"
+        },
+        "error": {
+          "id": "ID：小写字母、数字和 -，以字母开头，最多 32 个字符。不能重复，也不能是 base、media 或 office。",
+          "title": "名称：1 到 40 个字符的纯文本。",
+          "description": "说明：1 到 200 个字符的纯文本。",
+          "image": "镜像：请使用 名称@sha256:<digest>，最多 512 个字符。不接受标签。",
+          "cpus": "CPU：0 到 64。",
+          "memory_mib": "内存：0，或 256 到 262144 MiB。",
+          "disk_mib": "磁盘：0，或 64 到 1048576 MiB。",
+          "tools": "程序：最多 24 个，每个最多 40 个字符，不能重复。",
+          "count": "自定义配置过多。"
+        },
+        "phase": {
+          "idle": "尚未准备",
+          "ready": "就绪",
+          "pulling": "正在准备，{{percent}}%",
+          "failed": "失败",
+          "absent": "没有镜像"
+        },
+        "notOffered": "当前后端不提供",
+        "prepare": "立即准备",
+        "cannotPrepare": "当前后端无法准备该镜像。",
+        "prepareError": "无法准备镜像：{{message}}",
+        "remove": "删除配置",
+        "add": "添加配置",
+        "limit": "最多可以添加 {{max}} 个配置。",
+        "unsupported": "请更新此插件，以便添加使用您自己镜像的配置。"
+      }
+    }
+  },
+  "harness": {
+    "title": "此模型的上下文窗口对聊天来说太小",
+    "admin": {
+      "reason": "当前为 {{window}} 个 token,聊天至少需要 {{minimum}} 个,建议 {{recommended}} 个。",
+      "checking": "正在检查 {{target}} 个 token 能否放进这台机器的内存…",
+      "fits": "{{target}} 个 token 能放进这台机器的内存(约 {{need}})。",
+      "fitsLess": "{{recommended}} 个 token 放不进这台机器的内存,{{target}} 个可以(约 {{need}})。",
+      "unknown": "无法估算所需的内存。",
+      "none": "这台机器的内存连 {{minimum}} 个 token 也放不下。请选择更小的模型。",
+      "fix": "将窗口设为 {{target}}"
+    },
+    "user": {
+      "reason": "当前为 {{window}} 个 token,聊天至少需要 {{minimum}} 个。",
+      "switch": "将此聊天切换到窗口更大的已安装模型。",
+      "askAdmin": "你可用的已安装模型中没有窗口足够大的。请让管理员调大窗口或安装其他模型。",
+      "use": "使用 {{model}}({{window}} 个 token)"
+    },
+    "chat": {
+      "title": "此聊天的上下文大小太小",
+      "reason": "此聊天的设置为 {{window}} 个 token,聊天至少需要 {{minimum}} 个。",
+      "fix": "使用模型的窗口"
+    }
+  },
+  "event": {
+    "listening": "监听中：",
+    "announceAccepted": "已创建 {{name}}。请立即复制它的密钥：密钥只显示一次。",
+    "sentence": {
+      "typed": "当 {{source}} 发送 {{type}}",
+      "any": "当 {{source}} 发送任意事件",
+      "where": " 且 {{matches}}",
+      "and": "、"
+    },
+    "hook": {
+      "title": "钩子地址和密钥",
+      "urlLabel": "钩子 URL",
+      "secretLabel": "密钥（只显示一次）",
+      "curlLabel": "调用示例",
+      "copy": "复制",
+      "copied": "已复制",
+      "copyUrl": "复制钩子 URL",
+      "copySecret": "复制密钥",
+      "copyCurl": "复制调用示例",
+      "paste": "把 URL 和密钥粘贴到发送方的 webhook 设置中。密钥不会再次显示。",
+      "noSecret": "密钥不会再次显示。轮换密钥可获得新的密钥。",
+      "rotate": "轮换密钥",
+      "rotateTitle": "要轮换 {{name}} 的密钥吗？",
+      "rotateBody": "旧密钥会立即失效。请在发送方下一次发送事件之前换成新密钥。",
+      "rotateConfirm": "轮换",
+      "rotated": "已生成新密钥。",
+      "rotateFailed": "无法轮换密钥：{{message}}"
+    },
+    "form": {
+      "source": "发送方",
+      "sourceHint": "发送方的名称，例如 github。",
+      "sourceEmpty": "请填写事件的发送方。",
+      "type": "事件类型",
+      "typeHint": "留空表示接收任意类型的事件。",
+      "matches": "仅当（每行一个 字段=值）",
+      "matchesHint": "最多 8 行，例如 action=opened。",
+      "createdTitle": "{{name}} 已就绪",
+      "done": "完成"
+    }
+  },
+  "watch": {
+    "section": "提醒监视",
+    "new": "新建监视",
+    "titleNew": "新建监视",
+    "titleEdit": "编辑 {{name}}",
+    "source": "监视",
+    "sourceHelp": "只列出会报告变动的插件。",
+    "sourcePick": "选择插件",
+    "types": "要跟进的变动",
+    "typesHelp": "全部不勾选即跟进所有变动。",
+    "typeOneHelp": "请选择一种变动。一个自动化每次只能使用一种。",
+    "typeAny": "所有变动",
+    "offset": "提醒我",
+    "none": "没有默认提醒",
+    "atTime": "准时",
+    "minutesBefore_one": "提前 {{count}} 分钟",
+    "minutesBefore_other": "提前 {{count}} 分钟",
+    "hoursBefore_one": "提前 {{count}} 小时",
+    "hoursBefore_other": "提前 {{count}} 小时",
+    "daysBefore_one": "提前 {{count}} 天",
+    "daysBefore_other": "提前 {{count}} 天",
+    "minutesAfter_one": "之后 {{count}} 分钟",
+    "minutesAfter_other": "之后 {{count}} 分钟",
+    "hoursAfter_one": "之后 {{count}} 小时",
+    "hoursAfter_other": "之后 {{count}} 小时",
+    "daysAfter_one": "之后 {{count}} 天",
+    "daysAfter_other": "之后 {{count}} 天",
+    "allDay": "全天的事项",
+    "allDayMorning": "当天早上 08:00",
+    "allDayNone": "不提醒",
+    "quiet": "免打扰时段",
+    "quietFrom": "从",
+    "quietTo": "到",
+    "quietHelp": "落在此时段内的提醒会提前到前一天晚上。",
+    "tasks": "默认任务",
+    "tasksHelp": "用你自己的话写，例如：和别人通话前 30 分钟准备一份简报。",
+    "problemSource": "选择要监视的内容。",
+    "problemQuiet": "免打扰时段需要开始和结束时间。",
+    "emptyTitle": "暂时没有可监视的内容",
+    "emptyBody": "没有已安装的插件会报告变动。安装日历插件即可为你的日程设置提醒。",
+    "summary": "{{source}}，{{offset}}",
+    "watches": "监视",
+    "state": "状态",
+    "on": "开启",
+    "paused": "已暂停",
+    "permissions": "编辑权限",
+    "reminders": "即将到来的提醒",
+    "remindersEmpty": "还没有提醒。有新内容时，监视会自动设置。",
+    "dueLine": "{{when}}，{{offset}}",
+    "adjQuiet": "前一天晚上，避开免打扰时段",
+    "adjAllDay": "当天早上",
+    "skipped": "已跳过",
+    "snoozed": "已推迟",
+    "started": "已经开始",
+    "open": "打开",
+    "snooze": "推迟",
+    "skip": "跳过",
+    "changeTime": "更改时间…",
+    "newTime": "新时间",
+    "saveTime": "保存",
+    "save": "保存监视",
+    "cancel": "取消",
+    "undo": "撤销",
+    "doneSnooze": "已推迟到 {{when}}。",
+    "doneSkip": "已跳过。若事项改期会再次提醒。",
+    "doneRetime": "已改到 {{when}}。",
+    "doneUndo": "已撤销。",
+    "loadFailed": "无法读取提醒：{{message}}",
+    "sourcesFailed": "无法读取报告更改的加载项：{{message}}",
+    "viewWatch": "查看监视",
+    "saved": "监视已保存。",
+    "nameRequired": "监视需要一个名称。",
+    "promptRequired": "写下监视要做什么。",
+    "promptHint": "每次监视运行都从这段文字开始。",
+    "enabledHint": "关闭的监视会保留提醒，等它重新开启后再提醒。",
+    "change": {
+      "title": {
+        "create": "为 {{title}} 设置提醒",
+        "update": "更改 {{title}} 的提醒",
+        "delete": "取消 {{title}} 的提醒"
+      },
+      "help": "在你批准之前，什么都不会改变。",
+      "stale": "提出请求后提醒已变化，请重新提出。",
+      "watch": "监视",
+      "when": "时间",
+      "task": "任务",
+      "none": "无",
+      "receipt": {
+        "create": "已设置提醒：",
+        "update": "已更改提醒：",
+        "delete": "已取消提醒：",
+        "dismissed": "未更改：",
+        "undone": "已撤销："
+      },
+      "blocked": {
+        "expired": "撤销时间已过；请在监视页面更改提醒。",
+        "edited": "提醒此后已被更改；请在监视页面更改。",
+        "removed": "提醒或其监视此后已被删除。"
+      },
+      "announce": {
+        "applied": "已批准 {{title}} 的提醒更改。",
+        "dismissed": "{{title}} 的提醒保持原样。",
+        "undone": "已撤销 {{title}} 的提醒更改。"
+      }
+    }
+  },
+  "incognito": {
+    "label": "无痕",
+    "stateOff": "无痕：关闭",
+    "stateOn": "无痕：{{level}}",
+    "about": "私密聊天：不会出现在列表中，离开后即结束。",
+    "aboutLocked": "此聊天为无痕模式。关闭后聊天即结束；级别无法更改。",
+    "levelLabel": "无痕级别",
+    "levels": {
+      "memory-off": "关闭记忆",
+      "zero-retention": "零保留"
+    },
+    "describe": {
+      "memory-off": "此对话不读取也不保存记忆。它不会出现在列表中，离开后即结束。日志和追踪照常保留。",
+      "zero-retention": "服务器不保留此对话的任何内容，只记录用量。它不读取也不保存记忆，不接受附件，离开后即结束。"
+    },
+    "blocked": "无痕对话中不可用",
+    "noProject": "无痕聊天不属于任何项目。",
+    "discardTitle": "结束无痕对话？",
+    "discardMessage": "对话将被删除，且无法再次打开。",
+    "discardConfirm": "结束对话"
   }
 }

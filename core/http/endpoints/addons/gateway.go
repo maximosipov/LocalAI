@@ -2,6 +2,7 @@
 package addons
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,17 +11,22 @@ import (
 	managerpkg "github.com/mudler/LocalAI/core/services/addons"
 	"github.com/mudler/LocalAI/core/services/addons/gateway"
 	"github.com/mudler/LocalAI/core/services/addons/packages"
+	"github.com/mudler/LocalAI/core/services/galleryop"
+	"github.com/mudler/LocalAI/core/services/upgraderun"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
+	"github.com/mudler/LocalAI/pkg/oci/cosignverify"
+	"github.com/mudler/LocalAI/pkg/sandboxpolicy"
 	"github.com/mudler/xlog"
 	"gorm.io/gorm"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 )
 
 // AddonError is the error object of every failure response of the addon endpoints.
 type AddonError struct {
+	LockedReason string `json:"lockedReason,omitempty"`
+	Operation    string `json:"operation,omitempty"`
 	// Type is addon_error, outcome_unknown when a mutation may have run,
 	// proposal_unavailable when a proposal call could not be served and the
 	// same call can be repeated by the same proposal ID after reading it, or
@@ -63,7 +69,31 @@ func failure(c echo.Context, code int, message string) error {
 // Option configures the deployment-level behaviour of a handler.
 type Option func(*settings)
 
-type settings struct{ mode string }
+type settings struct {
+	mode  string
+	guard SelectionGuard
+	// account checks the caller with the account check of the kinds that are
+	// not add-ons instead of the add-on check: the sharing routes.
+	account bool
+	// queue and opcache run the queued installs; see WithOperationQueue.
+	queue   *galleryop.GalleryService
+	opcache *galleryop.OpCache
+	// runs and upgrader make the upgrade route start an upgrade run of one
+	// item; see WithUpgradeRuns.
+	runs     func() *upgraderun.Service
+	upgrader *QueuedUpgrader
+}
+
+// SelectionGuard says whether the person may select a resource for a
+// conversation. The chats service answers it for the add-ons whose resources
+// are scoped per agent: a chat of an agent selects only what the agent lists.
+// An error is an outage, never a yes.
+type SelectionGuard func(ctx context.Context, a contract.Actor, conversationID, addonID, resourceID string) (bool, error)
+
+// WithSelectionGuard sets the check of the conversation selection.
+func WithSelectionGuard(g SelectionGuard) Option {
+	return func(s *settings) { s.guard = g }
+}
 
 // WithOwnership selects the ownership mode the deployment configured. The
 // default is named-user; local-owner is never inferred from a request. The
@@ -84,6 +114,9 @@ func actor(c echo.Context, db *gorm.DB, s settings) (contract.Actor, error) {
 	a, e := auth.AddonActorForMode(c, s.mode)
 	if e != nil {
 		return a, e
+	}
+	if s.account {
+		return a, auth.AccountRevalidate(db, s.mode)(c.Request().Context(), a, "")
 	}
 	e = auth.AddonRevalidate(db, s.mode)(c.Request().Context(), a)
 	return a, e
@@ -198,6 +231,9 @@ func undoStatus(code string) (int, string) {
 // operationCauseMessage is the text for the cause of a failed install or
 // upgrade. The type tells the causes apart; the server log has the detail.
 func operationCauseMessage(code string) string {
+	if msg := cosignverify.PublisherRefusalMessage(code); msg != "" {
+		return msg
+	}
 	switch code {
 	case managerpkg.CauseLibraryUnavailable:
 		return "The library could not be read. Check that it is reachable and refresh it, then try again with a new operation ID. Nothing was installed"
@@ -215,10 +251,30 @@ func operationCauseMessage(code string) string {
 		return "This version of the add-on is installed already. Nothing was installed"
 	case managerpkg.CauseInstalledIncompatible:
 		return "This version of the add-on is not compatible with this server, so it cannot be turned on. Upgrade it to a newer version, then turn it on. Nothing was changed"
+	case managerpkg.CauseIdentityChanged:
+		return "This file comes from another library, channel or signer than the add-on that is installed or has data on this server. Uninstall it and delete its data first. Nothing was installed"
+	case managerpkg.CauseDataFormat:
+		return "This version cannot read the data that the add-on has on this server. Nothing was installed"
+	case managerpkg.CauseNeedsNewerHost:
+		return "This add-on needs a newer LocalAI. Update LocalAI, then try again. Nothing was installed"
+	case managerpkg.CauseRequiredByDeployment:
+		return "This deployment requires the add-on, so it cannot be turned off, removed or replaced by another publisher's package. Nothing was changed"
 	case managerpkg.CauseDowngradeRefused:
 		return "The file holds an older version than the installed one. Confirm the downgrade to install it. Nothing was installed"
 	}
 	return "The operation failed"
+}
+
+// ownerNotAnswering is the typed answer of a read the owner did not serve.
+// owner_busy says the owner is up but did not answer in time (an upgrade is
+// running, say), so a page keeps what it shows and asks again; any other
+// cause is owner_unavailable. Both are 503 and neither is an empty list.
+func ownerNotAnswering(c echo.Context, e error) error {
+	var timeout *gateway.OwnerTimeout
+	if errors.As(e, &timeout) {
+		return c.JSON(503, AddonErrorResponse{Error: AddonError{Type: "owner_busy", Code: 503, Message: "The add-on server is busy and did not answer in time. Try again in a moment"}})
+	}
+	return c.JSON(503, AddonErrorResponse{Error: AddonError{Type: "owner_unavailable", Code: 503, Message: "The add-on server cannot be reached right now"}})
 }
 
 func resultError(c echo.Context, e error) error {
@@ -238,6 +294,10 @@ func resultError(c echo.Context, e error) error {
 		return c.JSON(503, AddonErrorResponse{Error: AddonError{Type: "proposal_unavailable", Message: "Proposal call unavailable; read the proposal and repeat the same call with the same proposal ID", OperationID: unavailable.ProposalID}})
 	}
 	if gateway.StatusFor(e) == http.StatusServiceUnavailable {
+		var timeout *gateway.OwnerTimeout
+		if errors.As(e, &timeout) {
+			return ownerNotAnswering(c, e)
+		}
 		return failure(c, 503, "Addon owner unavailable")
 	}
 	// An add-on built for another SDK range is refused at install. The
@@ -272,7 +332,9 @@ func resultError(c echo.Context, e error) error {
 		{gateway.ErrOperationConflict, 409, "operation_conflict", "The operation ID was used for another request; nothing was applied. Repeat the change under a new operation ID"},
 		{gateway.ErrInvalidRequest, 400, "invalid_request", "The request cannot be carried out as given"},
 		{gateway.ErrQuotaReached, 403, "quota_reached", "The resource limit is reached"},
+		{managerpkg.ErrOperationNotFound, 404, "operation_not_found", "The add-on operation is not known to this server. Read the add-on version to see its state"},
 		{gateway.ErrNotSelected, 404, "not_selected", "No resource is selected for the conversation"},
+		{gateway.ErrSearchLimited, 429, "rate_limited", "Too many searches for people; wait a moment and search again"},
 	} {
 		if errors.Is(e, t.err) {
 			return c.JSON(t.status, AddonErrorResponse{Error: AddonError{Type: t.kind, Code: t.status, Message: t.message}})
@@ -280,6 +342,22 @@ func resultError(c echo.Context, e error) error {
 	}
 	logDenial(c, "", e)
 	return failure(c, 403, "Addon request denied")
+}
+
+// hostOnly reports a request that carries an argument only the host may send.
+// These routes pass a caller's arguments to a read as they are, so they must
+// refuse it. The case is folded, as a lenient decoder of an add-on would.
+func hostOnly(r contract.Request) bool {
+	var in map[string]json.RawMessage
+	if json.Unmarshal(r.Arguments, &in) != nil {
+		return false
+	}
+	for k := range in {
+		if strings.EqualFold(k, sandboxpolicy.ImageErrorsArg) {
+			return true
+		}
+	}
+	return false
 }
 
 // Dispatch forwards typed operations to the explicitly configured owner.
@@ -307,6 +385,9 @@ func Dispatch(g *gateway.Gateway, db *gorm.DB, opts ...Option) echo.HandlerFunc 
 			return failure(c, 400, "Invalid addon request")
 		}
 		noteRequest(c, r)
+		if hostOnly(r) {
+			return failure(c, 400, "Invalid addon request")
+		}
 		// Recovery and update mutations have their own routes, which accept
 		// only the administrator's own browser session. The generic dispatch
 		// also takes API keys, so it must not carry them.
@@ -326,7 +407,7 @@ func Dispatch(g *gateway.Gateway, db *gorm.DB, opts ...Option) echo.HandlerFunc 
 		if g == nil {
 			return failure(c, 503, "Addons unavailable")
 		}
-		out, e := g.Dispatch(c.Request().Context(), a, r)
+		out, e := g.Dispatch(pageContext(c, s, a), a, r)
 		if e != nil {
 			return resultError(c, e)
 		}
@@ -365,7 +446,10 @@ func Relay(g *gateway.Gateway, db *gorm.DB, opts ...Option) echo.HandlerFunc {
 		if g == nil {
 			return failure(c, 503, "Addons unavailable")
 		}
-		e = g.Relay(c.Request().Context(), a, r, c.Response())
+		if hostOnly(r.Request) {
+			return failure(c, 400, "Invalid addon relay")
+		}
+		e = g.Relay(pageContext(c, s, a), a, r, c.Response())
 		if e != nil {
 			if c.Response().Committed {
 				panic(http.ErrAbortHandler)
@@ -402,7 +486,7 @@ func BrowserProtection() echo.MiddlewareFunc {
 				// that strips it, or any page that sends none, drive the cookie.
 				site := h.Get("Sec-Fetch-Site")
 				if site == "" {
-					if !sameHostBrowserRequest(c.Request()) {
+					if !auth.SameHostBrowserRequest(c.Request()) {
 						return failure(c, 403, "Same-origin browser request required")
 					}
 				} else if site != "same-origin" {
@@ -412,22 +496,4 @@ func BrowserProtection() echo.MiddlewareFunc {
 			return next(c)
 		}
 	}
-}
-
-// sameHostBrowserRequest reports whether Origin, or failing that Referer,
-// names the same host and port as the request. A malformed or "null" value
-// never matches. When Origin is present, Referer is not consulted.
-func sameHostBrowserRequest(r *http.Request) bool {
-	source := r.Header.Get("Origin")
-	if source == "" {
-		source = r.Header.Get("Referer")
-	}
-	if source == "" {
-		return false
-	}
-	u, err := url.Parse(source)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	return strings.EqualFold(u.Host, r.Host)
 }

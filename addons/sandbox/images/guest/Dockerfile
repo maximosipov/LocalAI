@@ -69,42 +69,130 @@ COPY go.mod go.sum ./
 COPY addons/sandbox/internal/sandbox/guestagent ./addons/sandbox/internal/sandbox/guestagent
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags=-s -o /sandbox-agent ./addons/sandbox/internal/sandbox/guestagent/cmd/sandbox-agent
 
-FROM ${DEBIAN}
-ARG IMAGE_VERSION=dev
-LABEL org.opencontainers.image.source="https://github.com/mudler/LocalAI" \
-      org.opencontainers.image.version="${IMAGE_VERSION}" \
-      org.opencontainers.image.description="Guest image of the LocalAI Sandbox add-on"
+# One userland stage per profile (base, media, office), each built on the one
+# before it (office is built on base, not on media), on the build machine's
+# network. The proxy settings of the guest are set only in the finish block of
+# each target below, so no install runs with the guest proxy. Every target repeats the finish block; it is short.
+FROM ${DEBIAN} AS base-tools
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends bash ca-certificates curl file git jq poppler-utils python3 python3-pip \
-      python3-pypdf python3-pandas python3-pil ripgrep sqlite3 tree unzip zip; \
+    apt-get install -y --no-install-recommends bash ca-certificates curl file git jq openssh-client poppler-utils python3 python3-pip \
+      python3-pypdf python3-pandas python3-numpy python3-packaging python3-dateutil python3-pil ripgrep sqlite3 tree unzip zip; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd --gid 1000 agent; \
     useradd --uid 1000 --gid 1000 --create-home --home-dir /home/agent --shell /bin/bash agent; \
     mkdir -p /workspace
+# OpenSSH does not use HTTP_PROXY. All profiles use the guest port handler;
+# the host, not this client configuration, decides which CONNECTs may pass.
+COPY addons/sandbox/images/guest/ssh-egress /usr/local/lib/localai/ssh-egress
+COPY addons/sandbox/images/guest/ssh-egress.conf /etc/ssh/ssh_config.d/10-sandbox-egress.conf
+RUN ssh -G git.test 2>/dev/null | grep -Fx "proxycommand /usr/local/lib/localai/ssh-egress 3128 '%h' %p"
 # The Paper office libraries and the PDF libraries, pinned with hashes. The
 # Paper packages import as docx, openpyxl and pptx, so the upstream packages
 # python-docx, openpyxl and python-pptx must not be installed next to them.
 # This runs on the build machine's network, before the guest proxy below. The
 # check fails the build when a library is missing or comes from the wrong
-# distribution, and check-tools.sh fails it when a command-line tool (Poppler,
-# jq, zip, unzip, file, sqlite3, ripgrep, tree) is missing or not usable. The pip
+# distribution, and check-tools.sh fails it when a command-line tool of the
+# profile is missing or not usable. The pip
 # wheels go to /usr/local and shadow the Debian copies of the same libraries,
 # so "pip check" fails the build when the two sets do not fit together. The
 # apt package python3-pil stays on purpose: the pinned Pillow wheel shadows
 # it, and the Debian copy is the fallback if the wheel is ever removed.
 COPY addons/sandbox/images/guest/python-requirements.txt addons/sandbox/images/guest/check-python.py addons/sandbox/images/guest/check-tools.sh /tmp/guest-python/
+# The tools of each profile and their checks come from the add-on manifest, the
+# one list. check-tools.sh fails the build when a tool of the profile is missing.
+COPY addons/sandbox/manifest.json /tmp/guest-python/manifest.json
 RUN set -eux; \
     PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install --no-cache-dir --no-deps --only-binary=:all: --require-hashes \
       -r /tmp/guest-python/python-requirements.txt; \
     python3 -m pip check; \
     python3 /tmp/guest-python/check-python.py; \
-    sh /tmp/guest-python/check-tools.sh; \
+    sh /tmp/guest-python/check-tools.sh base /tmp/guest-python/manifest.json; \
+    mkdir -p /usr/local/lib/localai; \
+    cp /tmp/guest-python/check-tools.sh /tmp/guest-python/manifest.json /usr/local/lib/localai/; \
     rm -rf /tmp/guest-python
+# Charts: matplotlib draws without a display (the Agg backend, which writes PNG
+# and SVG) and keeps its font cache in /tmp, because the user's home may not be
+# writable. The wheel carries the DejaVu fonts, so no system font is needed.
+ENV MPLBACKEND=Agg MPLCONFIGDIR=/tmp/matplotlib
 # Helpers belong to the guest, not the documentation-only skill package.
 COPY addons/sandbox/images/guest/document-skills/ /usr/local/lib/localai/document-skills/
 COPY addons/sandbox/images/guest/check-document-skills.py /usr/local/lib/localai/document-skills/check-document-skills.py
 RUN python3 /usr/local/lib/localai/document-skills/check-document-skills.py
+
+# media: base plus ffmpeg, sox, ImageMagick and rsvg-convert.
+FROM base-tools AS media-tools
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ffmpeg sox libsox-fmt-all imagemagick librsvg2-bin; \
+    rm -rf /var/lib/apt/lists/*; \
+    sh /usr/local/lib/localai/check-tools.sh media /usr/local/lib/localai/manifest.json
+
+# office: base plus LibreOffice Impress, Writer and Calc and fonts, to render
+# a presentation or a document to PDF and to recalculate a workbook. Only these
+# three components are installed, with no recommended packages, no Java and no
+# python3-uno. Carlito and Caladea have the metrics of Calibri and Cambria, so
+# line breaks match Office. The checks convert a real .pptx, .docx and .xlsx
+# (the workbook has a formula with no cached value) and look for the fonts.
+FROM base-tools AS office-tools
+COPY addons/sandbox/images/guest/check-office-convert addons/sandbox/images/guest/check-office-docx addons/sandbox/images/guest/check-office-xlsx addons/sandbox/images/guest/check-office-fonts /usr/local/bin/
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends libreoffice-impress libreoffice-writer libreoffice-calc fontconfig fonts-dejavu-core fonts-liberation2 fonts-crosextra-carlito fonts-crosextra-caladea; \
+    rm -rf /var/lib/apt/lists/*; \
+    fc-cache -f; \
+    sh /usr/local/lib/localai/check-tools.sh office /usr/local/lib/localai/manifest.json
+
+# Target media. The media profile.
+FROM media-tools AS media
+ARG IMAGE_VERSION=dev
+LABEL org.opencontainers.image.source="https://github.com/mudler/LocalAI" \
+      org.opencontainers.image.version="${IMAGE_VERSION}" \
+      org.opencontainers.image.description="Guest image of the LocalAI Sandbox add-on, profile media"
+# The guest has no network device. Every tool must use the proxy on the
+# loopback interface; the sandbox serves it with a host port handler.
+ENV HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 NO_PROXY=localhost,127.0.0.1 \
+    http_proxy=http://127.0.0.1:3128 https_proxy=http://127.0.0.1:3128 no_proxy=localhost,127.0.0.1
+# Go and npm fetch from their registries through the proxy, not from version
+# control hosts directly (GOPROXY without ",direct"). cargo and uv read
+# HTTPS_PROXY.
+ENV GOPROXY=https://proxy.golang.org GOFLAGS=-mod=mod \
+    npm_config_proxy=http://127.0.0.1:3128 npm_config_https_proxy=http://127.0.0.1:3128
+RUN set -eux; \
+    printf '[global]\nproxy = http://127.0.0.1:3128\nbreak-system-packages = true\n' > /etc/pip.conf; \
+    printf 'Acquire::http::Proxy "http://127.0.0.1:3128";\nAcquire::https::Proxy "http://127.0.0.1:3128";\n' > /etc/apt/apt.conf.d/80proxy; \
+    git config --system http.proxy http://127.0.0.1:3128
+COPY --from=kernel /vmlinux /boot/vmlinux
+COPY --from=agent /sandbox-agent /sbin/sandbox-agent
+
+# Target office. The office profile.
+FROM office-tools AS office
+ARG IMAGE_VERSION=dev
+LABEL org.opencontainers.image.source="https://github.com/mudler/LocalAI" \
+      org.opencontainers.image.version="${IMAGE_VERSION}" \
+      org.opencontainers.image.description="Guest image of the LocalAI Sandbox add-on, profile office"
+# The guest has no network device. Every tool must use the proxy on the
+# loopback interface; the sandbox serves it with a host port handler.
+ENV HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 NO_PROXY=localhost,127.0.0.1 \
+    http_proxy=http://127.0.0.1:3128 https_proxy=http://127.0.0.1:3128 no_proxy=localhost,127.0.0.1
+# Go and npm fetch from their registries through the proxy, not from version
+# control hosts directly (GOPROXY without ",direct"). cargo and uv read
+# HTTPS_PROXY.
+ENV GOPROXY=https://proxy.golang.org GOFLAGS=-mod=mod \
+    npm_config_proxy=http://127.0.0.1:3128 npm_config_https_proxy=http://127.0.0.1:3128
+RUN set -eux; \
+    printf '[global]\nproxy = http://127.0.0.1:3128\nbreak-system-packages = true\n' > /etc/pip.conf; \
+    printf 'Acquire::http::Proxy "http://127.0.0.1:3128";\nAcquire::https::Proxy "http://127.0.0.1:3128";\n' > /etc/apt/apt.conf.d/80proxy; \
+    git config --system http.proxy http://127.0.0.1:3128
+COPY --from=kernel /vmlinux /boot/vmlinux
+COPY --from=agent /sandbox-agent /sbin/sandbox-agent
+
+# Target base. The base profile. It is the last stage, so a build without --target makes it.
+FROM base-tools AS base
+ARG IMAGE_VERSION=dev
+LABEL org.opencontainers.image.source="https://github.com/mudler/LocalAI" \
+      org.opencontainers.image.version="${IMAGE_VERSION}" \
+      org.opencontainers.image.description="Guest image of the LocalAI Sandbox add-on, profile base"
 # The guest has no network device. Every tool must use the proxy on the
 # loopback interface; the sandbox serves it with a host port handler.
 ENV HTTP_PROXY=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128 NO_PROXY=localhost,127.0.0.1 \

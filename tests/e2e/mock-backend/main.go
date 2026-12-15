@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -166,6 +167,15 @@ func (m *MockBackend) LoadModel(ctx context.Context, in *pb.ModelOptions) (*pb.R
 	if strings.HasPrefix(in.Model, "fail-load") {
 		return &pb.Result{Message: "mock: load failure", Success: false}, nil
 	}
+	// MOCK_LOAD_DELAY makes a load take that long (a Go duration), so a spec
+	// can act on a worker while a load runs on it.
+	if d, err := time.ParseDuration(os.Getenv("MOCK_LOAD_DELAY")); err == nil && d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return &pb.Result{
 		Message: "Model loaded successfully (mocked)",
 		Success: true,
@@ -243,6 +253,16 @@ func (m *MockBackend) Predict(ctx context.Context, in *pb.PredictOptions) (*pb.R
 		}, nil
 	}
 
+	// ECHO_TOOL_NAMES returns the names of the tools the REST layer offered
+	// the model, sorted, so a spec can see which add-on tools a request got.
+	if strings.Contains(in.Prompt, "ECHO_TOOL_NAMES") {
+		return &pb.Reply{
+			Message:      []byte("TOOL_NAMES=" + strings.Join(mockToolNames(in), ",")),
+			Tokens:       1,
+			PromptTokens: 1,
+		}, nil
+	}
+
 	// ECHO_SERVED_MODEL returns the loaded model file path so router e2e
 	// tests can verify which candidate actually served the request without
 	// adding a new RPC. The router fans out to a single backend process per
@@ -278,7 +298,7 @@ func (m *MockBackend) Predict(ctx context.Context, in *pb.PredictOptions) (*pb.R
 							Index:     0,
 							Id:        "call_mock_123",
 							Name:      toolName,
-							Arguments: `{"query":"localai"}`,
+							Arguments: mockToolArgsFromRequest(in, `{"query":"localai"}`),
 						},
 					},
 				},
@@ -338,7 +358,7 @@ func (m *MockBackend) Predict(ctx context.Context, in *pb.PredictOptions) (*pb.R
 		}
 	} else if toolName != "" && !promptHasToolResults(in.Prompt) {
 		// First call with tools: return a tool call so the MCP loop executes it.
-		response = fmt.Sprintf(`{"name": "%s", "arguments": {"location": "San Francisco"}}`, toolName)
+		response = fmt.Sprintf(`{"name": %q, "arguments": %s}`, toolName, mockToolArgsFromRequest(in, `{"location": "San Francisco"}`))
 	} else if toolName != "" {
 		// Subsequent call: tool results already in prompt, return final text.
 		response = "Based on the tool results, the weather in San Francisco is sunny, 72°F."
@@ -361,6 +381,9 @@ var errMockContextOverflow = fmt.Errorf("request (9739 tokens) exceeds the avail
 func (m *MockBackend) PredictStream(in *pb.PredictOptions, stream pb.Backend_PredictStreamServer) error {
 	if err := checkModelIdentity(in); err != nil {
 		return err
+	}
+	if spec, ok := parseBenchSpec(benchPrompt(in)); ok {
+		return streamBench(spec, stream)
 	}
 	xlog.Debug("PredictStream called", "prompt", in.Prompt)
 	if strings.Contains(in.Prompt, "MOCK_ERROR_CONTEXT_OVERFLOW") {
@@ -441,7 +464,7 @@ func (m *MockBackend) PredictStream(in *pb.PredictOptions, stream pb.Backend_Pre
 							Index:     0,
 							Id:        "call_mock_123",
 							Name:      toolName,
-							Arguments: `{"query":"localai"}`,
+							Arguments: mockToolArgsFromRequest(in, `{"query":"localai"}`),
 						},
 					},
 				},
@@ -528,7 +551,7 @@ func (m *MockBackend) PredictStream(in *pb.PredictOptions, stream pb.Backend_Pre
 		toStream = fmt.Sprintf(`{"name": %q, "arguments": %s}`, addonName, addonArgs)
 		wholeChunk = true
 	case toolName != "" && !promptHasToolResults(in.Prompt):
-		toStream = fmt.Sprintf(`{"name": "%s", "arguments": {"location": "San Francisco"}}`, toolName)
+		toStream = fmt.Sprintf(`{"name": %q, "arguments": %s}`, toolName, mockToolArgsFromRequest(in, `{"location": "San Francisco"}`))
 	case toolName != "":
 		toStream = "Based on the tool results, the weather in San Francisco is sunny, 72°F."
 	case strings.Contains(in.Prompt, "MOCK_LEAK_EMAIL"):
@@ -555,6 +578,24 @@ func (m *MockBackend) PredictStream(in *pb.PredictOptions, stream pb.Backend_Pre
 }
 
 // mockToolNameFromRequest returns the first tool name from the request's Tools JSON (same as other endpoints).
+// mockToolNames lists the names of every tool of the request, sorted.
+func mockToolNames(in *pb.PredictOptions) []string {
+	var tools []struct {
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if in.Tools == "" || json.Unmarshal([]byte(in.Tools), &tools) != nil {
+		return nil
+	}
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		names = append(names, t.Function.Name)
+	}
+	sort.Strings(names)
+	return names
+}
+
 func mockToolNameFromRequest(in *pb.PredictOptions) string {
 	if in.Tools == "" {
 		return ""
@@ -568,6 +609,60 @@ func mockToolNameFromRequest(in *pb.PredictOptions) string {
 		return ""
 	}
 	return tools[0].Function.Name
+}
+
+// mockToolArgsFromRequest returns arguments for a call to the first tool of
+// the request that fit its schema, since LocalAI drops a tool call whose
+// arguments do not: "San Francisco" for a location property, and a value of
+// the declared type for every other required property. A request without
+// tools, or a tool whose schema lists no properties, gets fallback.
+func mockToolArgsFromRequest(in *pb.PredictOptions, fallback string) string {
+	if in.Tools == "" {
+		return fallback
+	}
+	var tools []struct {
+		Function struct {
+			Parameters struct {
+				Properties map[string]struct {
+					Type any `json:"type"`
+				} `json:"properties"`
+				Required []string `json:"required"`
+			} `json:"parameters"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal([]byte(in.Tools), &tools); err != nil || len(tools) == 0 {
+		return fallback
+	}
+	params := tools[0].Function.Parameters
+	if len(params.Properties) == 0 {
+		return fallback
+	}
+	args := map[string]any{}
+	if _, ok := params.Properties["location"]; ok {
+		args["location"] = "San Francisco"
+	}
+	for _, name := range params.Required {
+		if _, ok := args[name]; ok {
+			continue
+		}
+		switch t, _ := params.Properties[name].Type.(string); t {
+		case "integer", "number":
+			args[name] = 1
+		case "boolean":
+			args[name] = true
+		case "array":
+			args[name] = []any{}
+		case "object":
+			args[name] = map[string]any{}
+		default:
+			args[name] = "localai"
+		}
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return fallback
+	}
+	return string(b)
 }
 
 func (m *MockBackend) Embedding(ctx context.Context, in *pb.PredictOptions) (*pb.EmbeddingResult, error) {
@@ -1194,10 +1289,19 @@ func (m *MockBackend) AudioDecode(ctx context.Context, in *pb.AudioDecodeRequest
 
 func (m *MockBackend) ModelMetadata(ctx context.Context, in *pb.ModelOptions) (*pb.ModelMetadataResponse, error) {
 	xlog.Debug("ModelMetadata called", "model", in.Model)
-	return &pb.ModelMetadataResponse{
+	resp := &pb.ModelMetadataResponse{
 		SupportsThinking: false,
 		RenderedTemplate: "",
-	}, nil
+	}
+	// A model file named *markers* reports the tool format a llama.cpp
+	// autoparser detects for a Hermes-style template, for the load tests.
+	if strings.Contains(in.Model, "markers") {
+		resp.ToolFormat = &pb.ToolFormatMarkers{
+			FormatType: "json_native", SectionStart: "<tool_call>", SectionEnd: "</tool_call>",
+			NameField: "name", ArgsField: "arguments",
+		}
+	}
+	return resp, nil
 }
 
 // voiceEmbedFromWAV reads a 16-bit LE mono WAV and returns a 2-d speaker

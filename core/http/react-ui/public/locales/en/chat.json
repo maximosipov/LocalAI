@@ -10,7 +10,7 @@
     "toolCalls_other": "{{count}} tool calls"
   },
   "header": {
-    "manageModeTooltip": "This chat can install models, edit configs and manage backends by talking to LocalAI.",
+    "manageModeTooltip": "This chat can install models, edit configs and manage backends by talking to {{appName}}.",
     "modelInfo": "Model info",
     "chatSettings": "Chat settings",
     "modelInfoTitle": "Model Info: {{model}}",
@@ -39,11 +39,13 @@
     "behaviour": "Behaviour",
     "conversation": "This conversation",
     "serverKept": "The server keeps this chat and its settings. A new model or title needs the chat to be idle.",
-    "manageModeOn": "This chat has the LocalAI management tools. Use /assistant to start another one.",
+    "manageModeOn": "This chat has the {{appName}} management tools. Use /assistant to start another one.",
     "agent": "Agent",
     "agentHelp": "This chat runs with the agent {{name}}: its instructions and only the tools it grants.",
     "editAgent": "Edit agent",
     "deleteHelp": "Delete this chat and its messages for good.",
+    "collections": "Collections",
+    "collectionsHelp": "This chat can use only these collections.",
     "answers": "Answers",
     "answersHelp": "These apply from the next turn. Empty fields use the model's own values.",
     "systemPrompt": "System prompt",
@@ -72,10 +74,19 @@
     "save": "Save settings",
     "saving": "Saving...",
     "saved": "Saved. The next turn uses these settings.",
-    "saveFailed": "The settings could not be saved."
+    "saveFailed": "The settings could not be saved.",
+    "sliderOf": "{{name}} slider",
+    "reset": "Use the model default for {{name}}",
+    "hint": {
+      "temperature": "Higher values give more varied answers. From 0 to 2.",
+      "topP": "Picks from the most likely words that add up to this share. Above 0, up to 1.",
+      "topK": "Picks from this many of the most likely words. A whole number, 0 or more.",
+      "contextSize": "From 512 to 4194304 tokens.",
+      "effort": "Applies at once, from the next turn."
+    }
   },
   "empty": {
-    "manageTitle": "Manage LocalAI by chatting",
+    "manageTitle": "Manage {{appName}} by chatting",
     "manageText": "Ask to install models, switch backends, edit configs, or check status. The assistant will summarise actions and wait for your confirmation before changing anything.",
     "suggestionsManage": [
       "What is installed?",
@@ -138,7 +149,8 @@
     "notAChat": "This file is not a chat export.",
     "imported": "Imported \"{{title}}\".",
     "importFailed": "The chat could not be imported: {{message}}",
-    "modelChanged": "The next turn uses {{model}}."
+    "modelChanged": "The next turn uses {{model}}.",
+    "windowSet": "The context window of {{model}} is now {{window}} tokens."
   },
   "menu": {
     "trigger": "Chats",
@@ -166,7 +178,8 @@
       "move": "move",
       "open": "open",
       "rename": "rename",
-      "delete": "delete"
+      "delete": "delete",
+      "clear": "clear"
     },
     "deleted": "Deleted \"{{title}}\"",
     "undo": "Undo",
@@ -177,6 +190,7 @@
       "connector": "From a connector",
       "job": "Started by a job",
       "page": "Started by a page",
+      "addon": "Started by an add-on",
       "other": "Started by something else"
     },
     "exportJson": "Export as JSON",
@@ -186,8 +200,52 @@
       "connector": "Connector",
       "job": "Job",
       "page": "Page",
+      "addon": "Add-on",
       "other": "Automated"
-    }
+    },
+    "find": {
+      "searching": "Searching…",
+      "count_one": "{{count}} result",
+      "count_other": "{{count}} results",
+      "more_one": "{{count}} more match in this chat",
+      "more_other": "{{count}} more matches in this chat",
+      "indexing": "Older chats are still being indexed. Results may be incomplete.",
+      "partial": "Searched the newest {{searched}} of {{total}} chats.",
+      "failed": "The search failed.",
+      "retry": "Try again",
+      "noMatchFor": "No chats match “{{query}}”.",
+      "noMatchFiltered": "No chats match “{{query}}” with these filters.",
+      "inTitle": "Matches the title",
+      "you": "You",
+      "assistant": "Assistant",
+      "filters": "Search filters",
+      "agent": "Agent",
+      "anyAgent": "Any agent",
+      "origin": "Source",
+      "anyOrigin": "Anywhere",
+      "originName": {
+        "person": "My chats",
+        "automated": "Add-ons and automations",
+        "trigger": "Triggers",
+        "connector": "Messaging apps",
+        "job": "Jobs",
+        "page": "Pages",
+        "addon": "Add-ons"
+      },
+      "when": "When",
+      "anyTime": "Any time",
+      "range": {
+        "day": "Last 24 hours",
+        "week": "Last 7 days",
+        "month": "Last 30 days",
+        "year": "Last year",
+        "custom": "Choose dates…"
+      },
+      "from": "From",
+      "to": "To",
+      "reset": "Reset filters"
+    },
+    "clearShown": "Clear shown"
   },
   "message": {
     "you": "You",
@@ -207,6 +265,8 @@
       "model_cooldown_anon": "The model failed to start a moment ago and is resting.",
       "model_load_failed": "The model \"{{model}}\" could not be started.",
       "model_load_failed_anon": "The model could not be started.",
+      "model_loading": "The model \"{{model}}\" is still loading.",
+      "model_loading_anon": "The model is still loading.",
       "model_not_found": "The model \"{{model}}\" was not found.",
       "model_not_found_anon": "The model was not found.",
       "upstream_key": "The upstream refused the key.",
@@ -214,22 +274,41 @@
       "upstream_unreachable": "The upstream address could not be reached.",
       "upstream": "The provider behind the model returned an error.",
       "timeout": "The model took too long to answer.",
-      "cancelled": "The turn was cancelled before the model answered."
+      "cancelled": "The turn was cancelled before the model answered.",
+      "interrupted": "The server restarted while it was answering.",
+      "model_backend_outdated": "The model \"{{model}}\" could not be started: the backend may be too old for it.",
+      "model_backend_outdated_anon": "The model could not be started: the backend may be too old for it."
     },
     "hint": {
       "model_backend_missing": "Pick another model, or ask an administrator to install the backend.",
       "model_backend_missing_admin": "Pick another model, or install the backend from the Backends page.",
       "model_cooldown": "Try again in {{seconds}} seconds.",
       "model_load_failed": "Check the model's configuration and its backend, then retry.",
+      "model_loading": "A large model can take many minutes to load. Try again in a few minutes.",
       "model_not_found": "Pick another model, or install this one from the Models page.",
       "upstream_key": "Check the API key in the model's settings.",
       "upstream_path": "The upstream address must be the full endpoint, for example .../v1/chat/completions.",
       "upstream_unreachable": "Check the address in the model's settings.",
       "upstream": "Retry in a moment. If it keeps failing, check the provider's address and key.",
       "timeout": "Retry, or use a smaller or faster model.",
-      "cancelled": "Retry when you are ready."
+      "cancelled": "Retry when you are ready.",
+      "model_backend_outdated": "Ask an administrator to update the backend, then retry.",
+      "model_backend_outdated_admin": "Update the backend from the Updates page, then retry."
     },
-    "openBackends": "Open Backends"
+    "openBackends": "Open Backends",
+    "titleInterrupted": "The reply was interrupted",
+    "resume": {
+      "waiting": "Going on in {{seconds}} seconds (try {{attempt}} of {{max}}).",
+      "resuming": "Going on from where it stopped.",
+      "server": "The server is going on from where it stopped.",
+      "exhausted": "It could not go on after {{max}} tries. Retry to try again.",
+      "stop": "Stop trying"
+    },
+    "updateBackend": "Update {{backend}}",
+    "updateBackendBusy": "Updating...",
+    "updateBackendStarted": "The update of {{backend}} has started. Retry when it is done.",
+    "updateBackendFailed": "The update could not be started.",
+    "openUpdates": "Open Updates"
   },
   "slash": {
     "group": {
@@ -237,7 +316,9 @@
       "view": "View",
       "context": "Context",
       "skills": "Skills and agents",
-      "help": "Help"
+      "help": "Help",
+      "yours": "Yours",
+      "plugins": "Plugins"
     },
     "model": {
       "label": "Switch model",
@@ -253,7 +334,7 @@
     },
     "assistant": {
       "label": "Manage mode",
-      "desc": "Start a chat that can manage LocalAI"
+      "desc": "Start a chat that can manage {{appName}}"
     },
     "find": {
       "label": "Find in chat",
@@ -322,7 +403,11 @@
       "builtin": "built-in",
       "addon": "add-on",
       "shared": "shared",
-      "yours": "yours"
+      "yours": "yours",
+      "prompt": "prompt",
+      "tool": "tool",
+      "plugin": "plugin",
+      "command": "command"
     },
     "collides": "only with /skill",
     "errors": {
@@ -344,7 +429,13 @@
       "desc": "Set a goal the chat keeps working on by itself",
       "clearDesc": "Remove the goal",
       "resumeDesc": "Go on with the goal"
-    }
+    },
+    "effort": {
+      "label": "Reasoning effort",
+      "desc": "Choose how hard the model thinks"
+    },
+    "userTool": "Use the {{tool}} tool.",
+    "unavailable": "tool not available"
   },
   "shortcuts": {
     "title": "Keyboard shortcuts",
@@ -381,7 +472,19 @@
     "title": "Loading",
     "bytes": "{{sent}} of {{total}}",
     "queued": "Your message is queued and sends when the model is ready. Stop cancels it.",
-    "cold": "This model is not loaded yet, so the first reply takes longer. Your message sends as soon as it is ready."
+    "cold": "This model is not loaded yet, so the first reply takes longer. Your message sends as soon as it is ready.",
+    "phase": {
+      "pending": "Choosing a node",
+      "pendingOn": "Preparing on {{node}}",
+      "installing": "Starting the backend",
+      "installingOn": "Starting the backend on {{node}}",
+      "staging": "Copying the model files",
+      "stagingOn": "Copying the model files to {{node}}",
+      "loading": "Loading the model",
+      "loadingOn": "Loading the model on {{node}}",
+      "weightsRead": "The weights are read. The backend is still starting.",
+      "budget": "This step stops if it makes no progress for {{time}}."
+    }
   },
   "noModel": {
     "title": "Chat needs a language model",
@@ -409,7 +512,9 @@
     "failed": "Could not save. The switch is back as it was.",
     "unavailable": "Not available in this chat",
     "toolCount_one": "{{count}} tool",
-    "toolCount_other": "{{count}} tools"
+    "toolCount_other": "{{count}} tools",
+    "optionsOf": "Options of {{name}}",
+    "projectCollections": "Collections from the project: {{names}}."
   },
   "skills": {
     "label": "Skills",
@@ -430,11 +535,18 @@
       "personal": "Personal",
       "shared": "Shared",
       "folder": "Workspace",
-      "addon": "{{name}}"
+      "addon": "{{name}}",
+      "addonFrom": "from {{name}}",
+      "plugin": "Plugin"
     },
     "replacedBy": "Replaced by {{name}}",
     "fallback_one": "Built-in {{skills}} in use: the {{name}} add-on's own skill is off or not running here.",
-    "fallback_other": "Built-in {{skills}} in use: the {{name}} add-on's own skills are off or not running here."
+    "fallback_other": "Built-in {{skills}} in use: the {{name}} add-on's own skills are off or not running here.",
+    "fromProject": "From project",
+    "pluginGroup": "Plugin: {{name}}",
+    "pluginSwitch": "Use {{name}} in this chat",
+    "pluginOff": "Off in this chat. Its skills, commands and connectors do not serve here.",
+    "pluginNoSkills": "This plugin adds commands or connectors, no skills."
   },
   "agent": {
     "label": "Agent",
@@ -445,7 +557,7 @@
     "fixed": "The agent of this chat"
   },
   "assistant": {
-    "chatTitle": "LocalAI assistant"
+    "chatTitle": "{{appName}} assistant"
   },
   "browserImport": {
     "found_one": "This browser still has {{count}} chat from the old chat page.",
@@ -465,8 +577,8 @@
   },
   "files": {
     "title": "Files in this chat",
-    "chip": "Files",
-    "chipTitle": "Files in this chat: what you attached and what the assistant created or changed",
+    "button": "Files",
+    "buttonTitle": "Files in this chat: what you attached and what the assistant created or changed",
     "close": "Close files",
     "emptyTitle": "No files in this chat yet",
     "emptyBody": "Drop files here to attach them to your next message. Files the assistant creates or changes show up here too.",
@@ -482,6 +594,9 @@
     "changedTag": "Edited",
     "changedTitle": "The assistant changed this file",
     "download": "Download {{name}}",
+    "downloadAll": "Download all files as ZIP",
+    "zipName": "chat-files.zip",
+    "zipError": "The files could not be downloaded as a ZIP.",
     "error": "The files of this chat could not be read.",
     "workingNote": "Scripts, data and logs the assistant made on the way. They are kept in this chat's work folder."
   },
@@ -492,6 +607,7 @@
       "write": "Saved",
       "create": "Created",
       "change": "Changed",
+      "proposed": "Proposed",
       "move": "Moved",
       "delete": "Deleted",
       "search": "Searched",
@@ -543,9 +659,20 @@
     "alsoSavedWorking_other": "Also saved {{count}} working files",
     "savedWorking_one": "Saved {{count}} working file",
     "savedWorking_other": "Saved {{count}} working files",
-    "workingTitle": "Working file (a script, a log or a draft): open {{path}}"
+    "workingTitle": "Working file (a script, a log or a draft): open {{path}}",
+    "group": {
+      "used_one": "Used {{count}} tool",
+      "used_other": "Used {{count}} tools",
+      "calls_one": "{{count}} call",
+      "calls_other": "{{count}} calls",
+      "failed_one": "{{count}} failed",
+      "failed_other": "{{count}} failed"
+    }
   },
   "allChats": {
+    "search": "Search all chats",
+    "results": "Results from all chats",
+    "typeMore": "Type one more character to search.",
     "title": "All chats",
     "supporting": "Every chat you kept. Search, rename, export or delete them.",
     "loadFailed": "Could not load your chats.",
@@ -565,6 +692,7 @@
         "connector": "Connectors",
         "job": "Jobs",
         "page": "Pages",
+        "addon": "Add-ons",
         "other": "Other"
       },
       "badge": {
@@ -572,6 +700,7 @@
         "connector": "Connector",
         "job": "Job",
         "page": "Page",
+        "addon": "Add-on",
         "other": "Automated"
       },
       "chats": "Chats: {{count}}",
@@ -585,7 +714,10 @@
     }
   },
   "foot": {
+    "servingNode": "Node: <node>{{node}}</node>",
+    "lastServed": "Last served by: <node>{{node}}</node>",
     "state": {
+      "generating": "Generating",
       "ready": "Ready",
       "nomodel": "No model",
       "sending": "Sending",
@@ -622,10 +754,7 @@
     "details": {
       "title": "Context and speed",
       "context": "Context",
-      "contextOf": "{{used}} of {{limit}} tokens ({{pct}}%)",
       "contextUsed": "{{used}} tokens",
-      "contextLeft": "{{left}} tokens left",
-      "contextHelp": "The context is what the model reads for each request: the instructions, this chat so far and the tool results.",
       "nearFull": "This chat is close to the limit. The server compacts the older part so the model can go on. The transcript keeps every message.",
       "limitUnknown": "The server did not say how large the context window is.",
       "lastRequest": "Last request",
@@ -639,7 +768,15 @@
       "speed": "Speed",
       "speedLive": "Speed, estimated while streaming",
       "average": "Average of the last {{count}} requests",
-      "note": "These figures come from the requests this page saw. The server does not keep them, so a reload clears them."
+      "note": "These figures come from the requests this page saw. The server does not keep them, so a reload clears them.",
+      "pct": "{{pct}}%",
+      "pctOf": "of the context used",
+      "usedNoLimit": "tokens in the context",
+      "contextOfTokens": "{{used}} of {{limit}} tokens",
+      "leftShort": "{{left}} left",
+      "contextWhat": "What the model reads on each request: instructions, this chat and tool results.",
+      "privacy": "Privacy: {{label}}",
+      "resets": "Speed resets on reload"
     },
     "paused": {
       "after": "after {{count}} steps",
@@ -672,7 +809,12 @@
       "created": "Created",
       "changed": "Changed",
       "label": "{{verb}} {{name}}, open preview",
-      "row": "Files from this answer"
+      "row": "Files from this answer",
+      "more": "+{{count}} more",
+      "fewer": "Show fewer",
+      "filter": "Filter files",
+      "none": "No file matches.",
+      "showMore": "Show more files"
     }
   },
   "goal": {
@@ -740,7 +882,8 @@
   },
   "invoked": {
     "skill": "Skill: {{name}}",
-    "agent": "Agent: {{name}}"
+    "agent": "Agent: {{name}}",
+    "command": "Command: {{name}}"
   },
   "marker": {
     "compacted": "Context compacted: {{before}} to {{after}} tokens",
@@ -788,7 +931,9 @@
     "missing": "The folder of this agent is gone. Choose another folder in the agent.",
     "startError": "This agent's folder is missing, so the chat cannot start. Choose another folder for the agent.",
     "editAgent": "Edit agent",
-    "toolsMany": "Files: only {{n}} folders: {{list}}. Shared folders and skills stay readable."
+    "toolsMany": "Files: only {{n}} folders: {{list}}. Shared folders and skills stay readable.",
+    "projectPaused": "This agent is paused because its project is archived or deleted. Open the project and restore it.",
+    "projectChanged": "This agent is paused because its project folders changed. Open the agent and reconnect it."
   },
   "origin": {
     "banner": "This conversation was started by {{title}}.",
@@ -798,7 +943,306 @@
       "connector": "a connector",
       "job": "a job",
       "page": "a page",
+      "addon": "an add-on",
       "other": "something else"
     }
+  },
+  "connector": {
+    "header": "Messaging conversation",
+    "unknownSender": "Unknown sender",
+    "people": "People in this conversation",
+    "inThread": "Thread",
+    "openThread": "Open in the messaging app",
+    "where": {
+      "direct": "Direct message",
+      "channel": "Channel {{name}}",
+      "group": "Channel or group"
+    },
+    "standing": {
+      "owner": "Owner",
+      "verified": "Has a role",
+      "listed": "Listed person",
+      "channel": "Channel member",
+      "anyone": "Anyone"
+    },
+    "standingHelp": {
+      "owner": "Verified person: the owner controls this account.",
+      "verified": "Holds a role the owner gave rights to.",
+      "listed": "On the list of this connection.",
+      "channel": "Let in because the channel or group is on the list.",
+      "anyone": "Let in because the connection accepts anyone."
+    },
+    "threadEarlier": "Earlier in the thread ({{count}} messages)",
+    "threadCut": "Older messages of the thread are not shown.",
+    "note": {
+      "paired": "Verified with this bot",
+      "unsupported": "Message not read",
+      "too_long": "Message too long",
+      "no_upload": "Files not accepted",
+      "rate": "Too many messages",
+      "held_back": "Some tools were not offered to this sender",
+      "new_chat": "New chat started",
+      "refused": "Message refused",
+      "hold_waiting": "Waiting for a verified person to confirm",
+      "hold_confirmed": "Confirmed in the chat",
+      "hold_cancelled": "Cancelled in the chat",
+      "hold_expired": "Not confirmed in time",
+      "hold_failed": "Could not be done",
+      "other": "Note",
+      "why": "Why"
+    }
+  },
+  "connection": {
+    "lost": "Connection lost. Reconnecting."
+  },
+  "reasoning": {
+    "chip": "Effort",
+    "title": "Reasoning effort for this chat",
+    "note": "Applies from the next turn. None asks the model not to think."
+  },
+  "setup": {
+    "chip": "Setup",
+    "title": "Start new chats from a saved setup",
+    "edited": "edited",
+    "menuTitle": "Setups",
+    "empty": "No setups yet. Save the model, tools and effort you use as a setup.",
+    "active": "In use",
+    "noneOff": "Default tools",
+    "toolsOff_one": "{{count}} switch off",
+    "toolsOff_other": "{{count}} switches off",
+    "saveAs": "Save current setup as…",
+    "manage": "Manage setups",
+    "agentReason": "A saved agent decides the model and tools of this chat.",
+    "modelMissing": "The model “{{model}}” of this setup is not installed. The current model stays.",
+    "update": "Update “{{name}}”",
+    "saveNew": "Save as new…",
+    "reset": "Reset",
+    "nameLabel": "Setup name",
+    "namePlaceholder": "Name this setup",
+    "save": "Save",
+    "cancel": "Cancel",
+    "limit": "You can have up to 50 setups.",
+    "defaultName": "My default",
+    "savedToast": "Saved this chat setup as “{{name}}”. New chats start from it.",
+    "rename": "Rename",
+    "manageTitle": "Manage setups",
+    "manageNote": "The default setup is the one new chats start from. It follows the setup you sent your last message with.",
+    "manageEmpty": "No setups yet.",
+    "done": "Done",
+    "default": "Default",
+    "makeDefault": "Make default",
+    "moveUp": "Move {{name}} up",
+    "moveDown": "Move {{name}} down",
+    "renameLabel": "Name of the setup",
+    "remove": "Delete",
+    "removeConfirm": "Delete “{{name}}”?",
+    "removeYes": "Delete",
+    "noModel": "No model",
+    "more": "More setups",
+    "modelMissingShort": "Model not installed"
+  },
+  "live": {
+    "button": "Live",
+    "title": "Talk to this chat hands-free",
+    "mode": "Standard",
+    "waiting": "Waiting for the reply",
+    "reason": {
+      "insecure": {
+        "short": "Needs HTTPS or localhost",
+        "detail": "Your browser only gives microphone access over HTTPS, localhost or 127.0.0.1. Open this page from one of those addresses to use Live."
+      },
+      "no-mic": {
+        "short": "No microphone available",
+        "detail": "This browser does not offer a microphone to this page. Try another browser to use Live."
+      }
+    },
+    "state": {
+      "off": "Off",
+      "starting": "Waiting for browser permission",
+      "listening": "Listening",
+      "hearing": "Hearing you",
+      "transcribing": "Transcribing",
+      "thinking": "Thinking",
+      "speaking": "Speaking",
+      "blocked": "Voice is waiting for you",
+      "paused": "Paused",
+      "error": "Live needs attention"
+    },
+    "mute": "Mute",
+    "unmute": "Unmute",
+    "stop": "Stop",
+    "typeInstead": "Type instead",
+    "end": "End Live",
+    "retry": "Retry",
+    "play": "Play",
+    "blocked": "Your browser blocked the voice. Press Play to hear the reply.",
+    "hidden": "Live is paused while this tab is in the background. It continues when you come back.",
+    "error": {
+      "denied": "Microphone access was blocked. Allow the microphone for this site in your browser, then press Retry. You can also type instead.",
+      "unavailable": "The microphone could not be opened. Check that it is connected and not in use by another app, then press Retry.",
+      "transcribe": "Your speech could not be turned into text. Check the transcription model, then press Retry.",
+      "send": "Your message could not be sent to the chat. Press Retry to listen again.",
+      "turn": "The chat's reply could not be read, so it was not spoken. Press Retry to listen again.",
+      "speech": "The reply voice could not be played. Check the speech model, then press Retry.",
+      "generic": "Live could not continue."
+    },
+    "setup": {
+      "title": "Set up Live",
+      "description": "Live needs one model to turn your speech into text and one model to speak. Both run on this {{appName}} instance.",
+      "part": {
+        "stt": "Speech to text",
+        "tts": "Voice"
+      },
+      "hint": {
+        "stt": "Turns what you say into text.",
+        "tts": "Reads the reply aloud."
+      },
+      "install": "Install",
+      "installing": "Installing",
+      "installLabel": "Install {{model}}",
+      "retryLabel": "Retry the install of {{model}}",
+      "installed": "Installed",
+      "progress": "Install progress of {{model}}",
+      "failed": "The install of {{model}} failed.",
+      "failedGeneric": "The install could not start.",
+      "adminTitle": "An administrator must install these models.",
+      "adminNote": "Ask an administrator of this instance to install the models above. Live works when both are installed.",
+      "working": "Installing {{models}}",
+      "ready": "Both models are installed. Live is ready.",
+      "start": "Start Live",
+      "close": "Close",
+      "notShown": "Installed, but the model did not show up. Retry or reload."
+    }
+  },
+  "readAloud": {
+    "read": "Read aloud",
+    "stop": "Stop reading",
+    "ask": "Your default text-to-speech model is set to ask each time. Pick a model in Defaults to read aloud.",
+    "none": "No text-to-speech model is installed.",
+    "missing": "Your default text-to-speech model is not installed. Pick another in Defaults.",
+    "failed": "This could not be read aloud.",
+    "omitted": {
+      "code": "Code block omitted.",
+      "table": "Table omitted."
+    }
+  },
+  "deleteShownDialog": {
+    "title": "Delete shown chats",
+    "message_one": "Delete the {{count}} chat shown in {{project}}? This cannot be undone.",
+    "message_other": "Delete the {{count}} chats shown in {{project}}? This cannot be undone.",
+    "confirm": "Delete shown"
+  },
+  "plugins": {
+    "toolsGroup": "Plugins",
+    "toolsDescribe": "Its connectors in this chat: {{names}}.",
+    "connectorFrom": "From the plugin {{name}}."
+  },
+  "privacy": {
+    "name": "Privacy: {{label}}",
+    "updated": "Updated when the model or tools change.",
+    "howItWorks": "How this works",
+    "via": "{{model}} ({{via}})",
+    "viaKind": {
+      "alias": "alias target",
+      "vision_alias": "model for images",
+      "failover": "failover target",
+      "router": "router choice",
+      "router_fallback": "router fallback",
+      "router_classifier": "router classifier",
+      "pipeline": "pipeline stage"
+    },
+    "level": {
+      "local": {
+        "label": "Local only",
+        "summary": "Everything in this chat stays on this {{appName}} server."
+      },
+      "tools": {
+        "label": "Tools reach outside",
+        "summary": "The model runs here, but some tools send data to other services."
+      },
+      "remote": {
+        "label": "Leaves this server",
+        "summary": "Messages go to a service outside this server. Treat them as shared."
+      },
+      "unknown": {
+        "label": "Not known",
+        "summary": "The server did not say where the data of this chat goes. Treat messages as shared."
+      }
+    },
+    "action": {
+      "changeModel": "Change model",
+      "turnOff": "Turn off",
+      "manage": "Manage",
+      "settings": "Settings"
+    },
+    "reason": {
+      "noModel": "No model is chosen",
+      "autoBackend": "backend chosen when it loads",
+      "modelLocal": "Model runs on this server",
+      "chainLocal": "{{count}} models in its chain, all on this server",
+      "modelProxy": "Model goes through a proxy",
+      "modelProxyVia": "A model it can hand over to goes through a proxy",
+      "proxyTo": "{{model}} · {{backend}} to {{host}}",
+      "modelExternal": "Model runs on an external backend",
+      "externalDetail": "{{model}} · {{backend}} at a network address",
+      "modelUnknown": "Where the model runs is not known",
+      "unknownDetail": "{{model}} has no configuration on this server",
+      "modelTooDeep": "The model chain is too long to check",
+      "tooDeepDetail": "The check stops at {{model}}",
+      "modelTools": "The model has its own tools",
+      "modelToolsDetail": "{{model}} has tools in its configuration that can reach other services",
+      "web": "Web search",
+      "webDetail": "Queries go to the search provider, and pages are fetched from their sites.",
+      "webAddon": "Served by the {{addon}} add-on",
+      "shellHost": "Commands run on this machine",
+      "shellHostDetail": "They have the network of this server.",
+      "shellNetwork": "Commands can reach the network",
+      "shellNetworkRegistries": "Package registries only",
+      "shellNetworkAll": "Any public host",
+      "shellRules": "Commands can reach allowed hosts",
+      "shellRulesDetail_one": "{{count}} host is allowed for this chat",
+      "shellRulesDetail_other": "{{count}} hosts are allowed for this chat",
+      "shellUnenforced": "Commands may reach the network",
+      "shellUnenforcedDetail": "The add-on that runs them does not confirm that it blocks the network.",
+      "shellOffline": "Commands have no network",
+      "shellOfflineDetail": "The add-on that runs them blocks the network.",
+      "addon": "{{addon}} add-on",
+      "addonConnections_one": "Uses {{count}} connection",
+      "addonConnections_other": "Uses {{count}} connections",
+      "addonDetail": "Its tools can connect to other services.",
+      "mcpServer": "MCP server {{name}}",
+      "mcpConnector": "Connector {{name}}",
+      "mcpDetail": "Its tools can send data to other services.",
+      "helperMedia": "Image and audio tools use a model that is not local",
+      "helperCollections": "Collection search uses a model that is not local",
+      "clientTools": "{{appName}} client tools",
+      "clientToolsDetail_one": "They can call {{count}} model that goes through a proxy",
+      "clientToolsDetail_other": "They can call {{count}} models that go through a proxy",
+      "savedAgents": "Saved agents",
+      "savedAgentsDetail": "They run with their own model and tools.",
+      "adminTools": "{{appName}} admin tools",
+      "adminToolsDetail": "They can download models and backends.",
+      "unknownGroup": "Tools: {{group}}",
+      "unknownGroupDetail": "Where these tools connect is not known.",
+      "noTools": "No tools send data out",
+      "noToolsDetail": "Web search, add-ons and MCP servers are off.",
+      "other": "Another reason"
+    }
+  },
+  "addonMessage": {
+    "from": "From the add-on {{name}}",
+    "answered": "You chose: {{label}}",
+    "closed": "These actions have ended.",
+    "gone": "This action is no longer available.",
+    "failed": "The choice could not be saved."
+  },
+  "wait": {
+    "agent": "<b>Waiting:</b> {{going}} of {{limit}} runs of this agent are active. Yours starts when one ends.",
+    "server": "<b>Waiting:</b> {{going}} of {{limit}} agent runs on this server are active. Yours starts when one ends.",
+    "next": "Next in line. Waiting since {{since}}.",
+    "place": "Place {{place}} in line. Waiting since {{since}}.",
+    "stop": "Stop waiting",
+    "placeholder": "Your message is in line. You can still write; it is sent after this one.",
+    "lapsed": "Not started: it waited {{minutes}} minutes for a free run of this agent and gave up. Your message is kept."
   }
 }

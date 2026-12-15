@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { Link } from 'react-router-dom'
 import { apiUrl } from '../utils/basePath'
+import { useAuth } from '../context/AuthContext'
 import Icon from './Icon'
 
 // LocalAI's own API goes well beyond chat — a sample of capability endpoints
@@ -25,21 +27,34 @@ const COMPAT = [
   { name: 'OpenAI Responses', path: '/v1/responses' },
 ]
 
-export default function HomeConnect() {
+const DISMISSED_KEY = 'localai_home_connect_dismissed'
+
+export function isConnectDismissed() {
+  try { return localStorage.getItem(DISMISSED_KEY) === '1' } catch { return false }
+}
+
+export function connectBaseUrl() {
+  return new URL(apiUrl('/'), window.location.origin).href.replace(/\/$/, '')
+}
+
+// With `embedded`, the caller owns the control that opens the section (Home's
+// footer line): only the panel is drawn, and onDismiss tells the caller to
+// drop its link.
+export default function HomeConnect({ embedded = false, onDismiss }) {
   const { t } = useTranslation('home')
+  // The agent guide is in Account > API keys, which exists with accounts.
+  const { authEnabled } = useAuth()
   const [copied, setCopied] = useState(false)
   // Collapsed by default: the page is about the next message, and the endpoint
   // is one click away. The base URL stays in the row so it can be read without
   // opening anything.
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(embedded)
   // Dismissable: hiding the section unmounts it entirely so the space is
   // recovered, and the choice is remembered across visits.
-  const [dismissed, setDismissed] = useState(() => {
-    try { return localStorage.getItem('localai_home_connect_dismissed') === '1' } catch { return false }
-  })
+  const [dismissed, setDismissed] = useState(isConnectDismissed)
 
   // Absolute base for this instance, honouring any sub-path mount.
-  const base = new URL(apiUrl('/'), window.location.origin).href.replace(/\/$/, '')
+  const base = connectBaseUrl()
 
   const copy = async () => {
     try {
@@ -50,26 +65,29 @@ export default function HomeConnect() {
   }
 
   const dismiss = () => {
-    try { localStorage.setItem('localai_home_connect_dismissed', '1') } catch { /* ignore */ }
+    try { localStorage.setItem(DISMISSED_KEY, '1') } catch { /* ignore */ }
     setDismissed(true)
+    onDismiss?.()
   }
 
   if (dismissed) return null
 
   return (
-    <section className="home-connect" data-open={open ? 'true' : undefined} aria-labelledby="home-connect-title">
-      <button
-        type="button"
-        className="home-connect__head"
-        aria-expanded={open}
-        aria-controls="home-connect-body"
-        onClick={() => setOpen(v => !v)}
-      >
-        <b id="home-connect-title">{t('connect.title')}</b>
-        <code className="home-connect__base">{base}</code>
-        <span className="home-connect__compat">{COMPAT.map(a => a.name).join(', ')}</span>
-        <Icon name="chevron-down" className="home-connect__caret" />
-      </button>
+    <section id="home-connect" className={`home-connect${embedded ? ' home-connect--embedded' : ''}`} data-open={open ? 'true' : undefined} aria-labelledby="home-connect-title">
+      {embedded ? <h2 id="home-connect-title" className="home-connect__title">{t('connect.title')}</h2> : (
+        <button
+          type="button"
+          className="home-connect__head"
+          aria-expanded={open}
+          aria-controls="home-connect-body"
+          onClick={() => setOpen(v => !v)}
+        >
+          <b id="home-connect-title">{t('connect.title')}</b>
+          <code className="home-connect__base">{base}</code>
+          <span className="home-connect__compat">{COMPAT.map(a => a.name).join(', ')}</span>
+          <Icon name="chevron-down" className="home-connect__caret" />
+        </button>
+      )}
 
       {open && (
         <div className="home-connect__body" id="home-connect-body">
@@ -112,6 +130,12 @@ export default function HomeConnect() {
               ))}
             </ul>
           </div>
+
+          {authEnabled && (
+            <p className="home-connect__sub">
+              <Link to="/app/account?tab=keys" data-testid="home-connect-agents">{t('connect.agentsLink')}</Link>
+            </p>
+          )}
 
           <div className="home-connect__foot">
             <button type="button" className="home-ghost" onClick={dismiss}>{t('connect.hideSection')}</button>

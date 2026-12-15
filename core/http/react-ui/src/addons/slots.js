@@ -87,6 +87,7 @@ export function declaredComponents(ui) {
   for (const s of ui?.slots || []) if (s && COMPONENT.test(s.component)) names.add(s.component)
   for (const a of ui?.actions || []) if (a && COMPONENT.test(a.component)) names.add(a.component)
   for (const r of ui?.renderers || []) if (r && COMPONENT.test(r.component)) names.add(r.component)
+  for (const w of ui?.widgets || []) if (w && COMPONENT.test(w.component)) names.add(w.component)
   return names
 }
 
@@ -127,6 +128,7 @@ function actionOf(app, instance, action, language) {
     generation: instance.generation,
     addonTitle: localizedText(app, 'title', language) || app.id,
     appIcon: typeof app.icon === 'string' ? app.icon : '',
+    appGlyph: typeof app.glyph === 'string' ? app.glyph : '',
     label,
     icon: packaged ? '' : (ICON_NAMES.includes(action.icon) ? action.icon : 'puzzle'),
     iconUrl: packaged ? app.icon : '',
@@ -149,6 +151,7 @@ function componentOf(app, instance, slot, language) {
     generation: instance.generation,
     addonTitle: localizedText(app, 'title', language) || app.id,
     appIcon: typeof app.icon === 'string' ? app.icon : '',
+    appGlyph: typeof app.glyph === 'string' ? app.glyph : '',
     Component,
     extensions: Array.isArray(slot.extensions) ? slot.extensions.filter(e => typeof e === 'string') : [],
     sdk: instance.sdk || null,

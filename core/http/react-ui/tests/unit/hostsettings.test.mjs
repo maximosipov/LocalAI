@@ -4,12 +4,15 @@ import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
 import React, { act } from 'react'
 import { createServer } from 'vite'
+import { readFileSync } from 'node:fs'
+import { MemoryRouter } from 'react-router-dom'
 import { createHostSettingsClient } from '../../src/utils/hostSettingsClient.js'
 import { createAddonsApi } from '../../src/utils/addonsApi.js'
 import { useHostSettings } from '../../src/hooks/useHostSettings.js'
 import { checkHost } from '../../src/utils/egressHosts.js'
 import { runChecks } from '../../src/utils/settingsPending.js'
 import { FIELD_BY_KEY } from '../../src/utils/settingsSchema.js'
+const adminEnglish = JSON.parse(readFileSync(new URL('../../public/locales/en/admin.json', import.meta.url), 'utf8'))
 const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost/' })
 globalThis.window = dom.window
 globalThis.document = dom.window.document
@@ -17,7 +20,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 // React DOM detects input event support at import time, after JSDOM exists.
 const { createRoot } = await import('react-dom/client')
 // All nine fields are emitted by Go Policy.MarshalJSON.
-const defaults = { chats_egress_ceiling: '', chats_egress_default: '', chats_egress_allow_private: false, chats_egress_ports: '', chats_egress_extra_registries: '', chats_egress_allowed_hosts: '', chats_tool_providers: {}, auto_upgrade_addons: false, connector_files_ceiling_bytes: 0 }
+const defaults = { chats_egress_ceiling: '', chats_egress_default: '', chats_egress_allow_private: false, chats_egress_ports: '', chats_egress_extra_registries: '', chats_egress_allowed_hosts: '', chats_tool_providers: {}, auto_upgrade_addons: false, connector_files_ceiling_bytes: 0, sandbox_profiles: { default: '', access: {}, memory_mib: 0, disk_mib: 0, pin_previous: [] } }
 const dto = (revision = 1, policy = {}) => ({ schema_version: 1, revision, policy: { ...defaults, ...policy } })
 const reply = data => new Response(JSON.stringify({ payload: { data } }), { status: 200 })
 
@@ -33,6 +36,22 @@ test('owner client dispatches exact immutable CAS payload and same identity on r
   assert.deepEqual(calls[0].body.arguments, {})
   assert.deepEqual(calls[1].body, { operationId: write.operationId, addonId: '', generation: 0, action: 'host-settings-update', arguments: { expectedRevision: 7, patch: { chats_egress_allowed_hosts: '*.example.com' } } })
   assert.deepEqual(calls[1], calls[2])
+})
+
+test('allowed destinations are optional on old owners and bounded on reads', async () => {
+  const key = 'chats_egress_allowed_destinations'
+  const read = policy => createHostSettingsClient({ api: createAddonsApi({ fetch: async () => reply(dto(2, policy)) }) }).read()
+  assert.equal((await read({})).policy[key], undefined)
+  const grants = { runner: 'git.example:22', other: 'mirror.example:443' }
+  assert.deepEqual((await read({ [key]: grants })).policy[key], grants)
+  for (const bad of [false, null, [], 'git.example:22', { runner: [] }, { runner: '' }, { 'not an id': 'host:1' }, { runner: 'x'.repeat(8187) }]) await assert.rejects(read({ [key]: bad }))
+})
+
+test('owner client reads a preparation opt-in without accepting arbitrary policy fields', async () => {
+  const entry = { addon: 'catalog-search', kind: 'search-index', key: 'products' }
+  const read = preparation_defaults => createHostSettingsClient({ api: createAddonsApi({ fetch: async () => reply(dto(2, { preparation_defaults })) }) }).read()
+  assert.deepEqual((await read([entry])).policy.preparation_defaults, [entry])
+  await assert.rejects(read([{ ...entry, path: '/tmp/index' }]))
 })
 
 test('wildcard validator accepts whole-label patterns and rejects malformed or registry globs', () => {
@@ -216,9 +235,11 @@ test('mounted HostControlsForm asks for the private access phrase and sends it t
     } }) })
     root = createRoot(document.getElementById('root'))
     await act(async () => {
-      root.render(React.createElement(HostControlsForm, { app: { id: 'sandbox', ui: { controls: ['network-policy'] } }, client }))
+      root.render(React.createElement(HostControlsForm, { app: { id: 'runner', network: { exactDestinations: true }, ui: { controls: ['network-policy'] } }, client }))
     })
     const toggle = document.querySelector('[data-testid="settings-egress-private-switch"]')
+    assert.ok(document.querySelector('[data-field="chats_egress_allowed_destinations"] input'))
+    assert.match(document.body.textContent, /not just a particular operation/)
     assert.ok(toggle, 'real network-policy switch rendered')
     assert.equal(toggle.getAttribute('aria-checked'), 'false')
     await act(async () => toggle.click())
@@ -237,14 +258,14 @@ test('mounted HostControlsForm asks for the private access phrase and sends it t
     // The owner checks the phrase too, so a direct call cannot skip it.
     assert.deepEqual(calls[1].body.arguments, { expectedRevision: 7, patch: { chats_egress_allow_private: true, chats_egress_private_confirm: EGRESS_PRIVATE_PHRASE } })
     assert.ok(calls.every(c => c.url !== '/api/settings'))
-    assert.match(document.body.textContent, /revision 8/)
+    assert.equal(document.querySelector('[data-testid="settings-egress-private-switch"]').getAttribute('aria-checked'), 'true', 'the form shows what the owner kept')
     assert.equal(document.querySelector('[data-testid="settings-pending"]'), null)
     await act(async () => document.querySelector('[data-testid="settings-egress-private-switch"]').click())
     offline = true
     const button = text => [...document.querySelectorAll('button')].find(b => b.textContent === text)
     // Trigger a failed write, then the real reload action, before discarding.
     await act(async () => apply().click())
-    await act(async () => button('Reload and rebase edits').click())
+    await act(async () => button('ownerPolicy.reload').click())
     await act(async () => button('Discard').click())
     assert.ok(document.querySelector('[data-testid="addon-host-controls-error"]'), 'discard cannot clear owner unavailability')
     await act(async () => document.querySelector('[data-testid="settings-egress-private-switch"]').click())
@@ -256,23 +277,25 @@ test('mounted HostControlsForm asks for the private access phrase and sends it t
 })
 
 async function providerRender() {
-  const server = await createServer({ configFile: false, server: { middlewareMode: true }, plugins: [{
+  const server = await createServer({ configFile: false, server: { middlewareMode: true }, ssr: { noExternal: ['react-i18next'] }, plugins: [{
     name: 'provider-render-stubs', enforce: 'pre',
     resolveId(id) { if (id.endsWith('/UnsavedChangesGuard') || id === 'react-i18next' || id.endsWith('/utils/api')) return `\0provider-stub:${id}` },
     load(id) {
       if (!id.startsWith('\0provider-stub:')) return
       if (id.endsWith('/UnsavedChangesGuard')) return 'export default function Guard() { return null }'
-      if (id.endsWith('react-i18next')) return 'export const useTranslation = () => ({ t: key => key, i18n: { language: "en" } })'
-      return 'export const chatBuiltinToolsApi = { list: () => globalThis.providerCatalog() }; export const chatConnectorsApi = { kinds: () => globalThis.connectorKinds() }; export const settingsApi = { get: () => fetch("/api/settings"), save: () => fetch("/api/settings") }'
+      // The English words of the admin namespace for the add-on update switch; every other key stays its own name.
+      if (id.endsWith('react-i18next')) return `const en = ${JSON.stringify(adminEnglish)}; const find = key => key.split('.').reduce((o, k) => (o && typeof o === 'object' ? o[k] : undefined), en); const fill = (text, opts) => Object.keys(opts || {}).reduce((out, name) => out.split('{{' + name + '}}').join(String(opts[name])), text); export const useTranslation = () => ({ t: (key, opts) => { const text = key.startsWith('settings.') ? find(key) : undefined; return typeof text === 'string' ? fill(text, opts) : key }, i18n: { language: "en" } })`
+      return 'export const chatEgressApi = { admin: async () => ({}) }; export const chatBuiltinToolsApi = { list: () => globalThis.providerCatalog() }; export const chatConnectorsApi = { kinds: () => globalThis.connectorKinds() }; export const settingsApi = { get: () => fetch("/api/settings"), save: () => fetch("/api/settings") }'
     },
   }] })
   const { default: Form } = await server.ssrLoadModule('/src/components/hostcontrols/HostControlsForm.jsx')
   await server.ssrLoadModule('/src/components/hostcontrols/ToolProvidersSettings.jsx')
+  await server.ssrLoadModule('/src/components/hostcontrols/NetworkPolicySettings.jsx')
   const { default: Skills } = await server.ssrLoadModule('/src/components/addons/AddonSkills.jsx')
   const { default: Upgrades } = await server.ssrLoadModule('/src/components/settings/AddonUpgradeSettings.jsx')
   const { default: ConnectorFiles } = await server.ssrLoadModule('/src/components/settings/ConnectorFilesSettings.jsx')
   const root = createRoot(document.getElementById('root'))
-  return { Form, Skills, Upgrades, ConnectorFiles, async render(Component, props) { await act(async () => root.render(React.createElement(Component, props))) }, async close() { await act(async () => root.unmount()); await server.close() } }
+  return { Form, Skills, Upgrades, ConnectorFiles, async render(Component, props) { await act(async () => root.render(React.createElement(MemoryRouter, null, React.createElement(Component, props)))) }, async close() { await act(async () => root.unmount()); await server.close() } }
 }
 const buttonNamed = text => [...document.querySelectorAll('button')].find(b => b.textContent === text)
 const skillSwitch = name => document.querySelector(`[data-testid="app-skill-${name}-switch"]`)
@@ -311,9 +334,47 @@ test('mounted skill switches use owner pins, preserve other pins, and read fresh
     assert.deepEqual(wire.pins, { bash: 'sandbox', web_search: 'web', pdf: 'office' })
     await h.render(h.Skills, { app: { ...officeApp, id: 'other' }, isAdmin: true })
     assert.equal(skillSwitch('pdf').getAttribute('aria-checked'), 'false')
-    assert.match(document.body.textContent, /revision 9/)
+    assert.equal(wire.calls.at(-1).action, 'host-settings-read')
     assert.deepEqual(wire.forbidden, [])
   } finally { await h.close(); wire.close() }
+})
+
+test('exact destinations: only an eligible provider edits its grants; a conflict rebases onto the latest full map', async () => {
+  const h = await providerRender()
+  const key = 'chats_egress_allowed_destinations'
+  let revision = 3, grants = { runner: 'git.example:22', other: 'old.example:443' }
+  const writes = []
+  const client = createHostSettingsClient({ api: { dispatch: async request => {
+    if (request.action === 'host-settings-update') {
+      writes.push(request.args)
+      if (request.args.expectedRevision !== revision) return { error: 'revision_conflict' }
+      grants = request.args.patch[key]; revision++
+    }
+    return { data: dto(revision, { [key]: grants }) }
+  } } })
+  const render = (id, network, controls = ['network-policy']) => h.render(h.Form, { app: { id, network, ui: { controls } }, client })
+  const input = () => document.querySelector(`[data-field="${key}"] input`)
+  const change = value => act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input(), value)
+    input().dispatchEvent(new window.Event('input', { bubbles: true }))
+  })
+  try {
+    await render('sandbox', undefined); assert.equal(input(), null)
+    await render('runner', { exactDestinations: false }); assert.equal(input(), null)
+    await render('runner', { exactDestinations: true }, []); assert.equal(input(), null)
+    await render('runner', { exactDestinations: true }); assert.equal(input().value, grants.runner)
+    await change('next.example:22')
+    grants = { ...grants, other: 'new.example:80' }; revision++
+    await act(async () => buttonNamed('Apply').click())
+    assert.deepEqual(writes[0], { expectedRevision: 3, patch: { [key]: { runner: 'next.example:22', other: 'old.example:443' } } })
+    assert.equal(buttonNamed('Apply').disabled, true)
+    await act(async () => buttonNamed('ownerPolicy.reload').click())
+    assert.equal(input().value, 'next.example:22')
+    await act(async () => buttonNamed('Apply').click())
+    assert.deepEqual(writes[1], { expectedRevision: 4, patch: { [key]: { runner: 'next.example:22', other: 'new.example:80' } } })
+    await change(''); await act(async () => buttonNamed('Apply').click())
+    assert.deepEqual(writes[2], { expectedRevision: 5, patch: { [key]: { other: 'new.example:80' } } })
+  } finally { await h.close() }
 })
 
 test('mounted provider form sends per-key clear and never submits native runtime settings', async () => {
@@ -339,18 +400,18 @@ test('mounted skills retain conflict edits, require visible rebase and retry unc
     assert.match(document.body.textContent, /changed|conflict/i)
     assert.equal(skillSwitch('pdf').disabled, true)
     wire.mode = 'ok'
-    await act(async () => buttonNamed('Reload and rebase edits').click())
+    await act(async () => buttonNamed('ownerPolicy.reload').click())
     assert.equal(skillSwitch('pdf').getAttribute('aria-checked'), 'true', 'intended choice survives conflict')
-    await act(async () => buttonNamed('Apply').click())
+    await act(async () => buttonNamed('ownerPolicy.apply').click())
     assert.equal(wire.pins.web_fetch, 'remote')
     wire.mode = 'offline'
     await act(async () => skillSwitch('xlsx').click())
     assert.equal(skillSwitch('pdf').disabled, true)
     const failed = wire.calls.filter(c => c.action === 'host-settings-update').at(-1)
-    await act(async () => buttonNamed('Reload and rebase edits').click())
+    await act(async () => buttonNamed('ownerPolicy.reload').click())
     assert.match(document.body.textContent, /unavailable|uncertain/i)
     wire.mode = 'ok'
-    await act(async () => buttonNamed('Retry same operation').click())
+    await act(async () => buttonNamed('ownerPolicy.retry').click())
     assert.deepEqual(wire.calls.filter(c => c.action === 'host-settings-update').at(-1), failed)
     assert.deepEqual(wire.forbidden, [])
   } finally { await h.close(); wire.close() }
@@ -372,14 +433,14 @@ test('mounted skills retain conflict edits, require visible rebase and retry unc
   const h = await providerRender()
   try {
     await h.render(h.Upgrades, {})
-    const box = () => document.querySelector('input[type="checkbox"]')
+    const box = () => document.querySelector('[data-field="auto_upgrade_addons"] [role="switch"]')
     await act(async () => box().click())
-    await act(async () => buttonNamed('Apply upgrade setting').click())
+    await act(async () => buttonNamed('Apply update setting').click())
     assert.equal(enabled, true)
     offline = true
     await act(async () => box().click())
-    await act(async () => buttonNamed('Apply upgrade setting').click())
-    assert.equal(buttonNamed('Apply upgrade setting').disabled, true)
+    await act(async () => buttonNamed('Apply update setting').click())
+    assert.equal(buttonNamed('Apply update setting').disabled, true)
     assert.match(document.body.textContent, /unavailable|changed/i)
     assert.equal(calls.filter(c => c.action === 'host-settings-update').length, 2)
   } finally { await h.close(); globalThis.fetch = previous }

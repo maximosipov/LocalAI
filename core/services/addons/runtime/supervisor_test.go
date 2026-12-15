@@ -1,6 +1,11 @@
-//go:build linux
+//go:build linux || darwin
 
 // SPDX-License-Identifier: MIT
+
+// These supervisor specs are POSIX-only: they use process groups, `sleep` and
+// symlinked state roots. supervisor_windows_test.go checks the supervisor on
+// Windows, and reported_test.go runs the Windows way of passing the channels
+// here.
 package runtime
 
 import (
@@ -18,9 +23,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"testing"
 	"time"
 
+	"github.com/mudler/LocalAI/core/services/addons/catalog"
 	"github.com/mudler/LocalAI/core/services/addons/hostops"
 	"github.com/mudler/LocalAI/core/services/addons/packages"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
@@ -28,56 +33,42 @@ import (
 	. "github.com/onsi/gomega"
 )
 
-func TestRuntime(t *testing.T) {
-	if root := os.Getenv("ADDON_OWNER_HELPER"); root != "" {
-		b, e := os.ReadFile(os.Getenv("ADDON_HELPER_RECEIPT"))
-		if e != nil {
-			os.Exit(20)
-		}
-		var p packages.PackageReceipt
-		if json.Unmarshal(b, &p) != nil {
-			os.Exit(21)
-		}
-		c := Config{Limits: contract.DefaultLimits(), ReadyTimeout: time.Second, StableHealth: time.Second}
-		setStateRoot(&c, root)
-		s, e := NewSupervisor(c)
-		if e != nil {
-			os.Exit(22)
-		}
-		i, e := s.Start(context.Background(), p, 1)
-		if e != nil {
-			os.Exit(23)
-		}
-		if os.WriteFile(filepath.Join(root, "helper-pid"), []byte(strconv.Itoa(i.PID)), 0600) != nil {
-			os.Exit(24)
-		}
-		select {}
-	}
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "Addon runtime")
+// realTempDir is a temporary directory with no symlink in its path. The
+// supervisor refuses a symlinked state root or package directory, and the
+// temporary directory of macOS (/var) is one.
+func realTempDir() string {
+	d, e := filepath.EvalSymlinks(GinkgoT().TempDir())
+	Expect(e).NotTo(HaveOccurred())
+	return d
 }
 
-func setStateRoot(c *Config, root string) { c.StateRoot = root }
-func processRunning(pid int) bool {
-	b, e := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if os.IsNotExist(e) {
-		return false
-	}
-	Expect(e).NotTo(HaveOccurred())
-	fields := strings.Fields(string(b)[strings.LastIndex(string(b), ")")+1:])
-	return fields[0] != "Z" && fields[0] != "X"
+type fixtureMachine struct{}
+
+func (fixtureMachine) SystemInfo(context.Context) (hostops.SystemInfo, error) {
+	return hostops.SystemInfo{Capability: "fixture-capability"}, nil
 }
+
+type systemInfoAuthority struct{}
+
+func (systemInfoAuthority) Allows(_, op string) (bool, hostops.Reason) {
+	if op == hostops.OpSystemInfo {
+		return true, hostops.ReasonNone
+	}
+	return false, hostops.ReasonNotGranted
+}
+func (systemInfoAuthority) Snapshot(string) hostops.EffectiveSet { return hostops.EffectiveSet{} }
+func (systemInfoAuthority) Entitled(string) bool                 { return true }
 
 var binary string
 var _ = BeforeSuite(func() {
-	binary = filepath.Join(GinkgoT().TempDir(), "fixture")
+	binary = filepath.Join(realTempDir(), "fixture")
 	cmd := exec.Command("go", "build", "-o", binary, "../../../../tests/addons/fixture/cmd")
 	out, e := cmd.CombinedOutput()
 	Expect(e).NotTo(HaveOccurred(), string(out))
 })
 
 func fixture(mode string, capabilities contract.Capabilities) packages.PackageReceipt {
-	dir := GinkgoT().TempDir()
+	dir := realTempDir()
 	b, e := os.ReadFile(binary)
 	Expect(e).NotTo(HaveOccurred())
 	Expect(os.WriteFile(filepath.Join(dir, "fixture"), b, 0500)).To(Succeed())
@@ -90,17 +81,41 @@ func fixture(mode string, capabilities contract.Capabilities) packages.PackageRe
 	Expect(os.WriteFile(filepath.Join(dir, "receipt.json"), b, 0400)).To(Succeed())
 	return p
 }
+
+// shutdownBudget is the shutdown timeout of the specs. A stop has two of
+// them: the grace period of the add-on, then the kill, the wait for the
+// process, the cleanup of its process tree and the ledger write. With 100 ms
+// that second part ran out under the load of a full test run and Stop or
+// Close failed with a context deadline at random, in a different spec each
+// time. The specs that check the timing measure it against this value.
+const shutdownBudget = 500 * time.Millisecond
+
 func supervisor() *Supervisor {
 	l := contract.DefaultLimits()
 	l.ReadTimeout = 300 * time.Millisecond
-	l.ShutdownTimeout = 100 * time.Millisecond
+	l.ShutdownTimeout = shutdownBudget
 	l.BackoffInitial = 20 * time.Millisecond
 	l.BackoffMax = 40 * time.Millisecond
 	l.BackoffAttempts = 2
-	s, e := NewSupervisor(Config{StateRoot: GinkgoT().TempDir(), Limits: l, ReadyTimeout: 300 * time.Millisecond, StableHealth: time.Second})
+	s, e := NewSupervisor(Config{StateRoot: realTempDir(), Limits: l, ReadyTimeout: startBudget, StableHealth: time.Second})
 	Expect(e).NotTo(HaveOccurred())
+	// ADDON_RUNTIME_REPORTED=1 runs every spec in the way Windows passes the
+	// channels (named handles, endpoint reported by the child).
+	specMode(s)
 	DeferCleanup(func() { Expect(s.Close(context.Background())).To(Succeed()) })
 	return s
+}
+
+// specMode applies the way of running add-ons that the environment selects:
+// ADDON_RUNTIME_REPORTED=1 is the way of Windows, ADDON_RUNTIME_WSL=1 the way
+// of an add-on in WSL 2 (through a wsl.exe stand-in, Linux only).
+func specMode(s *Supervisor) {
+	if os.Getenv("ADDON_RUNTIME_REPORTED") == "1" {
+		s.reportEndpoint = true
+	}
+	if os.Getenv("ADDON_RUNTIME_WSL") == "1" {
+		wslSpecMode(s)
+	}
 }
 
 var service = contract.Capabilities{Service: true}
@@ -126,6 +141,9 @@ var _ = Describe("Stopping an add-on", func() {
 
 var _ = Describe("Add-on output", func() {
 	It("goes to the log line by line with the add-on ID and a cap per line", func() {
+		if os.Getenv("ADDON_RUNTIME_WSL") == "1" {
+			Skip("the standard output of an add-on in WSL carries the session (see wsl_test.go)")
+		}
 		var mu sync.Mutex
 		var got []string
 		s := supervisor()
@@ -183,7 +201,7 @@ var _ = Describe("Managed subprocess", func() {
 			start := time.Now()
 			_, e := s.Start(context.Background(), fixture(mode, service), 1)
 			Expect(e).To(HaveOccurred())
-			Expect(time.Since(start)).To(BeNumerically("<", 2*time.Second))
+			Expect(time.Since(start)).To(BeNumerically("<", startBudget+1700*time.Millisecond))
 		}
 		s := supervisor()
 		i, e := s.Start(context.Background(), fixture("normal", service), 1)
@@ -376,11 +394,11 @@ var _ = Describe("Process state observation", func() {
 	slowBackoff := func() *Supervisor {
 		l := contract.DefaultLimits()
 		l.ReadTimeout = 300 * time.Millisecond
-		l.ShutdownTimeout = 100 * time.Millisecond
+		l.ShutdownTimeout = shutdownBudget
 		l.BackoffInitial = 1500 * time.Millisecond
 		l.BackoffMax = 2 * time.Second
 		l.BackoffAttempts = 3
-		s, e := NewSupervisor(Config{StateRoot: GinkgoT().TempDir(), Limits: l, ReadyTimeout: 300 * time.Millisecond, StableHealth: time.Second})
+		s, e := NewSupervisor(Config{StateRoot: realTempDir(), Limits: l, ReadyTimeout: startBudget, StableHealth: time.Second})
 		Expect(e).NotTo(HaveOccurred())
 		DeferCleanup(func() { Expect(s.Close(context.Background())).To(Succeed()) })
 		return s
@@ -451,7 +469,7 @@ var _ = Describe("Process state observation", func() {
 
 var _ = Describe("Durable orphan recovery", func() {
 	It("kills the exact paused child of a killed owner before launching its replacement", func() {
-		root := GinkgoT().TempDir()
+		root := realTempDir()
 		pkg := fixture("normal", service)
 		helper := exec.Command(os.Args[0], "-test.run=^TestRuntime$")
 		helper.Env = append(os.Environ(), "ADDON_OWNER_HELPER="+root, "ADDON_HELPER_RECEIPT="+filepath.Join(pkg.Directory, "receipt.json"))
@@ -482,7 +500,7 @@ var _ = Describe("Durable orphan recovery", func() {
 var _ = Describe("Recovery fencing", func() {
 	It("fails closed on ambiguous launch identities and preserves unrelated reused PIDs", func() {
 		for _, mode := range []string{"pending", "missing-start", "reused", "boot"} {
-			root := GinkgoT().TempDir()
+			root := realTempDir()
 			other := exec.Command("sleep", "30")
 			Expect(other.Start()).To(Succeed())
 			DeferCleanup(func() { _ = other.Process.Kill(); _ = other.Wait() })
@@ -624,9 +642,10 @@ var _ = Describe("Addon data directory", func() {
 	supervisorWith := func(dataRoot string) *Supervisor {
 		l := contract.DefaultLimits()
 		l.ReadTimeout = 300 * time.Millisecond
-		l.ShutdownTimeout = 100 * time.Millisecond
-		s, e := NewSupervisor(Config{StateRoot: GinkgoT().TempDir(), DataRoot: dataRoot, Limits: l, ReadyTimeout: 2 * time.Second, StableHealth: time.Second})
+		l.ShutdownTimeout = shutdownBudget
+		s, e := NewSupervisor(Config{StateRoot: realTempDir(), DataRoot: dataRoot, Limits: l, ReadyTimeout: 2 * time.Second, StableHealth: time.Second})
 		Expect(e).NotTo(HaveOccurred())
+		specMode(s)
 		DeferCleanup(func() { Expect(s.Close(context.Background())).To(Succeed()) })
 		return s
 	}
@@ -642,7 +661,7 @@ var _ = Describe("Addon data directory", func() {
 	}
 
 	It("creates one private data directory per addon and passes its path in the startup object", func() {
-		root := filepath.Join(GinkgoT().TempDir(), "data")
+		root := filepath.Join(realTempDir(), "data")
 		s := supervisorWith(root)
 		first, second := withID("sample"), withID("second")
 		_, e := s.Start(context.Background(), first, 1)
@@ -674,7 +693,7 @@ var _ = Describe("Addon data directory", func() {
 		_, e = relative.Start(context.Background(), withID("sample"), 1)
 		Expect(e).To(HaveOccurred())
 
-		root := filepath.Join(GinkgoT().TempDir(), "data")
+		root := filepath.Join(realTempDir(), "data")
 		strict := supervisorWith(root)
 		_, e = strict.Start(context.Background(), withID("a/b"), 1)
 		Expect(e).To(HaveOccurred())
@@ -698,14 +717,15 @@ var _ = Describe("Addon data directory", func() {
 	hostOpsSupervisorWith = func(auth hostops.Authority) (*Supervisor, *hostops.InFlight) {
 		l := contract.DefaultLimits()
 		l.ReadTimeout = 300 * time.Millisecond
-		l.ShutdownTimeout = 100 * time.Millisecond
+		l.ShutdownTimeout = shutdownBudget
 		in := hostops.NewInFlight()
 		b := hostops.New(in, func(string, string) bool { return true }, l)
 		Expect(b.Register(hostops.Spec{Op: "finetune.get", Scope: "read", Feature: "fine_tuning", Handler: func(context.Context, hostops.Call) (json.RawMessage, error) {
 			return json.RawMessage(`{"ok":true}`), nil
 		}})).To(Succeed())
-		s, e := NewSupervisor(Config{StateRoot: GinkgoT().TempDir(), Limits: l, ReadyTimeout: 2 * time.Second, StableHealth: time.Second, HostOps: &HostOps{Broker: b, InFlight: in, Authority: auth}})
+		s, e := NewSupervisor(Config{StateRoot: realTempDir(), Limits: l, ReadyTimeout: 2 * time.Second, StableHealth: time.Second, HostOps: &HostOps{Broker: b, InFlight: in, Authority: auth}})
 		Expect(e).NotTo(HaveOccurred())
+		specMode(s)
 		DeferCleanup(func() { Expect(s.Close(context.Background())).To(Succeed()) })
 		return s, in
 	}
@@ -739,6 +759,35 @@ var _ = Describe("Addon data directory", func() {
 		Expect(call(credential)).To(Equal(http.StatusForbidden))
 	})
 
+	It("lets the distro fixture read the machine in the background", func() {
+		const id = "fixture-distro"
+		l := contract.DefaultLimits()
+		in := hostops.NewInFlight()
+		b := hostops.New(in, nil, l)
+		Expect(hostops.RegisterSystemInfo(b, fixtureMachine{})).To(Succeed())
+		// A fixed list grants no privileged operation.
+		auth := systemInfoAuthority{}
+		s, e := NewSupervisor(Config{StateRoot: realTempDir(), Limits: l, ReadyTimeout: startBudget, StableHealth: time.Second, HostOps: &HostOps{Broker: b, InFlight: in, Authority: auth}})
+		Expect(e).NotTo(HaveOccurred())
+		specMode(s)
+		DeferCleanup(func() { Expect(s.Close(context.Background())).To(Succeed()) })
+		p := fixture("distro", service)
+		p.Manifest.ID = id
+		p.Manifest.Capabilities.HostOperations = &contract.HostOperations{Required: []string{"system.info"}}
+		raw, e := json.Marshal(p)
+		Expect(e).NotTo(HaveOccurred())
+		Expect(os.Chmod(filepath.Join(p.Directory, "receipt.json"), 0600)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(p.Directory, "receipt.json"), raw, 0400)).To(Succeed())
+		inst, e := s.Start(context.Background(), p, 1)
+		Expect(e).NotTo(HaveOccurred())
+		result, e := inst.Client.Read(context.Background(), contract.Envelope{
+			Request:   contract.Request{AddonID: id, OperationID: "ask", Generation: 1, Action: "a", Arguments: json.RawMessage(`{"op":"system.info","arguments":{}}`)},
+			Authority: contract.Authority{Actor: contract.Actor{UserID: "u", CredentialID: "c", Mode: "named-user"}, Scope: "read", ExpiresAt: time.Now().Add(time.Minute)},
+		})
+		Expect(e).NotTo(HaveOccurred())
+		Expect(string(result.Payload)).To(ContainSubstring(`"capability":"fixture-capability"`))
+	})
+
 	It("opens an endpoint for a declared operation that is not granted, and a later grant works with no restart", func() {
 		auth := &switchAuthority{}
 		s, in := hostOpsSupervisorWith(auth)
@@ -768,6 +817,48 @@ var _ = Describe("Addon data directory", func() {
 		Expect(call()).To(Equal(http.StatusOK))
 		auth.grant.Store(false)
 		Expect(call()).To(Equal(http.StatusForbidden))
+	})
+
+	It("asks for the host access of the package it launches", func() {
+		auth := &packageAuthority{asked: &sync.Map{}}
+		s, _ := hostOpsSupervisorWith(auth)
+		p := withID("sample")
+		p.SourceID, p.SourceURL, p.Verification = "distro", "oci://registry.invalid/library", "sha256+sigstore"
+		p.Policy = &catalog.VerificationPolicy{RequireSignature: true, Issuer: "https://issuer.invalid", Identity: "signer-a"}
+		raw, e := json.Marshal(p)
+		Expect(e).NotTo(HaveOccurred())
+		Expect(os.Chmod(filepath.Join(p.Directory, "receipt.json"), 0600)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(p.Directory, "receipt.json"), raw, 0400)).To(Succeed())
+		_, e = s.Start(context.Background(), p, 1)
+		Expect(e).NotTo(HaveOccurred())
+		_, ok := auth.asked.Load(p.HostPackage())
+		Expect(ok).To(BeTrue())
+	})
+
+	// Only the scoped authority grants the operation, so the answer of the
+	// endpoint shows which one serves the calls.
+	It("serves the calls of an incarnation with the authority of its package", func() {
+		auth := &packageAuthority{asked: &sync.Map{}}
+		s, in := hostOpsSupervisorWith(auth)
+		p := withID("sample")
+		p.SourceID, p.SourceURL, p.Verification = "distro", "oci://registry.invalid/library", "sha256+sigstore"
+		p.Policy = &catalog.VerificationPolicy{RequireSignature: true, Issuer: "https://issuer.invalid", Identity: "signer-a"}
+		raw, e := json.Marshal(p)
+		Expect(e).NotTo(HaveOccurred())
+		Expect(os.Chmod(filepath.Join(p.Directory, "receipt.json"), 0600)).To(Succeed())
+		Expect(os.WriteFile(filepath.Join(p.Directory, "receipt.json"), raw, 0400)).To(Succeed())
+		inst, e := s.Start(context.Background(), p, 1)
+		Expect(e).NotTo(HaveOccurred())
+		endpoint, credential := hostOpsSeen(p)
+		end := in.BeginRuntime(contract.Envelope{Request: contract.Request{AddonID: "sample", OperationID: "op1", Generation: 1, Action: "a", Arguments: json.RawMessage(`{}`)}, Authority: contract.Authority{Actor: contract.Actor{UserID: "u", CredentialID: "c", Mode: "named-user"}, Scope: "read", ExpiresAt: time.Now().Add(time.Minute)}}, hostops.Binding{}, false, inst.Incarnation)
+		defer end()
+		req, e := http.NewRequest("POST", endpoint+"/host", strings.NewReader(`{"operationId":"op1","op":"finetune.get","arguments":{}}`))
+		Expect(e).NotTo(HaveOccurred())
+		req.Header.Set(contract.HostCredentialHeader, credential)
+		resp, e := http.DefaultClient.Do(req)
+		Expect(e).NotTo(HaveOccurred())
+		_ = resp.Body.Close()
+		Expect(resp.StatusCode).To(Equal(http.StatusOK))
 	})
 
 	It("gives an add-on that the host setting does not name no host endpoint", func() {
@@ -815,3 +906,16 @@ func (a *switchAuthority) Allows(_, op string) (bool, hostops.Reason) {
 }
 func (a *switchAuthority) Snapshot(string) hostops.EffectiveSet { return hostops.EffectiveSet{} }
 func (a *switchAuthority) Entitled(string) bool                 { return a.grant.Load() }
+
+// packageAuthority entitles nothing until it is scoped to a signed package.
+type packageAuthority struct {
+	switchAuthority
+	asked *sync.Map
+}
+
+func (a *packageAuthority) ForPackage(p hostops.Package) hostops.Authority {
+	a.asked.Store(p, true)
+	out := &switchAuthority{}
+	out.grant.Store(p.Library != "")
+	return out
+}

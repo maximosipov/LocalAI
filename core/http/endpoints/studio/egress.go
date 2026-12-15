@@ -1,6 +1,7 @@
 package studio
 
 import (
+	"github.com/mudler/LocalAI/pkg/addons/contract"
 	"net/http"
 	"strconv"
 
@@ -29,7 +30,7 @@ func (h *Handlers) GetEgress(c echo.Context) error {
 
 // PutEgress sets the preset of a chat.
 // @Summary Set the network preset of a chat's commands.
-// @Description off reaches nothing; registries the HTTPS hosts of the package registries; all every public host. A preset above the administrator's ceiling (chats_egress_ceiling) is 400 egress_above_ceiling. A sub-agent follows its parent: 409. It applies at the next connection of a command.
+// @Description off reaches nothing; registries (shown as Custom) the HTTPS hosts of the package registries plus the administrator's extra registries and always-allowed hosts; all every public host. A preset above the administrator's ceiling (chats_egress_ceiling) is 400 egress_above_ceiling. A sub-agent follows its parent: 409. It applies at the next connection of a command.
 // @Tags chats
 // @Param id path string true "conversation id"
 // @Param request body schema.ChatsEgressPreset true "the preset"
@@ -53,6 +54,30 @@ func (h *Handlers) PutEgress(c echo.Context) error {
 	return c.JSON(http.StatusOK, v.JSON())
 }
 
+// DenyDestination blocks one administrator-granted endpoint for this chat.
+// @Summary Deny one provider destination in this chat
+// @Tags chats
+// @Param id path string true "conversation id"
+// @Param host path string true "exact ASCII DNS hostname"
+// @Param port path int true "TCP port (1–65535)"
+// @Success 204 "Denied"
+// @Param provider query string true "add-on ID"
+// @Router /api/chats/{id}/egress/destination-denials/{host}/{port} [put]
+func (h *Handlers) DenyDestination(c echo.Context) error {
+	port, err := strconv.Atoi(c.Param("port"))
+	if err != nil || port < 1 || port > 65535 {
+		return fail(c, http.StatusBadRequest, typeInvalid, "the port must be 1 to 65535")
+	}
+	provider := c.QueryParam("provider")
+	if !contract.ValidAddonID(provider) {
+		return fail(c, http.StatusBadRequest, typeInvalid, "a valid provider is required")
+	}
+	if err := h.svc.DenyDestination(c.Request().Context(), userID(c), c.Param("id"), c.Param("host"), port, provider); err != nil {
+		return failFor(c, err)
+	}
+	return c.NoContent(http.StatusNoContent)
+}
+
 // DeleteEgressRule removes an allow or deny rule of a chat.
 // @Summary Remove a network rule of a chat.
 // @Description Removes the rule that allows or denies one host and port for the chat's commands. A host that was denied asks again; one that was allowed follows the preset again.
@@ -63,12 +88,32 @@ func (h *Handlers) PutEgress(c echo.Context) error {
 // @Success 204 "Removed"
 // @Failure 404 {object} schema.ErrorResponse "No such conversation, or no such rule"
 // @Router /api/chats/{id}/egress/rules/{host}/{port} [delete]
-func (h *Handlers) DeleteEgressRule(c echo.Context) error {
+func (h *Handlers) DeleteEgressRule(c echo.Context) error { return h.deleteRule(c, false) }
+
+// DeleteDestinationDenial removes only the provider-specific block, not a consent-card rule.
+// @Summary Remove a provider destination block
+// @Tags chats
+// @Param id path string true "conversation id"
+// @Param host path string true "host name"
+// @Param port path int true "TCP port"
+// @Success 204 "Removed"
+// @Param provider query string true "add-on ID"
+// @Router /api/chats/{id}/egress/destination-denials/{host}/{port} [delete]
+func (h *Handlers) DeleteDestinationDenial(c echo.Context) error { return h.deleteRule(c, true) }
+
+func (h *Handlers) deleteRule(c echo.Context, destination bool) error {
 	port, err := strconv.Atoi(c.Param("port"))
 	if err != nil || port < 1 || port > 65535 {
 		return fail(c, http.StatusBadRequest, typeInvalid, "the port must be 1 to 65535")
 	}
-	if err := h.svc.DeleteEgressRule(c.Request().Context(), userID(c), c.Param("id"), c.Param("host"), port); err != nil {
+	provider := ""
+	if destination {
+		provider = c.QueryParam("provider")
+		if !contract.ValidAddonID(provider) {
+			return fail(c, http.StatusBadRequest, typeInvalid, "a valid provider is required")
+		}
+	}
+	if err := h.svc.DeleteEgressRule(c.Request().Context(), userID(c), c.Param("id"), c.Param("host"), port, provider); err != nil {
 		return failFor(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)

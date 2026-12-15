@@ -146,8 +146,12 @@ is_core_lib() {
 # Used to make a bundled GPU driver self-contained: e.g. the Mesa Vulkan ICDs
 # pull in libdrm, libexpat and (for RADV/lavapipe) libLLVM, none of which the
 # runtime base image is guaranteed to have. Core libc-family deps are skipped.
+# Optional $2: extra library directories (colon-separated) put in front of
+# LD_LIBRARY_PATH for ldd only, for deps the build image's loader cannot find
+# on its own (see rocm_dep_search_path).
 copy_elf_deps() {
     local elf="$1"
+    local search="${2:-}"
     [ -e "$elf" ] || return 0
     command -v ldd >/dev/null 2>&1 || return 0
 
@@ -158,7 +162,12 @@ copy_elf_deps() {
             continue
         fi
         copy_lib "$dep"
-    done < <(ldd "$elf" 2>/dev/null | awk '/=>/ && $3 ~ /^\// {print $3}')
+    done < <(
+        if [ -n "$search" ]; then
+            LD_LIBRARY_PATH="$search${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$elf" 2>/dev/null
+        else
+            ldd "$elf" 2>/dev/null
+        fi | awk '/=>/ && $3 ~ /^\// {print $3}')
 }
 
 # Sweep the transitive shared-library dependencies of everything already
@@ -171,8 +180,10 @@ copy_elf_deps() {
 # object file"). ldd resolves the full recursive closure, so a single pass over
 # the already-bundled libs is enough; core libc-family deps are skipped via
 # copy_elf_deps/is_core_lib so we never shadow the loader's own libc/libstdc++.
+# Optional $2 is passed to copy_elf_deps as its extra search path.
 sweep_transitive_deps() {
     local dir="${1:-$TARGET_LIB_DIR}"
+    local search="${2:-}"
     command -v ldd >/dev/null 2>&1 || return 0
 
     # Snapshot the current set first: copy_elf_deps adds files as it runs, and
@@ -189,7 +200,7 @@ sweep_transitive_deps() {
         [ -e "$lib" ] || continue
         # Skip symlinks: their real target is in the snapshot and gets swept.
         [ -L "$lib" ] && continue
-        copy_elf_deps "$lib"
+        copy_elf_deps "$lib" "$search"
     done
 }
 
@@ -240,30 +251,102 @@ CUDNN9_SUBLIBS=(
     libcudnn_cnn
     libcudnn_engines_precompiled
     libcudnn_engines_runtime_compiled
+    libcudnn_engines_tensor_ir
     libcudnn_graph
     libcudnn_heuristic
     libcudnn_ops
 )
 
+# Sublibraries that only exist from some cuDNN 9 minor version on, keyed by
+# name, valued by that minor. libcudnn_engines_tensor_ir first ships in 9.21.0
+# (its release notes introduce the Tensor IR sub-library, and the
+# nvidia-cudnn-cu12 9.20.0.48 wheel has no such file while 9.21.0.82 does).
+# Older families are complete without it, for example cuDNN 9.3.0 on JetPack
+# r36.4 and the pip cuDNN in the venv of several Python backends.
+declare -gA CUDNN9_SUBLIB_SINCE_MINOR=(
+    [libcudnn_engines_tensor_ir]=21
+)
+
+# Print the cuDNN 9 minor version of the family in a directory, or nothing when
+# it cannot be told. An apt install, and anything copy_lib bundled from one,
+# keeps the version in the real file name (libcudnn.so.9 -> libcudnn.so.9.3.0).
+# pip ships plain .so.9 files, so for a venv the version comes from the header
+# or the dist-info next to the library directory instead.
+cudnn_family_minor() {
+    local dir="$1" f real ver
+
+    for f in "$dir"/libcudnn*.so.9; do
+        [ -e "$f" ] || continue
+        real=$(basename "$(readlink -f "$f")")
+        ver="${real##*.so.}"
+        case "$ver" in
+            9.*)
+                ver="${ver#9.}"
+                echo "${ver%%.*}"
+                return 0
+                ;;
+        esac
+    done
+
+    local header="$dir/../include/cudnn_version.h"
+    if [ -f "$header" ] && grep -Eq '^#define CUDNN_MAJOR 9$' "$header"; then
+        ver=$(sed -n 's/^#define CUDNN_MINOR \([0-9][0-9]*\)$/\1/p' "$header")
+        if [ -n "$ver" ]; then
+            echo "$ver"
+            return 0
+        fi
+    fi
+
+    # site-packages/nvidia/cudnn/lib -> site-packages/nvidia_cudnn_cuXX-9.Y.*.dist-info
+    for f in "$dir"/../../../nvidia_cudnn_cu*-9.*.dist-info; do
+        [ -d "$f" ] || continue
+        ver="${f##*-9.}"
+        echo "${ver%%.*}"
+        return 0
+    done
+}
+
+# Print the cuDNN 9 sonames (without .so.9) a complete family in a directory
+# must have: the dispatcher plus every sublibrary its version ships. When the
+# version cannot be told, every sublibrary is required, so an unknown family is
+# never let off with less than the newest set.
+cudnn9_required_libs() {
+    local minor name since
+    minor=$(cudnn_family_minor "$1")
+
+    echo libcudnn
+    for name in "${CUDNN9_SUBLIBS[@]}"; do
+        since="${CUDNN9_SUBLIB_SINCE_MINOR[$name]:-}"
+        if [ -n "$since" ] && [ -n "$minor" ] && [ "$minor" -lt "$since" ]; then
+            continue
+        fi
+        echo "$name"
+    done
+}
+
 # Classify the cuDNN 9 install in a directory: "complete", "partial" or
 # "absent". Works for both layouts we care about - apt ships versioned real
 # files behind .so.9 symlinks, pip ships plain .so.9 files - because it only
-# ever looks for the .so.9 sonames the loader actually resolves.
+# ever looks for the .so.9 sonames the loader actually resolves. "complete" is
+# relative to what that cuDNN version ships (see cudnn9_required_libs).
 cudnn_family_state() {
     local dir="$1"
     local present=0 missing=0 name
 
     for name in libcudnn "${CUDNN9_SUBLIBS[@]}"; do
-        if [ -e "$dir/${name}.so.9" ]; then
-            present=$((present + 1))
-        else
-            missing=$((missing + 1))
-        fi
+        [ -e "$dir/${name}.so.9" ] && present=$((present + 1))
     done
 
     if [ "$present" -eq 0 ]; then
         echo absent
-    elif [ "$missing" -eq 0 ]; then
+        return 0
+    fi
+
+    for name in $(cudnn9_required_libs "$dir"); do
+        [ -e "$dir/${name}.so.9" ] || missing=$((missing + 1))
+    done
+
+    if [ "$missing" -eq 0 ]; then
         echo complete
     else
         echo partial
@@ -296,7 +379,7 @@ cudnn_is_referenced() {
 # Copy any missing member of the cuDNN 9 family into the target dir.
 #
 # Only the dispatcher is ever a DT_NEEDED, so the sweep can discover it but
-# never the seven sublibraries it dlopen()s. Once anything has pulled cuDNN in,
+# never the sublibraries it dlopen()s. Once anything has pulled cuDNN in,
 # the rest of the family has to be completed by hand or the backend ships the
 # partial set behind issue #10905.
 # Args: $1 = target dir, $2.. = source lib dirs
@@ -314,10 +397,19 @@ complete_cudnn_family() {
                 break
             fi
         done
-        if [ "$found" = false ]; then
+        if [ "$found" = false ] && cudnn9_requires "$dir" "$name"; then
             echo "WARNING: cuDNN is in use but ${name}.so.9 was not found in ${search[*]}" >&2
         fi
     done
+}
+
+# Whether a complete cuDNN 9 family in a directory must have the given soname.
+cudnn9_requires() {
+    local dir="$1" want="$2" name
+    for name in $(cudnn9_required_libs "$dir"); do
+        [ "$name" = "$want" ] && return 0
+    done
+    return 1
 }
 
 # Whether this backend has a Python venv at all, which is what separates the
@@ -411,7 +503,7 @@ verify_cudnn_bundle() {
 
     if [ "$bundle_state" = partial ]; then
         local missing=() sublib
-        for sublib in libcudnn "${CUDNN9_SUBLIBS[@]}"; do
+        for sublib in $(cudnn9_required_libs "$dir"); do
             [ -e "$dir/${sublib}.so.9" ] || missing+=("${sublib}.so.9")
         done
         echo "ERROR: incomplete cuDNN 9 bundle in $dir, missing: ${missing[*]}" >&2
@@ -474,7 +566,7 @@ package_cuda_libs() {
     #
     # Patterns are deliberately per *family* (libfoo*.so*) rather than per
     # soname. Several CUDA components split into sublibraries that the main
-    # library dlopen()s at runtime - cuDNN 9 into eight, TensorRT into
+    # library dlopen()s at runtime - cuDNN 9 into seven or eight, TensorRT into
     # libnvinfer_plugin/libnvinfer_builder_resource, nvRTC into
     # libnvrtc-builtins. dlopen leaves no DT_NEEDED entry, so
     # sweep_transitive_deps cannot find them and every one of them has to be
@@ -612,6 +704,47 @@ copy_rocm_data_dir() {
     fi
 }
 
+# Extra directories the transitive sweep must search on a ROCm 10.x install.
+#
+# ROCm 10.x (TheRock packages, e.g. rocm/dev-ubuntu-24.04:10.1.0-full) does not
+# register its library directories with the dynamic loader: there is no
+# /etc/ld.so.conf.d entry and no LD_LIBRARY_PATH. Its libraries find each other
+# through DT_RPATH instead, $ORIGIN/rocm_sysdeps/lib:$ORIGIN/llvm/lib:$ORIGIN
+# (plus $ORIGIN/host-math/lib on the math libraries). The sweep runs ldd on the
+# COPIES in the target lib dir, where $ORIGIN is the target dir, so every
+# dependency the allowlist did not copy (librocm_kpack, librocprofiler-register,
+# liborigami, librocm_sysdeps_*, libLLVM, libclang-cpp) came back "not found",
+# was skipped, and the backend's package validation then failed on them.
+#
+# The lib/rocm_sysdeps/lib directory only exists in that layout, so it is the
+# marker: ROCm 7.x installs get an empty result and the sweep is unchanged
+# there. Prints a colon-separated list (possibly empty). The ROCm roots default
+# to /opt/rocm{,-*} and can be overridden with ROCM_BASE_DIRS, as in
+# copy_rocm_data_dir.
+rocm_dep_search_path() {
+    local rocm_dirs
+    if [ -n "${ROCM_BASE_DIRS:-}" ]; then
+        # shellcheck disable=SC2206  # word-splitting is the point
+        rocm_dirs=(${ROCM_BASE_DIRS})
+    else
+        rocm_dirs=(/opt/rocm /opt/rocm-*)
+    fi
+
+    local out="" rocm_base lib_subdir lib_dir sub
+    for rocm_base in "${rocm_dirs[@]}"; do
+        for lib_subdir in lib lib64; do
+            lib_dir="$rocm_base/$lib_subdir"
+            [ -d "$lib_dir/rocm_sysdeps/lib" ] || continue
+            for sub in "" /rocm_sysdeps/lib /llvm/lib /host-math/lib; do
+                if [ -d "$lib_dir$sub" ]; then
+                    out="${out:+$out:}$lib_dir$sub"
+                fi
+            done
+        done
+    done
+    printf '%s' "$out"
+}
+
 # Package AMD ROCm/HIPBlas libraries
 package_rocm_libs() {
     echo "Packaging ROCm/HIPBlas libraries for BUILD_TYPE=${BUILD_TYPE}..."
@@ -677,7 +810,8 @@ package_rocm_libs() {
 
     # Pull in transitive deps the allowlist misses (librocprofiler-register.so.0,
     # libnuma, libdrm_amdgpu, ...) so the backend is self-contained. See #10537.
-    sweep_transitive_deps "$TARGET_LIB_DIR"
+    # On ROCm 10.x those deps are only reachable through the extra search path.
+    sweep_transitive_deps "$TARGET_LIB_DIR" "$(rocm_dep_search_path)"
 
     echo "ROCm libraries packaged successfully"
 }
@@ -964,6 +1098,10 @@ export -f is_core_lib
 export -f copy_elf_deps
 export -f sweep_transitive_deps
 export -f copy_rocm_data_dir
+export -f rocm_dep_search_path
+export -f cudnn_family_minor
+export -f cudnn9_required_libs
+export -f cudnn9_requires
 export -f cudnn_family_state
 export -f cudnn_is_referenced
 export -f complete_cudnn_family

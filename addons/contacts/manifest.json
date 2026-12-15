@@ -1,0 +1,1672 @@
+{
+  "schemaVersion": 1,
+  "id": "contacts",
+  "version": "0.1.0",
+  "executable": "contacts",
+  "os": "linux",
+  "arch": "amd64",
+  "host": {
+    "min": 1,
+    "max": 1
+  },
+  "api": {
+    "min": 2,
+    "max": 2
+  },
+  "protocol": {
+    "min": 1,
+    "max": 1
+  },
+  "dataFormat": {
+    "min": 1,
+    "max": 1
+  },
+  "featureLevel": 19,
+  "capabilities": {
+    "actions": true,
+    "ownerData": true,
+    "tools": [
+      "contacts-search",
+      "contact-get",
+      "contact-create",
+      "contact-update",
+      "contact-delete",
+      "ui-contacts-list",
+      "ui-contact-get",
+      "ui-contact-create",
+      "ui-contact-update",
+      "ui-contact-delete",
+      "contacts-export"
+    ],
+    "toolDefinitions": [
+      {
+        "name": "contacts-search",
+        "description": "Find contacts by words in the name, organisation, phone number, email address, address or notes. Every word must match; accents and case do not matter, and a phone number matches however it is spaced. Gives a short card for each match: use contact-get for the full contact.",
+        "kind": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Words to look for in a name, organisation, phone number, email address, address or notes. Every word must match. Empty lists everyone.",
+              "maxLength": 200
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "contact-get",
+        "description": "Read one contact in full: organisation, all phones and emails with their labels, birthday, address and notes.",
+        "kind": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "ID of the contact, as returned by contacts-search.",
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "contact-create",
+        "description": "Add a contact to the address book at once. Needs a name. Give only what the person said; do not invent a phone number, an email or a birthday.",
+        "kind": "action",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "Full name as the person said it, for example Marco Rossi.",
+              "maxLength": 200
+            },
+            "organisation": {
+              "type": "string",
+              "description": "Company or group, free text.",
+              "maxLength": 200
+            },
+            "phones": {
+              "type": "array",
+              "description": "All phone numbers of the contact, each with an optional label. On an update the list replaces the old one, so send every number to keep.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "description": "Free label such as mobile, home or work.",
+                    "maxLength": 40
+                  },
+                  "value": {
+                    "type": "string",
+                    "description": "Phone number as written, for example +39 02 5550123.",
+                    "maxLength": 254
+                  }
+                },
+                "required": [
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 10
+            },
+            "emails": {
+              "type": "array",
+              "description": "All email addresses of the contact, each with an optional label. On an update the list replaces the old one, so send every address to keep.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "description": "Free label such as mobile, home or work.",
+                    "maxLength": 40
+                  },
+                  "value": {
+                    "type": "string",
+                    "description": "Email address.",
+                    "maxLength": 254
+                  }
+                },
+                "required": [
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 10
+            },
+            "birthday": {
+              "type": "string",
+              "description": "YYYY-MM-DD, or --MM-DD when the year is not known. An empty string takes it away.",
+              "maxLength": 10
+            },
+            "address": {
+              "type": "string",
+              "description": "Postal address as free text. An empty string takes it away.",
+              "maxLength": 500
+            },
+            "notes": {
+              "type": "string",
+              "description": "Free text notes.",
+              "maxLength": 4000
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "contact-update",
+        "description": "Change a contact at once. Give the id and only the fields that change. A phones or emails list replaces the whole list, so send the numbers or addresses to keep as well as the new one.",
+        "kind": "action",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "ID of the contact, as returned by contacts-search.",
+              "maxLength": 64
+            },
+            "name": {
+              "type": "string",
+              "description": "Full name as the person said it, for example Marco Rossi.",
+              "maxLength": 200
+            },
+            "organisation": {
+              "type": "string",
+              "description": "Company or group, free text.",
+              "maxLength": 200
+            },
+            "phones": {
+              "type": "array",
+              "description": "All phone numbers of the contact, each with an optional label. On an update the list replaces the old one, so send every number to keep.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "description": "Free label such as mobile, home or work.",
+                    "maxLength": 40
+                  },
+                  "value": {
+                    "type": "string",
+                    "description": "Phone number as written, for example +39 02 5550123.",
+                    "maxLength": 254
+                  }
+                },
+                "required": [
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 10
+            },
+            "emails": {
+              "type": "array",
+              "description": "All email addresses of the contact, each with an optional label. On an update the list replaces the old one, so send every address to keep.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "description": "Free label such as mobile, home or work.",
+                    "maxLength": 40
+                  },
+                  "value": {
+                    "type": "string",
+                    "description": "Email address.",
+                    "maxLength": 254
+                  }
+                },
+                "required": [
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 10
+            },
+            "birthday": {
+              "type": "string",
+              "description": "YYYY-MM-DD, or --MM-DD when the year is not known. An empty string takes it away.",
+              "maxLength": 10
+            },
+            "address": {
+              "type": "string",
+              "description": "Postal address as free text. An empty string takes it away.",
+              "maxLength": 500
+            },
+            "notes": {
+              "type": "string",
+              "description": "Free text notes.",
+              "maxLength": 4000
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "contact-delete",
+        "description": "Delete a contact for good, at once. Look the contact up first and only delete what the person named.",
+        "kind": "action",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "ID of the contact, as returned by contacts-search.",
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "name": "ui-contacts-list",
+        "description": "List contacts for the add-on page; no model calls it.",
+        "kind": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Words to look for in a name, organisation, phone number, email address, address or notes. Every word must match. Empty lists everyone.",
+              "maxLength": 200
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2000
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        },
+        "uiOnly": true
+      },
+      {
+        "name": "ui-contact-get",
+        "description": "Read one contact for the add-on page; no model calls it.",
+        "kind": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "ID of the contact, as returned by contacts-search.",
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "uiOnly": true
+      },
+      {
+        "name": "ui-contact-create",
+        "description": "Add a contact. For the add-on page; no model calls it.",
+        "kind": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "Full name as the person said it, for example Marco Rossi.",
+              "maxLength": 200
+            },
+            "organisation": {
+              "type": "string",
+              "description": "Company or group, free text.",
+              "maxLength": 200
+            },
+            "phones": {
+              "type": "array",
+              "description": "All phone numbers of the contact, each with an optional label. On an update the list replaces the old one, so send every number to keep.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "description": "Free label such as mobile, home or work.",
+                    "maxLength": 40
+                  },
+                  "value": {
+                    "type": "string",
+                    "description": "Phone number as written, for example +39 02 5550123.",
+                    "maxLength": 254
+                  }
+                },
+                "required": [
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 10
+            },
+            "emails": {
+              "type": "array",
+              "description": "All email addresses of the contact, each with an optional label. On an update the list replaces the old one, so send every address to keep.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "description": "Free label such as mobile, home or work.",
+                    "maxLength": 40
+                  },
+                  "value": {
+                    "type": "string",
+                    "description": "Email address.",
+                    "maxLength": 254
+                  }
+                },
+                "required": [
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 10
+            },
+            "birthday": {
+              "type": "string",
+              "description": "YYYY-MM-DD, or --MM-DD when the year is not known. An empty string takes it away.",
+              "maxLength": 10
+            },
+            "address": {
+              "type": "string",
+              "description": "Postal address as free text. An empty string takes it away.",
+              "maxLength": 500
+            },
+            "notes": {
+              "type": "string",
+              "description": "Free text notes.",
+              "maxLength": 4000
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        "uiOnly": true
+      },
+      {
+        "name": "ui-contact-update",
+        "description": "Change a contact. For the add-on page; no model calls it.",
+        "kind": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "ID of the contact, as returned by contacts-search.",
+              "maxLength": 64
+            },
+            "name": {
+              "type": "string",
+              "description": "Full name as the person said it, for example Marco Rossi.",
+              "maxLength": 200
+            },
+            "organisation": {
+              "type": "string",
+              "description": "Company or group, free text.",
+              "maxLength": 200
+            },
+            "phones": {
+              "type": "array",
+              "description": "All phone numbers of the contact, each with an optional label. On an update the list replaces the old one, so send every number to keep.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "description": "Free label such as mobile, home or work.",
+                    "maxLength": 40
+                  },
+                  "value": {
+                    "type": "string",
+                    "description": "Phone number as written, for example +39 02 5550123.",
+                    "maxLength": 254
+                  }
+                },
+                "required": [
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 10
+            },
+            "emails": {
+              "type": "array",
+              "description": "All email addresses of the contact, each with an optional label. On an update the list replaces the old one, so send every address to keep.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string",
+                    "description": "Free label such as mobile, home or work.",
+                    "maxLength": 40
+                  },
+                  "value": {
+                    "type": "string",
+                    "description": "Email address.",
+                    "maxLength": 254
+                  }
+                },
+                "required": [
+                  "value"
+                ],
+                "additionalProperties": false
+              },
+              "maxItems": 10
+            },
+            "birthday": {
+              "type": "string",
+              "description": "YYYY-MM-DD, or --MM-DD when the year is not known. An empty string takes it away.",
+              "maxLength": 10
+            },
+            "address": {
+              "type": "string",
+              "description": "Postal address as free text. An empty string takes it away.",
+              "maxLength": 500
+            },
+            "notes": {
+              "type": "string",
+              "description": "Free text notes.",
+              "maxLength": 4000
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "uiOnly": true
+      },
+      {
+        "name": "ui-contact-delete",
+        "description": "Delete a contact. For the add-on page; no model calls it.",
+        "kind": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "description": "ID of the contact, as returned by contacts-search.",
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "uiOnly": true
+      },
+      {
+        "name": "contacts-export",
+        "description": "Export the whole address book as one vCard file. For the add-on page; no model calls it.",
+        "kind": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": false
+        },
+        "uiOnly": true
+      }
+    ],
+    "skillDefinitions": [
+      {
+        "name": "contacts"
+      }
+    ],
+    "ui": {
+      "entry": "ui/contacts.js",
+      "css": [
+        "ui/contacts.css"
+      ],
+      "sdk": {
+        "min": 2,
+        "max": 2
+      },
+      "pages": [
+        "contacts"
+      ],
+      "mainPage": "contacts",
+      "icon": "ui/icon.png",
+      "glyph": "ui/glyph.png",
+      "title": {
+        "en": "Contacts",
+        "it": "Contatti",
+        "de": "Kontakte",
+        "es": "Contactos",
+        "fr": "Contacts",
+        "pt-BR": "Contatos",
+        "zh-CN": "通讯录",
+        "ko": "연락처",
+        "id": "Kontak"
+      },
+      "description": {
+        "en": "Your agents look up and keep your address book: Marco's number, Anna's email, a birthday. It lives inside LocalAI, with no account to connect.",
+        "it": "I tuoi agenti cercano e tengono la tua rubrica: il numero di Marco, l'email di Anna, un compleanno. Vive dentro LocalAI, senza nessun account da collegare.",
+        "de": "Ihre Agenten suchen und führen Ihr Adressbuch: Marcos Nummer, Annas E-Mail, ein Geburtstag. Es lebt in LocalAI, ohne Konto, das verbunden werden muss.",
+        "es": "Tus agentes buscan y llevan tu agenda de contactos: el número de Marco, el correo de Anna, un cumpleaños. Vive dentro de LocalAI, sin ninguna cuenta que conectar.",
+        "fr": "Vos agents cherchent et tiennent votre carnet d'adresses : le numéro de Marco, l'e-mail d'Anna, un anniversaire. Il vit dans LocalAI, sans compte à connecter.",
+        "pt-BR": "Seus agentes procuram e mantêm sua lista de contatos: o número do Marco, o e-mail da Anna, um aniversário. Ela vive dentro do LocalAI, sem nenhuma conta para conectar.",
+        "zh-CN": "你的智能体可以查找并维护你的通讯录：Marco 的电话、Anna 的邮箱、某人的生日。通讯录保存在 LocalAI 内部，无需连接任何账户。",
+        "ko": "에이전트가 주소록을 찾아보고 관리합니다. Marco의 전화번호, Anna의 이메일, 생일까지. 주소록은 LocalAI 안에 저장되며 연결할 계정이 필요 없습니다.",
+        "id": "Agen Anda mencari dan mengelola buku alamat Anda: nomor Marco, email Anna, hari ulang tahun. Buku alamat ini tersimpan di dalam LocalAI, tanpa akun yang perlu dihubungkan."
+      }
+    },
+    "events": [
+      {
+        "type": "contacts.contact.created",
+        "lifecycle": "created",
+        "key": "contact.id",
+        "title": "contact.name",
+        "label": {
+          "en": "A contact is added",
+          "it": "Si aggiunge un contatto",
+          "de": "Ein Kontakt wird hinzugefügt",
+          "es": "Se añade un contacto",
+          "fr": "Un contact est ajouté",
+          "pt-BR": "Um contato é adicionado",
+          "zh-CN": "添加了联系人",
+          "ko": "연락처가 추가됨",
+          "id": "Kontak ditambahkan"
+        },
+        "icon": "user",
+        "fieldsVersion": 1,
+        "fields": [
+          {
+            "path": "contact.id",
+            "type": "text",
+            "label": {
+              "en": "Contact",
+              "it": "Contatto",
+              "de": "Kontakt",
+              "es": "Contacto",
+              "fr": "Contact",
+              "pt-BR": "Contato",
+              "zh-CN": "联系人",
+              "ko": "연락처",
+              "id": "Kontak"
+            },
+            "description": {
+              "en": "The ID of the contact in the book.",
+              "it": "L'ID del contatto nella rubrica.",
+              "de": "Die ID des Kontakts im Adressbuch.",
+              "es": "El ID del contacto en la agenda.",
+              "fr": "L'ID du contact dans le carnet.",
+              "pt-BR": "O ID do contato na agenda.",
+              "zh-CN": "通讯录中联系人的 ID。",
+              "ko": "주소록에 있는 연락처의 ID입니다.",
+              "id": "ID kontak di buku kontak."
+            },
+            "example": "c1"
+          },
+          {
+            "path": "contact.name",
+            "type": "text",
+            "label": {
+              "en": "Name",
+              "it": "Nome",
+              "de": "Name",
+              "es": "Nombre",
+              "fr": "Nom",
+              "pt-BR": "Nome",
+              "zh-CN": "姓名",
+              "ko": "이름",
+              "id": "Nama"
+            },
+            "description": {
+              "en": "The name of the person or organisation.",
+              "it": "Il nome della persona o dell'organizzazione.",
+              "de": "Der Name der Person oder Organisation.",
+              "es": "El nombre de la persona u organización.",
+              "fr": "Le nom de la personne ou de l'organisation.",
+              "pt-BR": "O nome da pessoa ou organização.",
+              "zh-CN": "个人或组织的名称。",
+              "ko": "사람 또는 조직의 이름입니다.",
+              "id": "Nama orang atau organisasi."
+            },
+            "example": "Sam Rossi"
+          },
+          {
+            "path": "contact.organisation",
+            "type": "text",
+            "label": {
+              "en": "Organisation",
+              "it": "Organizzazione",
+              "de": "Organisation",
+              "es": "Organización",
+              "fr": "Organisation",
+              "pt-BR": "Organização",
+              "zh-CN": "组织",
+              "ko": "조직",
+              "id": "Organisasi"
+            },
+            "description": {
+              "en": "Where the person works.",
+              "it": "Dove lavora la persona.",
+              "de": "Wo die Person arbeitet.",
+              "es": "Dónde trabaja la persona.",
+              "fr": "Où la personne travaille.",
+              "pt-BR": "Onde a pessoa trabalha.",
+              "zh-CN": "此人工作的地方。",
+              "ko": "그 사람이 일하는 곳입니다.",
+              "id": "Tempat orang itu bekerja."
+            },
+            "example": "Acme"
+          },
+          {
+            "path": "contact.emails",
+            "type": "list",
+            "label": {
+              "en": "Emails",
+              "it": "Email",
+              "de": "E-Mails",
+              "es": "Correos",
+              "fr": "E-mails",
+              "pt-BR": "E-mails",
+              "zh-CN": "电子邮件",
+              "ko": "이메일",
+              "id": "Email"
+            },
+            "description": {
+              "en": "The mail addresses of the contact.",
+              "it": "Gli indirizzi email del contatto.",
+              "de": "Die E-Mail-Adressen des Kontakts.",
+              "es": "Las direcciones de correo del contacto.",
+              "fr": "Les adresses e-mail du contact.",
+              "pt-BR": "Os endereços de e-mail do contato.",
+              "zh-CN": "联系人的电子邮件地址。",
+              "ko": "연락처의 이메일 주소입니다.",
+              "id": "Alamat email kontak."
+            },
+            "items": "record",
+            "fields": [
+              {
+                "path": "label",
+                "type": "text",
+                "label": {
+                  "en": "Label",
+                  "it": "Etichetta",
+                  "de": "Bezeichnung",
+                  "es": "Etiqueta",
+                  "fr": "Libellé",
+                  "pt-BR": "Rótulo",
+                  "zh-CN": "标签",
+                  "ko": "라벨",
+                  "id": "Label"
+                },
+                "description": {
+                  "en": "What the entry is, such as work.",
+                  "it": "Che cosa è la voce, come lavoro.",
+                  "de": "Was der Eintrag ist, etwa Arbeit.",
+                  "es": "Qué es la entrada, como trabajo.",
+                  "fr": "Ce qu'est l'entrée, par exemple travail.",
+                  "pt-BR": "O que é a entrada, como trabalho.",
+                  "zh-CN": "条目的类型，例如工作。",
+                  "ko": "항목의 종류입니다(예: 직장).",
+                  "id": "Jenis entri, misalnya kantor."
+                },
+                "example": "work"
+              },
+              {
+                "path": "value",
+                "type": "text",
+                "label": {
+                  "en": "Value",
+                  "it": "Valore",
+                  "de": "Wert",
+                  "es": "Valor",
+                  "fr": "Valeur",
+                  "pt-BR": "Valor",
+                  "zh-CN": "值",
+                  "ko": "값",
+                  "id": "Nilai"
+                },
+                "description": {
+                  "en": "The number or the address.",
+                  "it": "Il numero o l'indirizzo.",
+                  "de": "Die Nummer oder die Adresse.",
+                  "es": "El número o la dirección.",
+                  "fr": "Le numéro ou l'adresse.",
+                  "pt-BR": "O número ou o endereço.",
+                  "zh-CN": "号码或地址。",
+                  "ko": "번호 또는 주소입니다.",
+                  "id": "Nomor atau alamat."
+                },
+                "example": "sam@example.com"
+              }
+            ],
+            "example": [
+              {
+                "label": "work",
+                "value": "sam@example.com"
+              }
+            ]
+          },
+          {
+            "path": "contact.phones",
+            "type": "list",
+            "label": {
+              "en": "Phones",
+              "it": "Telefoni",
+              "de": "Telefonnummern",
+              "es": "Teléfonos",
+              "fr": "Téléphones",
+              "pt-BR": "Telefones",
+              "zh-CN": "电话",
+              "ko": "전화번호",
+              "id": "Telepon"
+            },
+            "description": {
+              "en": "The phone numbers of the contact.",
+              "it": "I numeri di telefono del contatto.",
+              "de": "Die Telefonnummern des Kontakts.",
+              "es": "Los teléfonos del contacto.",
+              "fr": "Les numéros de téléphone du contact.",
+              "pt-BR": "Os telefones do contato.",
+              "zh-CN": "联系人的电话号码。",
+              "ko": "연락처의 전화번호입니다.",
+              "id": "Nomor telepon kontak."
+            },
+            "items": "record",
+            "fields": [
+              {
+                "path": "label",
+                "type": "text",
+                "label": {
+                  "en": "Label",
+                  "it": "Etichetta",
+                  "de": "Bezeichnung",
+                  "es": "Etiqueta",
+                  "fr": "Libellé",
+                  "pt-BR": "Rótulo",
+                  "zh-CN": "标签",
+                  "ko": "라벨",
+                  "id": "Label"
+                },
+                "description": {
+                  "en": "What the entry is, such as work.",
+                  "it": "Che cosa è la voce, come lavoro.",
+                  "de": "Was der Eintrag ist, etwa Arbeit.",
+                  "es": "Qué es la entrada, como trabajo.",
+                  "fr": "Ce qu'est l'entrée, par exemple travail.",
+                  "pt-BR": "O que é a entrada, como trabalho.",
+                  "zh-CN": "条目的类型，例如工作。",
+                  "ko": "항목의 종류입니다(예: 직장).",
+                  "id": "Jenis entri, misalnya kantor."
+                },
+                "example": "work"
+              },
+              {
+                "path": "value",
+                "type": "text",
+                "label": {
+                  "en": "Value",
+                  "it": "Valore",
+                  "de": "Wert",
+                  "es": "Valor",
+                  "fr": "Valeur",
+                  "pt-BR": "Valor",
+                  "zh-CN": "值",
+                  "ko": "값",
+                  "id": "Nilai"
+                },
+                "description": {
+                  "en": "The number or the address.",
+                  "it": "Il numero o l'indirizzo.",
+                  "de": "Die Nummer oder die Adresse.",
+                  "es": "El número o la dirección.",
+                  "fr": "Le numéro ou l'adresse.",
+                  "pt-BR": "O número ou o endereço.",
+                  "zh-CN": "号码或地址。",
+                  "ko": "번호 또는 주소입니다.",
+                  "id": "Nomor atau alamat."
+                },
+                "example": "sam@example.com"
+              }
+            ],
+            "example": [
+              {
+                "label": "mobile",
+                "value": "+39 333 0000000"
+              }
+            ]
+          },
+          {
+            "path": "contact.birthday",
+            "type": "text",
+            "label": {
+              "en": "Birthday",
+              "it": "Compleanno",
+              "de": "Geburtstag",
+              "es": "Cumpleaños",
+              "fr": "Anniversaire",
+              "pt-BR": "Aniversário",
+              "zh-CN": "生日",
+              "ko": "생일",
+              "id": "Ulang tahun"
+            },
+            "description": {
+              "en": "A date, or --MM-DD when the year is not known.",
+              "it": "Una data, o --MM-GG quando l'anno non è noto.",
+              "de": "Ein Datum, oder --MM-TT, wenn das Jahr unbekannt ist.",
+              "es": "Una fecha, o --MM-DD si no se sabe el año.",
+              "fr": "Une date, ou --MM-JJ quand l'année n'est pas connue.",
+              "pt-BR": "Uma data, ou --MM-DD quando o ano não é conhecido.",
+              "zh-CN": "日期；年份未知时为 --MM-DD。",
+              "ko": "날짜입니다. 연도를 모르면 --MM-DD입니다.",
+              "id": "Tanggal, atau --MM-DD jika tahunnya tidak diketahui."
+            },
+            "example": "1990-04-12"
+          },
+          {
+            "path": "contact.address",
+            "type": "text",
+            "label": {
+              "en": "Address",
+              "it": "Indirizzo",
+              "de": "Adresse",
+              "es": "Dirección",
+              "fr": "Adresse",
+              "pt-BR": "Endereço",
+              "zh-CN": "地址",
+              "ko": "주소",
+              "id": "Alamat"
+            },
+            "description": {
+              "en": "The postal address.",
+              "it": "L'indirizzo postale.",
+              "de": "Die Postanschrift.",
+              "es": "La dirección postal.",
+              "fr": "L'adresse postale.",
+              "pt-BR": "O endereço postal.",
+              "zh-CN": "邮寄地址。",
+              "ko": "우편 주소입니다.",
+              "id": "Alamat pos."
+            },
+            "example": "Via Roma 1, Milano"
+          },
+          {
+            "path": "contact.notes",
+            "type": "text",
+            "label": {
+              "en": "Notes",
+              "it": "Note",
+              "de": "Notizen",
+              "es": "Notas",
+              "fr": "Notes",
+              "pt-BR": "Notas",
+              "zh-CN": "备注",
+              "ko": "메모",
+              "id": "Catatan"
+            },
+            "description": {
+              "en": "The notes of the contact.",
+              "it": "Le note del contatto.",
+              "de": "Die Notizen des Kontakts.",
+              "es": "Las notas del contacto.",
+              "fr": "Les notes du contact.",
+              "pt-BR": "As notas do contato.",
+              "zh-CN": "联系人的备注。",
+              "ko": "연락처의 메모입니다.",
+              "id": "Catatan kontak."
+            },
+            "example": "Met at the conference"
+          }
+        ]
+      },
+      {
+        "type": "contacts.contact.updated",
+        "lifecycle": "updated",
+        "key": "contact.id",
+        "title": "contact.name",
+        "label": {
+          "en": "A contact changes",
+          "it": "Un contatto cambia",
+          "de": "Ein Kontakt ändert sich",
+          "es": "Un contacto cambia",
+          "fr": "Un contact change",
+          "pt-BR": "Um contato muda",
+          "zh-CN": "联系人有变化",
+          "ko": "연락처가 변경됨",
+          "id": "Kontak berubah"
+        },
+        "icon": "user",
+        "fieldsVersion": 1,
+        "fields": [
+          {
+            "path": "contact.id",
+            "type": "text",
+            "label": {
+              "en": "Contact",
+              "it": "Contatto",
+              "de": "Kontakt",
+              "es": "Contacto",
+              "fr": "Contact",
+              "pt-BR": "Contato",
+              "zh-CN": "联系人",
+              "ko": "연락처",
+              "id": "Kontak"
+            },
+            "description": {
+              "en": "The ID of the contact in the book.",
+              "it": "L'ID del contatto nella rubrica.",
+              "de": "Die ID des Kontakts im Adressbuch.",
+              "es": "El ID del contacto en la agenda.",
+              "fr": "L'ID du contact dans le carnet.",
+              "pt-BR": "O ID do contato na agenda.",
+              "zh-CN": "通讯录中联系人的 ID。",
+              "ko": "주소록에 있는 연락처의 ID입니다.",
+              "id": "ID kontak di buku kontak."
+            },
+            "example": "c1"
+          },
+          {
+            "path": "contact.name",
+            "type": "text",
+            "label": {
+              "en": "Name",
+              "it": "Nome",
+              "de": "Name",
+              "es": "Nombre",
+              "fr": "Nom",
+              "pt-BR": "Nome",
+              "zh-CN": "姓名",
+              "ko": "이름",
+              "id": "Nama"
+            },
+            "description": {
+              "en": "The name of the person or organisation.",
+              "it": "Il nome della persona o dell'organizzazione.",
+              "de": "Der Name der Person oder Organisation.",
+              "es": "El nombre de la persona u organización.",
+              "fr": "Le nom de la personne ou de l'organisation.",
+              "pt-BR": "O nome da pessoa ou organização.",
+              "zh-CN": "个人或组织的名称。",
+              "ko": "사람 또는 조직의 이름입니다.",
+              "id": "Nama orang atau organisasi."
+            },
+            "example": "Sam Rossi"
+          },
+          {
+            "path": "contact.organisation",
+            "type": "text",
+            "label": {
+              "en": "Organisation",
+              "it": "Organizzazione",
+              "de": "Organisation",
+              "es": "Organización",
+              "fr": "Organisation",
+              "pt-BR": "Organização",
+              "zh-CN": "组织",
+              "ko": "조직",
+              "id": "Organisasi"
+            },
+            "description": {
+              "en": "Where the person works.",
+              "it": "Dove lavora la persona.",
+              "de": "Wo die Person arbeitet.",
+              "es": "Dónde trabaja la persona.",
+              "fr": "Où la personne travaille.",
+              "pt-BR": "Onde a pessoa trabalha.",
+              "zh-CN": "此人工作的地方。",
+              "ko": "그 사람이 일하는 곳입니다.",
+              "id": "Tempat orang itu bekerja."
+            },
+            "example": "Acme"
+          },
+          {
+            "path": "contact.emails",
+            "type": "list",
+            "label": {
+              "en": "Emails",
+              "it": "Email",
+              "de": "E-Mails",
+              "es": "Correos",
+              "fr": "E-mails",
+              "pt-BR": "E-mails",
+              "zh-CN": "电子邮件",
+              "ko": "이메일",
+              "id": "Email"
+            },
+            "description": {
+              "en": "The mail addresses of the contact.",
+              "it": "Gli indirizzi email del contatto.",
+              "de": "Die E-Mail-Adressen des Kontakts.",
+              "es": "Las direcciones de correo del contacto.",
+              "fr": "Les adresses e-mail du contact.",
+              "pt-BR": "Os endereços de e-mail do contato.",
+              "zh-CN": "联系人的电子邮件地址。",
+              "ko": "연락처의 이메일 주소입니다.",
+              "id": "Alamat email kontak."
+            },
+            "items": "record",
+            "fields": [
+              {
+                "path": "label",
+                "type": "text",
+                "label": {
+                  "en": "Label",
+                  "it": "Etichetta",
+                  "de": "Bezeichnung",
+                  "es": "Etiqueta",
+                  "fr": "Libellé",
+                  "pt-BR": "Rótulo",
+                  "zh-CN": "标签",
+                  "ko": "라벨",
+                  "id": "Label"
+                },
+                "description": {
+                  "en": "What the entry is, such as work.",
+                  "it": "Che cosa è la voce, come lavoro.",
+                  "de": "Was der Eintrag ist, etwa Arbeit.",
+                  "es": "Qué es la entrada, como trabajo.",
+                  "fr": "Ce qu'est l'entrée, par exemple travail.",
+                  "pt-BR": "O que é a entrada, como trabalho.",
+                  "zh-CN": "条目的类型，例如工作。",
+                  "ko": "항목의 종류입니다(예: 직장).",
+                  "id": "Jenis entri, misalnya kantor."
+                },
+                "example": "work"
+              },
+              {
+                "path": "value",
+                "type": "text",
+                "label": {
+                  "en": "Value",
+                  "it": "Valore",
+                  "de": "Wert",
+                  "es": "Valor",
+                  "fr": "Valeur",
+                  "pt-BR": "Valor",
+                  "zh-CN": "值",
+                  "ko": "값",
+                  "id": "Nilai"
+                },
+                "description": {
+                  "en": "The number or the address.",
+                  "it": "Il numero o l'indirizzo.",
+                  "de": "Die Nummer oder die Adresse.",
+                  "es": "El número o la dirección.",
+                  "fr": "Le numéro ou l'adresse.",
+                  "pt-BR": "O número ou o endereço.",
+                  "zh-CN": "号码或地址。",
+                  "ko": "번호 또는 주소입니다.",
+                  "id": "Nomor atau alamat."
+                },
+                "example": "sam@example.com"
+              }
+            ],
+            "example": [
+              {
+                "label": "work",
+                "value": "sam@example.com"
+              }
+            ]
+          },
+          {
+            "path": "contact.phones",
+            "type": "list",
+            "label": {
+              "en": "Phones",
+              "it": "Telefoni",
+              "de": "Telefonnummern",
+              "es": "Teléfonos",
+              "fr": "Téléphones",
+              "pt-BR": "Telefones",
+              "zh-CN": "电话",
+              "ko": "전화번호",
+              "id": "Telepon"
+            },
+            "description": {
+              "en": "The phone numbers of the contact.",
+              "it": "I numeri di telefono del contatto.",
+              "de": "Die Telefonnummern des Kontakts.",
+              "es": "Los teléfonos del contacto.",
+              "fr": "Les numéros de téléphone du contact.",
+              "pt-BR": "Os telefones do contato.",
+              "zh-CN": "联系人的电话号码。",
+              "ko": "연락처의 전화번호입니다.",
+              "id": "Nomor telepon kontak."
+            },
+            "items": "record",
+            "fields": [
+              {
+                "path": "label",
+                "type": "text",
+                "label": {
+                  "en": "Label",
+                  "it": "Etichetta",
+                  "de": "Bezeichnung",
+                  "es": "Etiqueta",
+                  "fr": "Libellé",
+                  "pt-BR": "Rótulo",
+                  "zh-CN": "标签",
+                  "ko": "라벨",
+                  "id": "Label"
+                },
+                "description": {
+                  "en": "What the entry is, such as work.",
+                  "it": "Che cosa è la voce, come lavoro.",
+                  "de": "Was der Eintrag ist, etwa Arbeit.",
+                  "es": "Qué es la entrada, como trabajo.",
+                  "fr": "Ce qu'est l'entrée, par exemple travail.",
+                  "pt-BR": "O que é a entrada, como trabalho.",
+                  "zh-CN": "条目的类型，例如工作。",
+                  "ko": "항목의 종류입니다(예: 직장).",
+                  "id": "Jenis entri, misalnya kantor."
+                },
+                "example": "work"
+              },
+              {
+                "path": "value",
+                "type": "text",
+                "label": {
+                  "en": "Value",
+                  "it": "Valore",
+                  "de": "Wert",
+                  "es": "Valor",
+                  "fr": "Valeur",
+                  "pt-BR": "Valor",
+                  "zh-CN": "值",
+                  "ko": "값",
+                  "id": "Nilai"
+                },
+                "description": {
+                  "en": "The number or the address.",
+                  "it": "Il numero o l'indirizzo.",
+                  "de": "Die Nummer oder die Adresse.",
+                  "es": "El número o la dirección.",
+                  "fr": "Le numéro ou l'adresse.",
+                  "pt-BR": "O número ou o endereço.",
+                  "zh-CN": "号码或地址。",
+                  "ko": "번호 또는 주소입니다.",
+                  "id": "Nomor atau alamat."
+                },
+                "example": "sam@example.com"
+              }
+            ],
+            "example": [
+              {
+                "label": "mobile",
+                "value": "+39 333 0000000"
+              }
+            ]
+          },
+          {
+            "path": "contact.birthday",
+            "type": "text",
+            "label": {
+              "en": "Birthday",
+              "it": "Compleanno",
+              "de": "Geburtstag",
+              "es": "Cumpleaños",
+              "fr": "Anniversaire",
+              "pt-BR": "Aniversário",
+              "zh-CN": "生日",
+              "ko": "생일",
+              "id": "Ulang tahun"
+            },
+            "description": {
+              "en": "A date, or --MM-DD when the year is not known.",
+              "it": "Una data, o --MM-GG quando l'anno non è noto.",
+              "de": "Ein Datum, oder --MM-TT, wenn das Jahr unbekannt ist.",
+              "es": "Una fecha, o --MM-DD si no se sabe el año.",
+              "fr": "Une date, ou --MM-JJ quand l'année n'est pas connue.",
+              "pt-BR": "Uma data, ou --MM-DD quando o ano não é conhecido.",
+              "zh-CN": "日期；年份未知时为 --MM-DD。",
+              "ko": "날짜입니다. 연도를 모르면 --MM-DD입니다.",
+              "id": "Tanggal, atau --MM-DD jika tahunnya tidak diketahui."
+            },
+            "example": "1990-04-12"
+          },
+          {
+            "path": "contact.address",
+            "type": "text",
+            "label": {
+              "en": "Address",
+              "it": "Indirizzo",
+              "de": "Adresse",
+              "es": "Dirección",
+              "fr": "Adresse",
+              "pt-BR": "Endereço",
+              "zh-CN": "地址",
+              "ko": "주소",
+              "id": "Alamat"
+            },
+            "description": {
+              "en": "The postal address.",
+              "it": "L'indirizzo postale.",
+              "de": "Die Postanschrift.",
+              "es": "La dirección postal.",
+              "fr": "L'adresse postale.",
+              "pt-BR": "O endereço postal.",
+              "zh-CN": "邮寄地址。",
+              "ko": "우편 주소입니다.",
+              "id": "Alamat pos."
+            },
+            "example": "Via Roma 1, Milano"
+          },
+          {
+            "path": "contact.notes",
+            "type": "text",
+            "label": {
+              "en": "Notes",
+              "it": "Note",
+              "de": "Notizen",
+              "es": "Notas",
+              "fr": "Notes",
+              "pt-BR": "Notas",
+              "zh-CN": "备注",
+              "ko": "메모",
+              "id": "Catatan"
+            },
+            "description": {
+              "en": "The notes of the contact.",
+              "it": "Le note del contatto.",
+              "de": "Die Notizen des Kontakts.",
+              "es": "Las notas del contacto.",
+              "fr": "Les notes du contact.",
+              "pt-BR": "As notas do contato.",
+              "zh-CN": "联系人的备注。",
+              "ko": "연락처의 메모입니다.",
+              "id": "Catatan kontak."
+            },
+            "example": "Met at the conference"
+          }
+        ]
+      },
+      {
+        "type": "contacts.contact.deleted",
+        "lifecycle": "deleted",
+        "key": "contact.id",
+        "title": "contact.name",
+        "label": {
+          "en": "A contact is deleted",
+          "it": "Si elimina un contatto",
+          "de": "Ein Kontakt wird gelöscht",
+          "es": "Se elimina un contacto",
+          "fr": "Un contact est supprimé",
+          "pt-BR": "Um contato é excluído",
+          "zh-CN": "删除了联系人",
+          "ko": "연락처가 삭제됨",
+          "id": "Kontak dihapus"
+        },
+        "icon": "user",
+        "fieldsVersion": 1,
+        "fields": [
+          {
+            "path": "contact.id",
+            "type": "text",
+            "label": {
+              "en": "Contact",
+              "it": "Contatto",
+              "de": "Kontakt",
+              "es": "Contacto",
+              "fr": "Contact",
+              "pt-BR": "Contato",
+              "zh-CN": "联系人",
+              "ko": "연락처",
+              "id": "Kontak"
+            },
+            "description": {
+              "en": "The ID of the contact in the book.",
+              "it": "L'ID del contatto nella rubrica.",
+              "de": "Die ID des Kontakts im Adressbuch.",
+              "es": "El ID del contacto en la agenda.",
+              "fr": "L'ID du contact dans le carnet.",
+              "pt-BR": "O ID do contato na agenda.",
+              "zh-CN": "通讯录中联系人的 ID。",
+              "ko": "주소록에 있는 연락처의 ID입니다.",
+              "id": "ID kontak di buku kontak."
+            },
+            "example": "c1"
+          },
+          {
+            "path": "contact.name",
+            "type": "text",
+            "label": {
+              "en": "Name",
+              "it": "Nome",
+              "de": "Name",
+              "es": "Nombre",
+              "fr": "Nom",
+              "pt-BR": "Nome",
+              "zh-CN": "姓名",
+              "ko": "이름",
+              "id": "Nama"
+            },
+            "description": {
+              "en": "The name of the person or organisation.",
+              "it": "Il nome della persona o dell'organizzazione.",
+              "de": "Der Name der Person oder Organisation.",
+              "es": "El nombre de la persona u organización.",
+              "fr": "Le nom de la personne ou de l'organisation.",
+              "pt-BR": "O nome da pessoa ou organização.",
+              "zh-CN": "个人或组织的名称。",
+              "ko": "사람 또는 조직의 이름입니다.",
+              "id": "Nama orang atau organisasi."
+            },
+            "example": "Sam Rossi"
+          },
+          {
+            "path": "contact.organisation",
+            "type": "text",
+            "label": {
+              "en": "Organisation",
+              "it": "Organizzazione",
+              "de": "Organisation",
+              "es": "Organización",
+              "fr": "Organisation",
+              "pt-BR": "Organização",
+              "zh-CN": "组织",
+              "ko": "조직",
+              "id": "Organisasi"
+            },
+            "description": {
+              "en": "Where the person works.",
+              "it": "Dove lavora la persona.",
+              "de": "Wo die Person arbeitet.",
+              "es": "Dónde trabaja la persona.",
+              "fr": "Où la personne travaille.",
+              "pt-BR": "Onde a pessoa trabalha.",
+              "zh-CN": "此人工作的地方。",
+              "ko": "그 사람이 일하는 곳입니다.",
+              "id": "Tempat orang itu bekerja."
+            },
+            "example": "Acme"
+          },
+          {
+            "path": "contact.emails",
+            "type": "list",
+            "label": {
+              "en": "Emails",
+              "it": "Email",
+              "de": "E-Mails",
+              "es": "Correos",
+              "fr": "E-mails",
+              "pt-BR": "E-mails",
+              "zh-CN": "电子邮件",
+              "ko": "이메일",
+              "id": "Email"
+            },
+            "description": {
+              "en": "The mail addresses of the contact.",
+              "it": "Gli indirizzi email del contatto.",
+              "de": "Die E-Mail-Adressen des Kontakts.",
+              "es": "Las direcciones de correo del contacto.",
+              "fr": "Les adresses e-mail du contact.",
+              "pt-BR": "Os endereços de e-mail do contato.",
+              "zh-CN": "联系人的电子邮件地址。",
+              "ko": "연락처의 이메일 주소입니다.",
+              "id": "Alamat email kontak."
+            },
+            "items": "record",
+            "fields": [
+              {
+                "path": "label",
+                "type": "text",
+                "label": {
+                  "en": "Label",
+                  "it": "Etichetta",
+                  "de": "Bezeichnung",
+                  "es": "Etiqueta",
+                  "fr": "Libellé",
+                  "pt-BR": "Rótulo",
+                  "zh-CN": "标签",
+                  "ko": "라벨",
+                  "id": "Label"
+                },
+                "description": {
+                  "en": "What the entry is, such as work.",
+                  "it": "Che cosa è la voce, come lavoro.",
+                  "de": "Was der Eintrag ist, etwa Arbeit.",
+                  "es": "Qué es la entrada, como trabajo.",
+                  "fr": "Ce qu'est l'entrée, par exemple travail.",
+                  "pt-BR": "O que é a entrada, como trabalho.",
+                  "zh-CN": "条目的类型，例如工作。",
+                  "ko": "항목의 종류입니다(예: 직장).",
+                  "id": "Jenis entri, misalnya kantor."
+                },
+                "example": "work"
+              },
+              {
+                "path": "value",
+                "type": "text",
+                "label": {
+                  "en": "Value",
+                  "it": "Valore",
+                  "de": "Wert",
+                  "es": "Valor",
+                  "fr": "Valeur",
+                  "pt-BR": "Valor",
+                  "zh-CN": "值",
+                  "ko": "값",
+                  "id": "Nilai"
+                },
+                "description": {
+                  "en": "The number or the address.",
+                  "it": "Il numero o l'indirizzo.",
+                  "de": "Die Nummer oder die Adresse.",
+                  "es": "El número o la dirección.",
+                  "fr": "Le numéro ou l'adresse.",
+                  "pt-BR": "O número ou o endereço.",
+                  "zh-CN": "号码或地址。",
+                  "ko": "번호 또는 주소입니다.",
+                  "id": "Nomor atau alamat."
+                },
+                "example": "sam@example.com"
+              }
+            ],
+            "example": [
+              {
+                "label": "work",
+                "value": "sam@example.com"
+              }
+            ]
+          },
+          {
+            "path": "contact.phones",
+            "type": "list",
+            "label": {
+              "en": "Phones",
+              "it": "Telefoni",
+              "de": "Telefonnummern",
+              "es": "Teléfonos",
+              "fr": "Téléphones",
+              "pt-BR": "Telefones",
+              "zh-CN": "电话",
+              "ko": "전화번호",
+              "id": "Telepon"
+            },
+            "description": {
+              "en": "The phone numbers of the contact.",
+              "it": "I numeri di telefono del contatto.",
+              "de": "Die Telefonnummern des Kontakts.",
+              "es": "Los teléfonos del contacto.",
+              "fr": "Les numéros de téléphone du contact.",
+              "pt-BR": "Os telefones do contato.",
+              "zh-CN": "联系人的电话号码。",
+              "ko": "연락처의 전화번호입니다.",
+              "id": "Nomor telepon kontak."
+            },
+            "items": "record",
+            "fields": [
+              {
+                "path": "label",
+                "type": "text",
+                "label": {
+                  "en": "Label",
+                  "it": "Etichetta",
+                  "de": "Bezeichnung",
+                  "es": "Etiqueta",
+                  "fr": "Libellé",
+                  "pt-BR": "Rótulo",
+                  "zh-CN": "标签",
+                  "ko": "라벨",
+                  "id": "Label"
+                },
+                "description": {
+                  "en": "What the entry is, such as work.",
+                  "it": "Che cosa è la voce, come lavoro.",
+                  "de": "Was der Eintrag ist, etwa Arbeit.",
+                  "es": "Qué es la entrada, como trabajo.",
+                  "fr": "Ce qu'est l'entrée, par exemple travail.",
+                  "pt-BR": "O que é a entrada, como trabalho.",
+                  "zh-CN": "条目的类型，例如工作。",
+                  "ko": "항목의 종류입니다(예: 직장).",
+                  "id": "Jenis entri, misalnya kantor."
+                },
+                "example": "work"
+              },
+              {
+                "path": "value",
+                "type": "text",
+                "label": {
+                  "en": "Value",
+                  "it": "Valore",
+                  "de": "Wert",
+                  "es": "Valor",
+                  "fr": "Valeur",
+                  "pt-BR": "Valor",
+                  "zh-CN": "值",
+                  "ko": "값",
+                  "id": "Nilai"
+                },
+                "description": {
+                  "en": "The number or the address.",
+                  "it": "Il numero o l'indirizzo.",
+                  "de": "Die Nummer oder die Adresse.",
+                  "es": "El número o la dirección.",
+                  "fr": "Le numéro ou l'adresse.",
+                  "pt-BR": "O número ou o endereço.",
+                  "zh-CN": "号码或地址。",
+                  "ko": "번호 또는 주소입니다.",
+                  "id": "Nomor atau alamat."
+                },
+                "example": "sam@example.com"
+              }
+            ],
+            "example": [
+              {
+                "label": "mobile",
+                "value": "+39 333 0000000"
+              }
+            ]
+          },
+          {
+            "path": "contact.birthday",
+            "type": "text",
+            "label": {
+              "en": "Birthday",
+              "it": "Compleanno",
+              "de": "Geburtstag",
+              "es": "Cumpleaños",
+              "fr": "Anniversaire",
+              "pt-BR": "Aniversário",
+              "zh-CN": "生日",
+              "ko": "생일",
+              "id": "Ulang tahun"
+            },
+            "description": {
+              "en": "A date, or --MM-DD when the year is not known.",
+              "it": "Una data, o --MM-GG quando l'anno non è noto.",
+              "de": "Ein Datum, oder --MM-TT, wenn das Jahr unbekannt ist.",
+              "es": "Una fecha, o --MM-DD si no se sabe el año.",
+              "fr": "Une date, ou --MM-JJ quand l'année n'est pas connue.",
+              "pt-BR": "Uma data, ou --MM-DD quando o ano não é conhecido.",
+              "zh-CN": "日期；年份未知时为 --MM-DD。",
+              "ko": "날짜입니다. 연도를 모르면 --MM-DD입니다.",
+              "id": "Tanggal, atau --MM-DD jika tahunnya tidak diketahui."
+            },
+            "example": "1990-04-12"
+          },
+          {
+            "path": "contact.address",
+            "type": "text",
+            "label": {
+              "en": "Address",
+              "it": "Indirizzo",
+              "de": "Adresse",
+              "es": "Dirección",
+              "fr": "Adresse",
+              "pt-BR": "Endereço",
+              "zh-CN": "地址",
+              "ko": "주소",
+              "id": "Alamat"
+            },
+            "description": {
+              "en": "The postal address.",
+              "it": "L'indirizzo postale.",
+              "de": "Die Postanschrift.",
+              "es": "La dirección postal.",
+              "fr": "L'adresse postale.",
+              "pt-BR": "O endereço postal.",
+              "zh-CN": "邮寄地址。",
+              "ko": "우편 주소입니다.",
+              "id": "Alamat pos."
+            },
+            "example": "Via Roma 1, Milano"
+          },
+          {
+            "path": "contact.notes",
+            "type": "text",
+            "label": {
+              "en": "Notes",
+              "it": "Note",
+              "de": "Notizen",
+              "es": "Notas",
+              "fr": "Notes",
+              "pt-BR": "Notas",
+              "zh-CN": "备注",
+              "ko": "메모",
+              "id": "Catatan"
+            },
+            "description": {
+              "en": "The notes of the contact.",
+              "it": "Le note del contatto.",
+              "de": "Die Notizen des Kontakts.",
+              "es": "Las notas del contacto.",
+              "fr": "Les notes du contact.",
+              "pt-BR": "As notas do contato.",
+              "zh-CN": "联系人的备注。",
+              "ko": "연락처의 메모입니다.",
+              "id": "Catatan kontak."
+            },
+            "example": "Met at the conference"
+          }
+        ]
+      }
+    ],
+    "hostOperations": {
+      "optional": [
+        "events.emit"
+      ]
+    }
+  }
+}

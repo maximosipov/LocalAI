@@ -96,6 +96,10 @@ final class Controller: NSObject, NSApplicationDelegate {
             "export DYLD_LIBRARY_PATH=\"\(frameworks.path):${DYLD_LIBRARY_PATH:-}\"",
             // Pin the discrete Radeon. The integrated GPU is never used.
             "export GGML_VK_VISIBLE_DEVICES=0",
+            // The llama.cpp fork emulates integer dot products on MoltenVK. Against current
+            // upstream matmul that emulation loses: Gemma-4-E2B prefill is 3.2x faster at 512
+            // tokens and 1.5x at 11K with it off, decode unchanged. The image backend ignores it.
+            "export GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1",
         ]
         for (k, v) in extraEnv.sorted(by: { $0.key < $1.key }) {
             lines.append("export \(k)=\"\(v)\"")
@@ -152,6 +156,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         env["VK_ICD_FILENAMES"] = resources.appendingPathComponent("vulkan/MoltenVK_icd.json").path
         env["DYLD_LIBRARY_PATH"] = frameworks.path
         env["GGML_VK_VISIBLE_DEVICES"] = "0"
+        env["GGML_VK_DISABLE_INTEGER_DOT_PRODUCT"] = "1"
         // LocalAI's macOS hardware probe reports VRAM 0 and can zero gpu_layers.
         env["LOCALAI_DISABLE_HARDWARE_DEFAULTS"] = "true"
         p.environment = env

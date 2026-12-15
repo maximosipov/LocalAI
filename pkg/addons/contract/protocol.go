@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -22,6 +23,12 @@ var ErrRefused = errors.New("addon refused the request as invalid")
 // them. Nothing was changed and repeating the call cannot succeed. It is not an
 // outage and not an unknown outcome.
 var ErrDenied = errors.New("addon denied the request for this person")
+
+// ErrCredentialRejected is the add-on's own answer that the service behind it
+// refused the credential of the request, for example an access token that
+// expired or was revoked. Nothing was changed. The host may get a new
+// credential and call again. It is not an outage and not an unknown outcome.
+var ErrCredentialRejected = errors.New("addon reported the credential as rejected")
 
 type Actor struct {
 	UserID       string `json:"userId"`
@@ -44,6 +51,23 @@ type Request struct {
 	// caller sends.
 	ResourceKey string `json:"resourceKey,omitempty"`
 	Credential  string `json:"credential,omitempty" swaggerignore:"true"`
+	// GrantedScopes are the OAuth scopes the host holds for the person's
+	// login, so a tool can tell whether an optional scope was granted. It is
+	// not a secret. Like Credential, the host sets it alone and drops it from
+	// every request that a caller sends.
+	GrantedScopes []string `json:"grantedScopes,omitempty" swaggerignore:"true"`
+	// Privacy is the incognito level of the call (PrivacyMemoryOff or
+	// PrivacyZeroRetention), empty for a call with no incognito promise. The
+	// host sets it alone, from the request it serves, and only for an add-on
+	// that declares PrivacyFeatureLevel or higher. An add-on asks
+	// KeepsContent before it keeps anything of the call.
+	Privacy string `json:"privacy,omitempty" swaggerignore:"true"`
+	// IdempotencyKey is the same on every attempt of one call, such as a
+	// step of an automation that the host retries, or a call a person
+	// approved. A tool that declares idempotent acts once per key. The host
+	// sets it alone, and only for an add-on that declares
+	// ActionsFeatureLevel or higher. Empty: the call has no key.
+	IdempotencyKey string `json:"idempotencyKey,omitempty" swaggerignore:"true"`
 }
 type Authority struct {
 	Actor     Actor     `json:"actor"`
@@ -55,12 +79,18 @@ type Envelope struct {
 	Authority Authority `json:"authority"`
 }
 type OutputDescription struct {
-	Handle    string `json:"handle"`
-	Name      string `json:"name"`
-	MediaType string `json:"mediaType"`
-	Size      int64  `json:"size"`
+	Preview          string `json:"preview,omitempty"`
+	PreviewTruncated bool   `json:"previewTruncated,omitempty"`
+	Partial          bool   `json:"partial,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	Handle           string `json:"handle"`
+	Name             string `json:"name"`
+	MediaType        string `json:"mediaType"`
+	Size             int64  `json:"size"`
 }
 type Result struct {
+	// Status is compact, non-sensitive producer metadata safe to keep for replay.
+	Status  json.RawMessage     `json:"status,omitempty" swaggertype:"object"`
 	Payload json.RawMessage     `json:"payload,omitempty" swaggertype:"object"`
 	Outputs []OutputDescription `json:"outputs,omitempty"`
 }
@@ -130,6 +160,15 @@ func (v Envelope) Validate(now time.Time, l Limits) error {
 	}
 	if (r.ResourceKey != "" && !validResourceKey(r.ResourceKey)) || len(r.Credential) > MaxCredentialBytes {
 		return fmt.Errorf("invalid request resource key or credential")
+	}
+	if !ValidGrantedScopes(r.GrantedScopes) {
+		return errors.New("invalid granted scopes")
+	}
+	if !ValidPrivacy(r.Privacy) {
+		return errors.New("invalid privacy level")
+	}
+	if !ValidIdempotencyKey(r.IdempotencyKey) {
+		return errors.New("invalid idempotency key")
 	}
 	// Principal identifiers are opaque authentication-system IDs, not filesystem paths.
 	if strings.TrimSpace(a.Actor.UserID) == "" || strings.TrimSpace(a.Actor.CredentialID) == "" || len(a.Actor.UserID) > 256 || len(a.Actor.CredentialID) > 256 || (a.Actor.Mode != "named-user" && a.Actor.Mode != "local-owner") || !a.ExpiresAt.After(now) {
@@ -249,4 +288,22 @@ func (v *Receipt) UnmarshalJSON(b []byte) error {
 	}
 	*v = candidate
 	return nil
+}
+
+// MaxGrantedScopes bounds Request.GrantedScopes: the scopes a descriptor can
+// name, required and optional together.
+const MaxGrantedScopes = 2 * MaxOAuthScopes
+
+// ValidGrantedScopes reports a list the host could have made from a granted
+// scope response: bounded, each a scope token (ValidScopeToken), no repeat.
+func ValidGrantedScopes(scopes []string) bool {
+	if len(scopes) > MaxGrantedScopes {
+		return false
+	}
+	for i, s := range scopes {
+		if !ValidScopeToken(s) || slices.Contains(scopes[:i], s) {
+			return false
+		}
+	}
+	return true
 }

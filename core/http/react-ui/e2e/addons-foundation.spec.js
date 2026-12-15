@@ -32,13 +32,13 @@ const call = (page, method, path, body) => page.evaluate(async ({ method, path, 
 }, { method, path, body })
 
 const isAddonAsset = (url) => /\/api\/addons\/[^/]+\/assets\//.test(url)
-// The drawer draws a tile for the add-on; its start and stop controls are in
-// the card of the detail sheet (/app/addons?detail=ID).
+// The list draws a tile for the add-on; its start and stop controls are on its
+// own page (/app/addons/ID).
 const card = (page) => page.locator(`[data-testid="addon-tile"][data-app="${ID}"]`)
-const sheetCard = (page) => page.getByTestId('addon-detail').locator(`[data-app="${ID}"]`)
-// The state as the sheet's header shows it. The Details area repeats the
+const sheetCard = (page) => page.locator(`[data-testid="addon-detail"][data-app="${ID}"]`)
+// The state as the header of the page shows it. Updates and data repeats the
 // observed state under Health, so a bare role query would match both.
-const sheetState = (page, name) => sheetCard(page).locator('.ad-pane__meta').getByRole('img', { name: `State: ${name}` })
+const sheetState = (page, name) => sheetCard(page).locator('.ao-addon__title').getByRole('img', { name: `State: ${name}` })
 
 test.describe.configure({ mode: 'serial' })
 
@@ -68,7 +68,7 @@ test.describe('Add-ons foundation through real servers', () => {
       const { context, page } = await browserAs(browser, node, 'member')
       await page.goto('/app/addons')
       await expect(card(page)).toBeVisible({ timeout: 30_000 })
-      await expect(card(page).locator('.ad-tile__state')).toHaveText('Running')
+      await expect(card(page).locator('.ao-tile__state')).toHaveText('Running')
       await context.close()
     }
   })
@@ -78,11 +78,13 @@ test.describe('Add-ons foundation through real servers', () => {
       const { context, page } = await browserAs(browser, node, 'member')
       await page.goto('/app/addons')
       await expect(card(page)).toBeVisible({ timeout: 30_000 })
-      await expect(page.getByRole('tablist')).toHaveCount(0)
+      // A member with the plugins feature has the Plugins tab next to the
+      // list, and no tab of an administrator.
+      await expect(page.getByRole('tab')).toHaveText([/^Installed/, 'Plugins'])
       await expect(page.getByRole('button', { name: /^Turn (on|off)$/ })).toHaveCount(0)
       await expect(page.getByRole('link', { name: 'Manage' })).toHaveCount(0)
-      // The detail sheet hides them as well.
-      await page.goto(`/app/addons?detail=${ID}`)
+      // The page of the add-on hides them as well.
+      await page.goto(`/app/addons/${ID}`)
       await expect(sheetCard(page)).toBeVisible({ timeout: 30_000 })
       await expect(page.getByRole('button', { name: /^Turn (on|off)$/ })).toHaveCount(0)
       await expect(page.getByRole('link', { name: 'Manage' })).toHaveCount(0)
@@ -118,7 +120,7 @@ test.describe('Add-ons foundation through real servers', () => {
     await page.goto('/app/addons')
     await expect(card(page)).toBeVisible({ timeout: 30_000 })
     await expect(page.getByRole('tablist')).toBeVisible()
-    await page.goto(`/app/addons?detail=${ID}`)
+    await page.goto(`/app/addons/${ID}`)
     await sheetCard(page).getByRole('button', { name: 'Turn off' }).click()
     await expect(sheetState(page, 'Off')).toBeVisible({ timeout: 30_000 })
     // The other frontend and the owner see the same stopped add-on: the
@@ -126,7 +128,7 @@ test.describe('Add-ons foundation through real servers', () => {
     // the owner lists a disabled add-on to administrators only.
     for (const node of ['front-a', 'owner']) {
       const other = await browserAs(browser, node, 'admin')
-      await other.page.goto(`/app/addons?detail=${ID}`)
+      await other.page.goto(`/app/addons/${ID}`)
       await expect(sheetState(other.page, 'Off')).toBeVisible({ timeout: 30_000 })
       await other.context.close()
       const member = await browserAs(browser, node, 'member')

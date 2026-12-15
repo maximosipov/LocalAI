@@ -70,7 +70,7 @@ func (g *Gateway) localConnectorKinds(ctx context.Context) ([]connectors.Kind, e
 	}
 	out := make([]connectors.Kind, len(kinds))
 	for i, k := range kinds {
-		out[i] = connectors.Kind{AddonID: k.AddonID, ConnectorKind: k.ConnectorKind}
+		out[i] = connectors.Kind{AddonID: k.AddonID, AuthKind: k.AuthKind, ConnectorKind: k.ConnectorKind, Translations: k.Translations}
 	}
 	return out, nil
 }
@@ -240,7 +240,7 @@ func (g *Gateway) beginTransfer(s connectors.ConnectorCallScope, req contract.Co
 		if s.Content == nil {
 			return nil, ErrForbidden
 		}
-		grant.Direction, grant.SHA, grant.Size = hostops.TransferOut, s.Content.SHA, s.Content.Size
+		grant.Direction, grant.SHA, grant.Key, grant.Size = hostops.TransferOut, s.Content.SHA, s.Content.Key, s.Content.Size
 	default:
 		return nil, ErrForbidden
 	}

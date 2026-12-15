@@ -24,8 +24,8 @@ const (
 	LoadCancelGone LoadCancelState = "gone"
 )
 
-// ErrLoadCancelConflict means another generation holds the model.
-// CurrentJobID on the result names it.
+// ErrLoadCancelConflict means another attempt replaced the one named on its
+// node. CurrentJobID on the result names it.
 var ErrLoadCancelConflict = errors.New("a different load generation is current")
 
 // LoadCancelResult is the outcome of one cancel.
@@ -34,8 +34,8 @@ type LoadCancelResult struct {
 	// RetryAfter is how long until the model is released if the stop never
 	// confirms. Zero when the state is stopped or gone.
 	RetryAfter time.Duration
-	// CurrentJobID is the generation that holds the model, set with
-	// ErrLoadCancelConflict.
+	// CurrentJobID is the attempt that replaced the one named on its node, set
+	// with ErrLoadCancelConflict.
 	CurrentJobID string
 }
 
@@ -53,6 +53,24 @@ type LoadCancelService struct {
 // a failed attempt retries the stop and never extends the stop window.
 func (s *LoadCancelService) Cancel(ctx context.Context, ref LoadJobRef) (LoadCancelResult, error) {
 	return s.cancel(ctx, ref, "cancelled by an administrator", true)
+}
+
+// CancelListed cancels the attempt named by generation under whichever of
+// names it is listed. A caller that cannot tell which model serves a request,
+// as for a failover chain, passes every candidate. Only the attempt with that
+// generation is cancelled; when none of names has it, the result is gone.
+// names must not be empty.
+func (s *LoadCancelService) CancelListed(ctx context.Context, names []string, generation string) (LoadCancelResult, error) {
+	for _, name := range names {
+		job, err := s.Registry.GetLoadJobByRef(ctx, LoadJobRef{TrackingKey: name, Generation: generation})
+		if err != nil {
+			return LoadCancelResult{}, err
+		}
+		if job != nil {
+			return s.Cancel(ctx, job.Ref())
+		}
+	}
+	return s.Cancel(ctx, LoadJobRef{TrackingKey: names[0], Generation: generation})
 }
 
 func (s *LoadCancelService) cancel(ctx context.Context, ref LoadJobRef, reason string, byAdmin bool) (LoadCancelResult, error) {
@@ -82,31 +100,36 @@ func (s *LoadCancelService) cancel(ctx context.Context, ref LoadJobRef, reason s
 		return LoadCancelResult{State: LoadCancelStopped}, nil
 	}
 	result := LoadCancelResult{State: LoadCancelStopping}
-	if fresh, gerr := s.Registry.GetLoadJob(ctx, ref.TrackingKey); gerr == nil && fresh != nil && fresh.StopDeadline != nil {
+	if fresh, gerr := s.Registry.GetLoadJobByRef(ctx, ref); gerr == nil && fresh != nil && fresh.StopDeadline != nil {
 		result.RetryAfter = max(time.Until(*fresh.StopDeadline), time.Second)
 	}
 	return result, nil
 }
 
-// CancelModelOnNode cancels the load of modelName that runs on nodeID, or has
-// no node yet. A load placed on another node is left alone: unloading a replica
-// here must not cancel a load there. It reports the attempts it cancelled.
+// CancelModelOnNode cancels the loads of modelName that run on nodeID, or have
+// no node (rows an older binary wrote before it chose one). A load on another
+// node is left alone: unloading a replica here must not cancel a load there.
+// It reports the attempts it cancelled.
 //
 // An unload of a loaded replica calls this first and then carries on with the
 // normal unload: stopping the load's operation never stops a model that
 // finished loading, because the worker refuses a stop whose operation ended.
 func (s *LoadCancelService) CancelModelOnNode(ctx context.Context, nodeID, modelName string) ([]LoadJobRef, error) {
-	job, err := s.Registry.GetLoadJob(ctx, modelName)
-	if err != nil || job == nil {
+	jobs, err := s.Registry.ListLoadJobs(ctx, modelName)
+	if err != nil {
 		return nil, err
 	}
-	if job.NodeID != "" && job.NodeID != nodeID {
-		return nil, nil
+	var refs []LoadJobRef
+	for _, job := range jobs {
+		if job.NodeID != "" && job.NodeID != nodeID {
+			continue
+		}
+		if _, err := s.Cancel(ctx, job.Ref()); err != nil && !errors.Is(err, ErrLoadCancelConflict) {
+			return refs, err
+		}
+		refs = append(refs, job.Ref())
 	}
-	if _, err := s.Cancel(ctx, job.Ref()); err != nil && !errors.Is(err, ErrLoadCancelConflict) {
-		return nil, err
-	}
-	return []LoadJobRef{job.Ref()}, nil
+	return refs, nil
 }
 
 // CancelNodeLoads cancels every load placed on nodeID. Deregistering or

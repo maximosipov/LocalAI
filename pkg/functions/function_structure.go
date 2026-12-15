@@ -9,6 +9,9 @@ import (
 type Item struct {
 	Type       string         `json:"type"`
 	Properties map[string]any `json:"properties"`
+	// Defs carries a schema's `$defs` so properties that use `$ref` still
+	// resolve once the item is re-marshalled for the grammar converter.
+	Defs map[string]any `json:"$defs,omitempty"`
 }
 
 type JSONFunctionStructure struct {
@@ -40,4 +43,19 @@ func NewSchemaConverter(opt grammars.GrammarOption) SchemaConverter {
 		return grammars.NewLLama31SchemaConverter(opt.FunctionName)
 	}
 	return grammars.NewJSONSchemaConverter(opt.PropOrder)
+}
+
+// LLGuidanceGrammar returns the llguidance form of the grammar that Grammar
+// builds with the same options, or grammars.ErrLLGuidanceUnsupported when the
+// options need GBNF.
+func (j JSONFunctionStructure) LLGuidanceGrammar(options ...func(*grammars.GrammarOption)) (string, error) {
+	dat, err := json.Marshal(j)
+	if err != nil {
+		return "", err
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(dat, &schema); err != nil {
+		return "", err
+	}
+	return grammars.LLGuidanceGrammar(schema, options...)
 }

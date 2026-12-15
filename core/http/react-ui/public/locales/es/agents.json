@@ -49,7 +49,8 @@
   "facts": {
     "addons": "Add-ons",
     "connector": "MCP connector",
-    "folder": "Carpeta"
+    "folder": "Carpeta",
+    "toolsNone": "Ningún add-on ni servidor MCP"
   },
   "agent": {
     "triggers": "Triggers",
@@ -64,7 +65,18 @@
     },
     "noRunsText": "Press Chat to start a conversation with this agent. Chats that ran with it, and the ones its triggers start, are listed here.",
     "missingText": "It may have been deleted, or it belongs to another user.",
-    "backToList": "Volver a los agentes"
+    "backToList": "Volver a los agentes",
+    "bindings": "Conexiones",
+    "bindingsAll": "Todas las conexiones",
+    "noBindings": "Ninguna aplicación de mensajería está conectada a este agente.",
+    "noBindingsLink": "Añade una en Complementos.",
+    "bindingState": {
+      "ok": "Activa",
+      "off": "Desactivada",
+      "attention": "Necesita atención"
+    },
+    "openSettings": "Abrir ajustes",
+    "openSettingsFor": "Abrir los ajustes de {{name}}"
   },
   "record": {
     "where": "A run is a chat that ran with the agent, including the ones its triggers and connectors started.",
@@ -75,14 +87,19 @@
       "BasicInfo": "Basic info",
       "ModelSettings": "Model",
       "PromptsGoals": "Instructions",
-      "MemorySettings": "Memory",
+      "MemorySettings": "Conocimiento",
       "Skills": "Skills",
       "Addons": "Add-ons",
       "MCP": "MCP servers",
       "export": "Export",
       "Files": "Archivos",
       "Tools": "Herramientas",
-      "Grants": "Permissions"
+      "Notes": "Memoria",
+      "Connections": "Conexiones",
+      "Effective": "Vista efectiva",
+      "Uses": "Qué puede usar",
+      "Plugins": "Plugins",
+      "Ports": "Recibe y entrega"
     },
     "name": "Name",
     "description": "Description",
@@ -95,7 +112,7 @@
     "instructionsHelp": "What the agent always follows. Every chat with it starts from this text.",
     "collections": "Collections",
     "collectionsHint": "Collection name",
-    "collectionsHelp": "The memory collections a chat with this agent may search. The list is exact: an empty list grants none.",
+    "collectionsHelp": "Las colecciones en las que un chat con este agente puede buscar. La lista es exacta: una lista vacía no concede ninguna.",
     "skillsHelp": "The skills a chat with this agent may read. The list is exact: an empty list grants none.",
     "noSkills": "No skills yet.",
     "manageSkills": "Write or manage skills",
@@ -133,21 +150,337 @@
     "networkHelp": "Cuando un disparador o un conector ejecuta este agente, sus comandos llegan a esta parte de la red, hasta el límite que fijó un administrador. Una ejecución nunca pregunta: un host fuera de ella se bloquea. Un chat que inicias con este agente también empieza así.",
     "networkPresets": {
       "off": "Desactivada",
-      "registries": "Registros de paquetes",
+      "registries": "Personalizado",
       "all": "Todos los sitios públicos"
     },
     "toolsSummary": "{{on}} de {{total}} activas",
-    "toolsHelp": "Elige qué puede usar un chat con este agente. Son los mismos interruptores que el menú Herramientas de un chat. Una herramienta apagada nunca se ofrece al modelo, y un chat con este agente no puede encenderla.",
+    "toolsHelp": "Elige qué puede usar un chat con este agente. Son los mismos interruptores que el menú Herramientas de un chat, con las opciones de cada interruptor debajo. Una herramienta desactivada nunca se ofrece al modelo. Sin ninguna opción marcada, el agente conserva los valores por defecto de sus conexiones de mensajería; al marcar alguna, solo funcionan las marcadas.",
     "toolsHeading": "Herramientas de este agente",
     "skillsLater": "Un chat con este agente solo lee las skills activas.",
     "skillsHeading": "Skills de este agente",
-    "grantsHelp": "What the agent may do beyond its tools. With no permission ticked, the agent keeps the defaults it had before permissions existed. Once you tick any, only the ticked ones work.",
-    "grantsDefault": "Defaults",
-    "countGrants": "{{count}} granted",
-    "grantSensitive": "needs care",
     "grantsNoticeTitle": "Some messaging features will turn off.",
     "grantsNotice": "This agent had no permission list, so it kept these on its messaging connections: {{grants}}. They stop working until you tick them here.",
-    "grantsAddMissing": "Add the missing permissions"
+    "grantsAddMissing": "Add the missing permissions",
+    "grantNames": {
+      "triggers_propose": "Proponer también desde aplicaciones de mensajería",
+      "triggers_run": "Dejar que los disparadores empiecen desde aplicaciones de mensajería",
+      "talkback_channels": "Responder en canales conocidos",
+      "files_upload": "Recibir archivos de aplicaciones de mensajería"
+    },
+    "memoryOffUser": "La memoria está desactivada en tus ajustes, así que este agente no lee ni guarda notas, hagas lo que hagas aquí.",
+    "memoryOffFix": "Ajustes, Memoria",
+    "nav": {
+      "label": "Secciones",
+      "identity": "Identidad",
+      "capabilities": "Capacidades",
+      "memory": "Memoria y conocimiento",
+      "advanced": "Avanzado",
+      "connections": "Conexiones",
+      "effective": "Vista efectiva",
+      "automation": "En automatizaciones"
+    },
+    "lead": {
+      "identity": "Quién es el agente y cómo se comporta.",
+      "capabilities": "Lo que el agente puede usar y alcanzar.",
+      "memory": "Lo que el agente recuerda y lo que puede consultar.",
+      "advanced": "Servidores adicionales y exportación.",
+      "connections": "Qué conexiones puede usar este agente.",
+      "effective": "Lo que este agente puede hacer ahora.",
+      "automation": "Lo que el agente recibe y entrega cuando es un paso de una automatización."
+    },
+    "header": {
+      "unnamed": "Agente sin nombre",
+      "modeEdit": "Editar agente",
+      "modeCreate": "Agente nuevo",
+      "summary": "Resumen de este agente",
+      "files": "Archivos",
+      "filesTitle": "Ir a los archivos y carpetas de este agente"
+    },
+    "status": {
+      "clean": "Sin cambios sin guardar",
+      "new": "Aún no creado",
+      "unsaved": "Cambios sin guardar ({{count}})"
+    },
+    "preset": {
+      "label": "Nivel de herramientas",
+      "loading": "Cargando la lista de herramientas",
+      "current": "Nivel: {{name}}. Si cambia un interruptor de abajo, pasa a ser una mezcla propia.",
+      "custom": "Mezcla propia de interruptores. Elija un nivel para sustituirla.",
+      "applied": "Nivel {{name}} aplicado",
+      "appliedBody": "Los interruptores de abajo han cambiado. No se guarda nada hasta que guarde.",
+      "readonly": {
+        "title": "Solo consultar",
+        "body": "Busca en la web y en sus colecciones. Sin archivos, sin comandos, sin disparadores."
+      },
+      "assistant": {
+        "title": "Asistente",
+        "body": "Añade agentes guardados, disparadores y cambios sugeridos. Sin archivos, sin comandos."
+      },
+      "full": {
+        "title": "Completo",
+        "body": "Todas las herramientas que lista el servidor. Los permisos sensibles siguen desactivados."
+      }
+    },
+    "tpl": {
+      "applied": "Empezado desde {{name}}",
+      "appliedBody": "El nombre, la descripción, las instrucciones y las herramientas han cambiado. No se guarda nada hasta que guarde.",
+      "tools": "Herramientas: {{level}}",
+      "noTools": "Herramientas: sin cambios"
+    },
+    "undo": "Deshacer",
+    "keep": "Conservar",
+    "modelCaps": "Qué puede hacer este modelo",
+    "modelChat": "Chat",
+    "connections": {
+      "addonsTitle": "Complementos que usan una conexión",
+      "addonsNone": "Ningún complemento necesita una conexión.",
+      "messagingTitle": "Dónde está conectado este agente",
+      "messagingNone": "Ninguna conexión de mensajería usa todavía este agente. Guarde el agente y añada una.",
+      "messagingHelp": "Las conexiones de mensajería se configuran en su propia página.",
+      "allows_one": "permite {{count}} permiso",
+      "allows_other": "permite {{count}} permisos",
+      "open": "Abrir",
+      "addonOff": "desactivado",
+      "noneYet": "Aún no hay ninguna conexión.",
+      "add": "Añadir una conexión",
+      "groupLabel": "Conexiones para {{name}}",
+      "chosenHelp": "Los chats de este agente solo pueden usar las conexiones marcadas.",
+      "perChat": "Ninguna marcada: cada chat elige la suya.",
+      "summary_one": "{{count}} conexión",
+      "summary_other": "{{count}} conexiones"
+    },
+    "more": "Más acciones",
+    "eff": {
+      "summaryOk": "Nada está bloqueado.",
+      "summaryBlocked_one": "{{count}} cosa está bloqueada.",
+      "summaryBlocked_other": "{{count}} cosas están bloqueadas.",
+      "unsaved": "Esta lista sigue el formulario tal como está ahora, con los cambios sin guardar.",
+      "unsavedConn": "Herramientas, memoria y conocimiento siguen el formulario tal como está ahora. Las líneas de conexiones vienen del agente guardado y de la conexión guardada.",
+      "state": {
+        "allowed": "Puede",
+        "asks": "Pregunta antes",
+        "off": "Desactivado",
+        "blocked": "Bloqueado",
+        "info": "Nota"
+      },
+      "more_one": "y {{count}} más",
+      "more_other": "y {{count}} más",
+      "fixHere": "Corregirlo aquí",
+      "fixOpen": "Abrir la página que lo corrige",
+      "model": {
+        "fixed": "Se ejecuta con {{model}}.",
+        "any": "Usa el modelo elegido en cada chat."
+      },
+      "tools": {
+        "none": "No hay herramientas activadas. Solo puede responder con lo que sabe.",
+        "some_one": "Puede usar {{count}} herramienta: {{names}}.",
+        "some_other": "Puede usar {{count}} herramientas: {{names}}.",
+        "blocked": "{{name}} está activado pero no puede funcionar ahora. {{reason}}"
+      },
+      "skills": {
+        "some_one": "Puede usar {{count}} habilidad: {{names}}.",
+        "some_other": "Puede usar {{count}} habilidades: {{names}}.",
+        "withAddons_one": "Puede usar {{count}} habilidad que viene con un complemento: {{names}}.",
+        "withAddons_other": "Puede usar {{count}} habilidades que vienen con complementos: {{names}}.",
+        "addonOff": "La habilidad {{name}} está activa, pero su complemento {{addon}} está apagado, así que no hace nada. Activa el complemento."
+      },
+      "files": {
+        "all": "Puede acceder a todos sus archivos.",
+        "folders_one": "Solo puede acceder a la {{count}} carpeta elegida.",
+        "folders_other": "Solo puede acceder a las {{count}} carpetas elegidas.",
+        "none": "No puede acceder a ninguno de tus archivos."
+      },
+      "grants": {
+        "parentOff": "{{name}} está permitido, pero no funciona mientras {{parent}} esté desactivado. Active {{parent}}.",
+        "connection": "{{name}} está permitido para el agente, pero no en esta conexión: {{connection}}",
+        "some_one": "Tiene {{count}} permiso adicional: {{names}}.",
+        "some_other": "Tiene {{count}} permisos adicionales: {{names}}.",
+        "unattended_one": "Cuando nadie mira, puede usar {{count}} permiso por su cuenta: {{names}}.",
+        "unattended_other": "Cuando nadie mira, puede usar {{count}} permisos por su cuenta: {{names}}."
+      },
+      "memory": {
+        "userOff": "La memoria está desactivada en sus ajustes, así que este agente no lee ni guarda notas, elija lo que elija aquí.",
+        "none": "La memoria está desactivada para este agente. No lee ni guarda notas.",
+        "mine_and_own": "Lee sus notas y las suyas, y guarda en las suyas.",
+        "own": "Lee y guarda solo sus propias notas.",
+        "mine": "Lee sus notas y guarda en ellas.",
+        "asBefore": "La memoria funciona como antes: lee notas cuando un complemento nombra Memory.",
+        "level": {
+          "auto": "Guarda las notas al instante.",
+          "ask": "Guarda notas (pregunta antes): cada nota espera tu confirmación.",
+          "always": "Guarda notas, pero cada nota espera tu confirmación y nada lo relaja.",
+          "never": "Lee notas pero no guarda ninguna: tu nivel de guardado es Nunca.",
+          "agentAuto": "Guarda las notas al momento y te avisa, con Deshacer. Es la elección propia del agente."
+        },
+        "readsOnly": "Lee notas pero no puede guardar.",
+        "connectionLimit": "No se guardan notas en estas conexiones de mensajería: {{names}}."
+      },
+      "knowledge": {
+        "some_one": "Puede buscar en {{count}} colección: {{names}}.",
+        "some_other": "Puede buscar en {{count}} colecciones: {{names}}.",
+        "none": "No hay colecciones de conocimiento donde buscar."
+      },
+      "connections": {
+        "unsaved": "Aún no se usa en aplicaciones de mensajería. Guarde el agente y añada una conexión.",
+        "none": "No se usa en ninguna aplicación de mensajería.",
+        "loading": "Comprobando {{name}}...",
+        "error": "No se pudo comprobar {{name}}. Ábrala para ver sus permisos.",
+        "summary": "{{name}}: {{allowed}} permitidos, {{blocked}} no permitidos.",
+        "blocked": "{{name}} no puede usar {{capability}}. {{message}}"
+      },
+      "addons": {
+        "noConnection": "{{name}} está activo pero ahora no puede funcionar: no tienes una cuenta para él. Añade una.",
+        "stale": "{{name}} está activo pero ahora no puede funcionar: las cuentas guardadas ya no existen. Elige una cuenta.",
+        "pick": "{{name}} está activo pero ahora no puede funcionar: no hay cuenta elegida. Una ejecución sin nadie presente no recibe sus herramientas.",
+        "resourcesNone": "{{name}} está activo pero ahora no puede funcionar: no hay ningún elemento ({{noun}}) marcado.",
+        "account": "{{name}} usa {{names}}.",
+        "resources": "{{name}} puede usar {{n}} ({{plural}}) y cambiar {{w}}.",
+        "resourcesRead": "{{name}} puede leer {{n}} ({{plural}}) y no cambiar ninguno."
+      },
+      "mcp": {
+        "ignored": "{{name}} está en los servidores MCP del agente, pero no existe nada con ese nombre, así que se ignora. Quítalo."
+      }
+    },
+    "try": {
+      "open": "Probar",
+      "title": "Probar este agente",
+      "desc": "Envíe un mensaje a un chat de prueba que usa los ajustes de este formulario. No se guarda nada.",
+      "noModel": "No hay ningún modelo de chat instalado. Instale o elija un modelo primero.",
+      "defaultModel": "No hay modelo definido, así que la prueba usa {{model}}.",
+      "skipped": "La prueba no usa: {{what}}. Eso pertenece a un agente guardado.",
+      "skip": {
+        "grants": "permisos",
+        "memory": "memoria",
+        "knowledge": "colecciones de conocimiento",
+        "folders": "carpetas compartidas"
+      },
+      "empty": "Envíe un mensaje para empezar.",
+      "role": {
+        "user": "Usted",
+        "assistant": "Agente",
+        "tool": "Herramienta"
+      },
+      "toolRan": "Usó una herramienta: {{name}}",
+      "working": "Trabajando...",
+      "label": "Mensaje al agente",
+      "placeholder": "Pregunte algo que este agente deba resolver",
+      "send": "Enviar",
+      "stop": "Detener",
+      "deleted": "El chat de prueba se elimina al cerrar este panel.",
+      "chatTitle": "Prueba de {{name}}",
+      "failed": "La prueba falló: {{message}}",
+      "slow": "El agente sigue trabajando. Deténgalo o cierre el panel."
+    },
+    "uses": {
+      "presetNote": "Un nivel solo ajusta las herramientas integradas y los permisos. Los complementos, las cuentas, los servidores MCP y las habilidades no cambian.",
+      "needsSummary_one": "{{count}} complemento aún no puede funcionar",
+      "needsSummary_other": "{{count}} complementos aún no pueden funcionar",
+      "builtins": {
+        "title": "Herramientas integradas",
+        "lead": "Los ofrece LocalAI. Las opciones están bajo su interruptor."
+      },
+      "addons": {
+        "title": "Complementos",
+        "lead": "Una fila cada uno: actívalo, elige la cuenta que usa y mira lo que ofrece.",
+        "none": "No hay ningún complemento instalado.",
+        "gone": "Concedido, pero no instalado o no disponible para ti. Desactívalo para quitarlo."
+      },
+      "mcp": {
+        "title": "Servidores MCP",
+        "lead": "Servidores fuera de LocalAI. Sus herramientas pueden costar dinero o llegar a otros sistemas.",
+        "search": "Buscar servidores MCP",
+        "none": "Aún no hay ningún conector MCP definido. Añade uno en la página de conectores MCP.",
+        "connector": "Un conector MCP que definiste.",
+        "server": "Un servidor MCP del modelo.",
+        "unknown": "No definido: no existe nada con este nombre, así que el agente lo ignora.",
+        "unverified": "El modelo se elige en cada chat, así que este nombre se comprueba allí.",
+        "remove": "Quitar {{name}}",
+        "noMatch": "Ningún servidor MCP coincide con «{{query}}».",
+        "removeShort": "Quitar"
+      },
+      "account": {
+        "label": "Cuenta que usa",
+        "group": "Cuentas para {{name}}",
+        "none": "Aún no hay cuenta.",
+        "add": "Añadir una cuenta",
+        "kept": "Guardado para después"
+      },
+      "meta": {
+        "account": "necesita una cuenta",
+        "resources": "limitado a: {{plural}} que marques"
+      },
+      "tools_one": "{{count}} herramienta",
+      "tools_other": "{{count}} herramientas",
+      "toolsSplit_one": "{{count}} herramienta ({{read}} de lectura, {{write}} cambian datos)",
+      "toolsSplit_other": "{{count}} herramientas ({{read}} de lectura, {{write}} cambian datos)",
+      "writes": "cambia datos",
+      "now": {
+        "label": "Ahora mismo:",
+        "off": "Apagado. No ofrece nada.",
+        "offKept": "Apagado. No ofrece nada. Cuentas guardadas para después: {{names}}.",
+        "noAccountNeeded": "Activo. Ofrece: {{tools}}. No necesita cuenta.",
+        "only": "Activo. Ofrece: {{tools}}, con {{names}}, tu única cuenta.",
+        "using": "Activo. Ofrece: {{tools}}, con {{names}}.",
+        "usingMany": "Activo. Ofrece: {{tools}}, con {{names}}. El modelo indica la cuenta en cada llamada.",
+        "pick": "Activo, pero no hay cuenta elegida. Un chat te pide elegir una antes de darle herramientas; una ejecución sin nadie presente no recibe ninguna. Marca arriba la cuenta que usar.",
+        "noConnection": "Activo, pero aún no tienes una cuenta para él, así que no se ofrece ninguna de sus herramientas. Añade una cuenta, arriba.",
+        "stale": "Activo, pero las cuentas guardadas ya no existen, así que no se ofrece ninguna de sus herramientas. Elige una cuenta. Marca una cuenta, arriba.",
+        "resourcesNone": "Activo, pero no hay ningún elemento ({{noun}}) marcado, así que no puede usar ninguno. Marca uno, arriba.",
+        "resourcesRead": "Activo. Ofrece: {{tools}}, sobre {{n}} marcados ({{plural}}), solo lectura. Las herramientas que cambian datos no pueden ejecutarse.",
+        "resources": "Activo. Ofrece: {{tools}}, sobre {{n}} marcados ({{plural}}); puede cambiar {{w}}."
+      },
+      "res": {
+        "heading": "Cuáles <n>{{plural}}</n> puede usar",
+        "headingPlain": "Cuáles {{plural}} puede usar",
+        "loading": "Cargando la lista.",
+        "error": "No se pudo leer la lista.",
+        "empty": "Aún no tienes <n>{{plural}}</n> que dar.",
+        "truncated": "La lista está recortada.",
+        "gone": "no disponible",
+        "access": "Acceso a {{name}}",
+        "read": "Lectura",
+        "write": "Leer y cambiar",
+        "none": "Ninguno marcado: no puede usar ningún elemento (<n>{{noun}}</n>).",
+        "some": "Solo los marcados. Aun así necesitas tu propio acceso a cada uno."
+      },
+      "skills": {
+        "summaryOff_one": "{{count}} habilidad se activa con él",
+        "summaryOff_other": "{{count}} habilidades se activan con él",
+        "summaryOn": "{{on}} de {{total}} habilidades activas"
+      },
+      "addonOn": {
+        "title": "{{name}} activado",
+        "body_one": "{{count}} habilidad activada con él: {{names}}. No se guarda nada hasta que guardes.",
+        "body_other": "{{count}} habilidades activadas con él: {{names}}. No se guarda nada hasta que guardes."
+      },
+      "skillAddonOff": "Su complemento está apagado, así que esta habilidad no hace nada.",
+      "memorySkills": {
+        "title": "Habilidades de memoria",
+        "from": "de {{slot}}",
+        "on": "Activada mientras la memoria está activada.",
+        "off": "Desactivada mientras la memoria de este agente está desactivada.",
+        "offUser": "Desactivada, porque la memoria está desactivada en tus Ajustes."
+      },
+      "slot": {
+        "memory": "Memoria"
+      }
+    },
+    "memoryLevelApplied": {
+      "title": "Memoria: {{name}}",
+      "off": "No lee ni guarda notas, y el permiso de recordar cosas está desactivado. No se guarda nada hasta que guardes.",
+      "reads": "El permiso de recordar cosas está desactivado, así que lee notas pero no puede guardar ninguna. No se guarda nada hasta que guardes.",
+      "saves": "El permiso de recordar cosas está activado. No se guarda nada hasta que guardes."
+    },
+    "sandboxProfile": "Perfil de sandbox",
+    "sandboxProfileDefault": "Predeterminado",
+    "sandboxProfileHelp": "Lo usan las ejecuciones sin supervisión y es el perfil inicial de sus chats.",
+    "countPlugins_one": "{{count}} plugin",
+    "countPlugins_other": "{{count}} plugins",
+    "pluginsHelp": "Los plugins que puede usar un chat con este agente. La lista es exacta: una lista vacía no permite ninguno. Un plugin también debe estar activado para la persona que chatea.",
+    "pluginsNone": "No hay plugins instalados. Instala uno en la pestaña Plugins de la página Add-ons.",
+    "pluginOffForYou": "{{plugin}}, desactivado para ti",
+    "pluginGone": "Este plugin ya no está instalado.",
+    "pluginsLoadFailed": "No se pudieron cargar los plugins."
   },
   "run": {
     "workingLine": "Working"
@@ -202,11 +535,11 @@
       "skipped": "Skipped"
     },
     "empty": {
-      "title": "No triggers yet",
-      "text": "A trigger starts a chat for you by itself: at a time, or when a file arrives in a folder. Each run is an ordinary chat that you can open.",
-      "step1": "Write what the chat should do.",
-      "step2": "Pick an agent, or a model, to run it.",
-      "step3": "Choose when it runs, or press Run now."
+      "title": "Aún no hay automatizaciones",
+      "text": "Una automatización se ejecuta sola cuando un complemento informa de un evento, un servicio llama a su dirección de webhook o llega una hora fijada. Entonces ejecuta sus pasos: un agente, una acción de complemento, un Filtro, un mensaje. Puedes abrir cada ejecución.",
+      "step1": "Elige qué la inicia: un evento, una llamada al webhook o una hora.",
+      "step2": "Añade los pasos que ejecuta, como un agente, un Filtro o un mensaje.",
+      "step3": "Guárdala. A partir de ahí se ejecuta sola."
     },
     "task": {
       "back": "Triggers",
@@ -219,7 +552,9 @@
       "noRuns": "This trigger has not run yet.",
       "runMeta": "took {{time}}",
       "prompt": "What to do",
-      "acts": "Permisos"
+      "acts": "Permisos",
+      "runLimit": "Time limit",
+      "project": "Proyecto"
     },
     "edit": {
       "titleNew": "New trigger",
@@ -236,7 +571,8 @@
         "prompt": "What to do",
         "schedule": "When",
         "limits": "Limits",
-        "acts": "Permisos"
+        "acts": "Permisos",
+        "delivery": "Informes"
       },
       "summary": {
         "basics": "{{name}}, {{model}}",
@@ -246,7 +582,8 @@
         "cap": "Up to {{count}} runs a day",
         "capDefault": "Default limit",
         "acts_one": "Puede usar {{count}} tipo de acción",
-        "acts_other": "Puede usar {{count}} tipos de acción"
+        "acts_other": "Puede usar {{count}} tipos de acción",
+        "runLimit": "{{limit}} a run at most"
       },
       "name": "Name",
       "namePlaceholder": "daily-digest",
@@ -264,9 +601,70 @@
       "noChanges": "Nothing differs from the saved trigger.",
       "loadingTask": "Loading trigger",
       "changed_one": "{{count}} change",
-      "changed_other": "{{count}} changes"
+      "changed_other": "{{count}} changes",
+      "watchNoFiles": "Este agente tiene «Sin archivos»: una ejecución de este disparador sabe que llegó un archivo, pero no puede abrirlo. Dale acceso a archivos en su editor o elige otro agente.",
+      "runLimitHint": "The longest one run may take, such as 30m or 2h (1 minute to 24 hours). Empty uses the default. The administrator's limit is the ceiling: a longer value is cut to it.",
+      "runLimitPlaceholder": "default",
+      "agentInProject": "{{name}} (proyecto {{project}})",
+      "projectAgentHint": "Este agente pertenece al proyecto. Un disparador de archivos vigila por defecto los archivos del proyecto.",
+      "folder": {
+        "choose": "Elige una carpeta",
+        "sub": "Carpeta dentro",
+        "subPlaceholder": "Opcional: una carpeta dentro",
+        "hint": "Una de las carpetas de este agente y, si quieres, una carpeta dentro de ella.",
+        "empty": "Elige la carpeta que vigilar.",
+        "dots": "El nombre de una carpeta no puede contener \"..\".",
+        "outside": "Este agente solo puede vigilar carpetas dentro de las suyas: {{folders}}.",
+        "noFolders": "Este agente no tiene ninguna carpeta utilizable. Elige una carpeta en los ajustes del agente."
+      },
+      "delivery": {
+        "now": "Ahora informa a",
+        "where": "Dónde informan las ejecuciones",
+        "mode": "Cuándo informar",
+        "always": "En cada ejecución",
+        "keep": "Mantener: {{place}}",
+        "origin": "El chat donde se propuso",
+        "hint": "Solo se muestran los canales que aprobaste en tus conexiones, en conexiones que pueden escribir en canales.",
+        "fromChat": "Este disparador se propuso en un chat de una app de mensajería: sus informes se quedan en esa conexión.",
+        "loadFailed": "No se pudieron leer las conexiones: {{message}}",
+        "unusable": "{{name}}: {{reason}}",
+        "reason": {
+          "off": "desactivada",
+          "addon_off": "su complemento no está en ejecución",
+          "tool_only": "un servicio para herramientas, no puede recibir informes",
+          "talkback_off": "no puede escribir en canales",
+          "no_channel": "ningún canal aprobado"
+        }
+      }
     },
-    "subtitle": "Inicia un agente según un horario o cuando llega un archivo. Cada ejecución es un chat que puedes abrir."
+    "subtitle": "Inicia un agente según un horario o cuando llega un archivo. Cada ejecución es un chat que puedes abrir.",
+    "projectFilter": {
+      "label": "Proyecto",
+      "all": "Todos los proyectos",
+      "none": "Sin proyecto",
+      "empty": "No hay disparadores para esta elección."
+    },
+    "reports": {
+      "label": "Informa a",
+      "inbox": "Bandeja de entrada",
+      "channel": "Canal {{channel}}",
+      "chat": "Chat {{chat}}",
+      "thread": "Hilo en el chat {{chat}}",
+      "problem": {
+        "off": "La conexión está desactivada",
+        "gone": "Conexión eliminada",
+        "unavailable": "Conexión no disponible",
+        "no_channel": "Canal no aprobado",
+        "blocked": "El envío no está permitido"
+      },
+      "fallback": "Hasta que se corrija, los informes van a la Bandeja de entrada.",
+      "manage": "Gestionar conexión",
+      "connections": "Abrir conexiones",
+      "mode": {
+        "on_change": "Solo cuando la respuesta cambia",
+        "on_problem": "Solo cuando una ejecución falla"
+      }
+    }
   },
   "views": {
     "label": "Área de agentes",
@@ -468,7 +866,7 @@
   },
   "folder": {
     "all": "Todos mis archivos",
-    "one": "Carpetas elegidas",
+    "one": "Solo estas carpetas",
     "scopeLabel": "Archivos que este agente puede alcanzar",
     "allHelp": "Los chats con este agente alcanzan todos tus archivos, como un chat sin agente.",
     "choose": "Elegir carpeta",
@@ -509,6 +907,968 @@
     "effectiveRead": "Está dentro de una carpeta de solo lectura, así que esta solo se puede leer.",
     "effectiveWrite": "Está dentro de una carpeta que se puede cambiar, así que esta también se puede cambiar.",
     "notMounted": "{{n}} carpetas compartidas no caben en el límite de acceso de un chat y no se montan.",
-    "exportNoteMany": "El archivo nombra {{n}} carpetas. Donde lo importes, el agente recibe las carpetas con esas rutas que existan y te pide elegir las demás."
+    "exportNoteMany": "El archivo nombra {{n}} carpetas. Donde lo importes, el agente recibe las carpetas con esas rutas que existan y te pide elegir las demás.",
+    "none": "Sin archivos",
+    "noneHelp": "Este agente no puede acceder a ninguno de tus archivos. Los archivos que adjuntas a un chat se quedan en ese chat. Vigilar una carpeta necesita acceso a archivos: un disparador que vigila una carpeta sigue iniciándose para este agente, pero no puede abrir los archivos que llegan."
+  },
+  "templates": {
+    "researcher": {
+      "description": "Busca, lee fuentes y escribe resúmenes breves."
+    },
+    "reviewer": {
+      "description": "Revisa un cambio y lista primero lo que hay que corregir."
+    },
+    "digest": {
+      "description": "Reúne las novedades de un tema y las resume."
+    },
+    "blank": {
+      "description": "Vacío. Empiece desde cero."
+    }
+  },
+  "wizard": {
+    "title": "Nuevo agente",
+    "supporting": "Cuatro pasos breves. Solo hacen falta un nombre y las instrucciones.",
+    "stepsLabel": "Pasos",
+    "back": "Atrás",
+    "next": "Continuar",
+    "defaultTools": "Herramientas predeterminadas",
+    "step": {
+      "purpose": "Propósito",
+      "abilities": "Capacidades",
+      "where": "Dónde trabaja",
+      "review": "Revisión"
+    },
+    "purpose": {
+      "title": "¿Para qué sirve este agente?",
+      "lead": "Empieza con una plantilla o escribe la tuya. Puedes cambiarlo todo más tarde.",
+      "needs": "Hacen falta un nombre y las instrucciones para continuar.",
+      "modelLine": "Modelo: el que eliges en cada chat.",
+      "modelChoose": "Elegir un modelo fijo",
+      "modelEach": "El que elijo en cada chat"
+    },
+    "abilities": {
+      "title": "¿Cuánto puede hacer por su cuenta?",
+      "lead": "¿No lo tienes claro? Déjalo así: el agente empieza con las herramientas predeterminadas. O elige un nivel, que las reemplaza.",
+      "defaultNote": "No hay nivel elegido. El agente empieza con las herramientas predeterminadas.",
+      "files": "¿Qué archivos tuyos puede ver?",
+      "fine": "Ajustar herramientas una a una",
+      "templateHint": "Esta plantilla sugiere el nivel {{level}}.",
+      "templateUse": "Usar {{level}}"
+    },
+    "where": {
+      "title": "¿Dónde debe trabajar?",
+      "lead": "Opcional. Elige los lugares donde debe trabajar este agente. Aún no se conecta nada.",
+      "chat": "Apps de chat",
+      "chatLead": "Apps donde la gente puede hablar con este agente.",
+      "tools": "Herramientas y servicios",
+      "toolsLead": "Add-ons que le dan nuevas capacidades.",
+      "notInstalled": "No instalado",
+      "generic": "Termina de configurar {{title}}",
+      "loading": "Buscando apps",
+      "empty": "Todavía no hay apps disponibles.",
+      "note": "Elegir una app no la conecta. Al crear el agente, una lista corta te guía en la configuración de cada una.",
+      "find": "Buscar add-ons"
+    },
+    "review": {
+      "title": "Listo para crear",
+      "lead": "Revisa el resumen. Puedes cambiarlo todo más tarde.",
+      "named": "Tiene nombre e instrucciones",
+      "tools": "Herramientas: {{level}}",
+      "modelFixed": "Modelo: {{model}}",
+      "modelEach": "Modelo: el que eliges en cada chat",
+      "apps": "Apps por configurar tras crear: {{count}}",
+      "filesTitle": "Puede ver todos tus archivos.",
+      "filesBody": "Todo lo que puedes abrir en Archivos, este agente lo puede leer. Puedes limitarlo a carpetas.",
+      "limit": "Limitar a carpetas",
+      "setupNext": "Al crear el agente, su página lista los pasos de configuración de las apps que elegiste.",
+      "project": "Trabaja en el proyecto {{name}}.",
+      "projectUnnamed": "Trabaja en el proyecto que elegiste."
+    },
+    "rail": {
+      "title": "Tu agente",
+      "unnamed": "Sin nombre",
+      "abilities": "Capacidades",
+      "modelEach": "Se elige en cada chat",
+      "files": "Archivos",
+      "folders": "Solo carpetas elegidas ({{count}})",
+      "works": "Trabaja en",
+      "thisApp": "Esta app"
+    }
+  },
+  "setup": {
+    "title": "Terminar la configuración",
+    "count": "{{done}} de {{total}} hechos",
+    "dismiss": "Ocultar",
+    "progress": "Progreso de la configuración",
+    "done": "Hecho",
+    "stays": "La lista se queda en esta página hasta que todas las apps estén listas, o hasta que la ocultes.",
+    "connect": "Nueva conexión",
+    "account": "Elegir cuenta",
+    "turnOn": "Activar",
+    "find": "Ver en add-ons",
+    "actionFor": "{{action}}: {{title}}"
+  },
+  "share": {
+    "action": "Compartir",
+    "intro": "Las personas que añadas usan este agente como ellas mismas, con sus propios archivos, colecciones y conexiones.",
+    "roles": {
+      "use": "Puede usar",
+      "useHelp": "Chatean con el agente en sus propios chats y ven lo que necesita.",
+      "viewer": "Puede ver",
+      "viewerHelp": "También pueden leer sus instrucciones y herramientas."
+    },
+    "kind": {
+      "addon": "Complemento",
+      "collection": "Colección",
+      "skill": "Habilidad",
+      "folder": "Carpeta",
+      "connection": "Conexión",
+      "addon-resource": "Recurso de complemento",
+      "mcp": "Servidor MCP",
+      "builtin": "Permiso integrado",
+      "network": "Red",
+      "tool-group": "Grupo de herramientas"
+    },
+    "ownAccess": "Necesitan su propio acceso",
+    "refsApplied_one": "También se compartió {{count}} cosa que usa.",
+    "refsApplied_other": "También se compartieron {{count}} cosas que usa.",
+    "refsFailed": "No se pudo compartir: {{names}}.",
+    "refsSkipped": "No se compartió con todos: {{names}}. Compártelos con cada persona.",
+    "failed": "No se pudo abrir el uso compartido. {{message}}"
+  },
+  "shared": {
+    "readOnly": "Puedes chatear con este agente. Solo su propietario puede cambiarlo."
+  },
+  "needs": {
+    "title": "Lo que necesita este agente",
+    "intro": "El agente funciona como tú, con tu propio acceso.",
+    "none": "Este agente no usa nada más que el chat.",
+    "loadError": "No se pudo comprobar lo que necesita este agente.",
+    "state": {
+      "ok": "Lo tienes",
+      "missing": "No compartido contigo",
+      "unavailable": "No disponible para ti",
+      "ask": "Empieza desactivado en tu chat"
+    },
+    "noticeTitle_one": "Este agente necesita {{count}} cosa que no tienes:",
+    "noticeTitle_other": "Este agente necesita {{count}} cosas que no tienes:",
+    "noticeLink": "Ver lo que necesita",
+    "asksTitle_one": "Este agente pide {{count}} cosa con la que tu chat no empieza:",
+    "asksTitle_other": "Este agente pide {{count}} cosas con las que tu chat no empieza:",
+    "asksHelp": "Se ejecuta como tú. Actívalas en el chat solo si confías en el agente y en la persona que lo compartió."
+  },
+  "project": {
+    "chip": "Proyecto: {{name}}",
+    "deleted": "proyecto eliminado",
+    "files": "Archivos del proyecto",
+    "filesMode": "Modo de archivos",
+    "canEdit": "Puede editar",
+    "readOnly": "Solo lectura",
+    "filesHelp": "El agente trabaja solo en la carpeta de archivos de {{name}}. Las carpetas compartidas y las skills siguen siendo legibles.",
+    "filesHelpNoName": "El agente trabaja solo en la carpeta de archivos de su proyecto. Las carpetas compartidas y las skills siguen siendo legibles.",
+    "memory": "Memoria del proyecto",
+    "memoryHelp": "El agente solo puede guardar una nota en la memoria del proyecto con el permiso «Remember things in the project»: propone un cambio que tú confirmas. Sin el permiso, la memoria es de solo lectura.",
+    "limited": "Limitado por el proyecto",
+    "noShare": "Los agentes de proyecto no se pueden compartir.",
+    "exportHelp": "Exportar escribe un archivo de agente. El proyecto se elige al importar el archivo.",
+    "paused": "Este agente está en pausa porque su proyecto está {{reason}}.",
+    "reason": {
+      "archived": "archivado",
+      "deleted": "eliminado",
+      "changed": "cambiado"
+    },
+    "fix": {
+      "archived": "Abre el proyecto y restáuralo. Después el agente vuelve a funcionar.",
+      "deleted": "El proyecto ya no existe. Restáuralo desde la Papelera en Archivos y el agente volverá a funcionar.",
+      "changed": "Se reemplazó, renombró o movió una carpeta del proyecto. Reconecta el agente para vincularlo de nuevo a las carpetas del proyecto.",
+      "deletedDetach": "El proyecto ya no existe. Desvincula el agente para volver a usarlo, o restaura el proyecto desde la Papelera en Archivos."
+    },
+    "openProject": "Abrir proyecto",
+    "reconnect": "Reconectar",
+    "reconnected": "{{name}} vuelve a estar conectado al proyecto.",
+    "reconnectFailed": "No se pudo reconectar el agente: {{message}}",
+    "unavailable": "No disponible",
+    "listReason": {
+      "archived": "Su proyecto está archivado.",
+      "deleted": "Su proyecto se eliminó.",
+      "changed": "Las carpetas de su proyecto cambiaron. Ábrelo para reconectarlo."
+    },
+    "fact": "Proyecto",
+    "memoryFact": "Memoria",
+    "memoryReadOnly": "Memoria del proyecto, solo lectura",
+    "runsPaused": "Las ejecuciones se reanudan cuando el proyecto vuelve a estar activo."
+  },
+  "importProject": {
+    "title": "Este agente pertenece a un proyecto",
+    "text": "Elige dónde ponerlo. Los agentes de proyecto trabajan solo dentro de su proyecto. Las carpetas compartidas y las skills siguen siendo legibles.",
+    "textNamed": "El archivo es del agente «{{agent}}». Elige dónde ponerlo. Los agentes de proyecto trabajan solo dentro de su proyecto. Las carpetas compartidas y las skills siguen siendo legibles.",
+    "label": "Proyecto",
+    "choose": "Elige un proyecto",
+    "create": "Crear un proyecto llamado '{{name}}'",
+    "createUnnamed": "Crear un proyecto nuevo para este agente",
+    "help": "Solo se muestran tus proyectos activos.",
+    "createHelp": "Se crea un proyecto nuevo llamado {{name}} y se añade el agente.",
+    "needsChoice": "Elige un proyecto, o crea uno, para importar este agente.",
+    "cancel": "Cancelar",
+    "import": "Importar"
+  },
+  "projectField": {
+    "title": "Proyecto",
+    "leadNew": "Pon el agente en un proyecto, o déjalo por su cuenta.",
+    "leadEdit": "El proyecto en el que trabaja el agente. Moverlo cambia lo que puede alcanzar.",
+    "label": "Proyecto",
+    "none": "Sin proyecto",
+    "choose": "Elige un proyecto",
+    "archivedName": "{{name}} (archivado)",
+    "create": "Crear un proyecto nuevo...",
+    "help": "Un agente de proyecto trabaja solo en los archivos y la memoria de su proyecto. Solo se listan tus proyectos activos.",
+    "helpEdit": "Elige otro proyecto, o Sin proyecto, y pulsa Mover.",
+    "saveFirst": "Guarda o descarta tus cambios antes de mover el agente."
+  },
+  "move": {
+    "open": "Mover...",
+    "title": "Mover a {{name}}",
+    "leaveTitle": "Sacar el agente de su proyecto",
+    "detachTitle": "Desvincular del proyecto",
+    "text": "{{agent}} trabajará solo en los archivos y la memoria de {{name}}. Revisa qué cambia antes de confirmar.",
+    "leaveText": "{{agent}} sale de {{name}}. Elige los archivos que conserva y revisa qué cambia.",
+    "detachText": "El proyecto de este agente se eliminó. Elige los archivos que conserva el agente y desvincúlalo.",
+    "cancel": "Cancelar",
+    "confirm": "Mover agente",
+    "detach": "Desvincular del proyecto",
+    "keepLabel": "Archivos que conserva el agente",
+    "keepOne": "Solo esta carpeta",
+    "keepAll": "Todos mis archivos",
+    "keepAllHelp": "El agente trabaja con todos tus archivos, como un agente sin carpeta.",
+    "keepNone": "No se ha elegido ninguna carpeta.",
+    "effectsTitle": "Qué cambia",
+    "pickFolder": "Elige una carpeta para ver qué cambia.",
+    "checking": "Comprobando...",
+    "effect": {
+      "chats_one": "{{count}} chat de este agente sigue siendo legible pero no admite mensajes nuevos. Empieza un chat nuevo para continuar.",
+      "chats_other": "{{count}} chats de este agente siguen siendo legibles pero no admiten mensajes nuevos. Empieza un chat nuevo para continuar.",
+      "loops_one": "{{count}} bucle de esos chats termina.",
+      "loops_other": "{{count}} bucles de esos chats terminan.",
+      "triggers_one": "{{count}} disparador de archivos vigila una carpeta fuera de las carpetas nuevas: {{names}}.",
+      "triggers_other": "{{count}} disparadores de archivos vigilan una carpeta fuera de las carpetas nuevas: {{names}}.",
+      "shares_one": "El agente está compartido con {{count}} persona.",
+      "shares_other": "El agente está compartido con {{count}} personas.",
+      "proposals_one": "Se descarta {{count}} nota pendiente para la memoria del proyecto.",
+      "proposals_other": "Se descartan {{count}} notas pendientes para la memoria del proyecto.",
+      "dropped_one": "Los límites del proyecto nuevo quitan {{count}} herramienta: {{names}}.",
+      "dropped_other": "Los límites del proyecto nuevo quitan {{count}} herramientas: {{names}}.",
+      "grant": "Se quita el permiso para escribir en la memoria del proyecto. Puedes concederlo de nuevo en los ajustes del agente.",
+      "notes": "Las notas propias del agente empiezan vacías. Las notas antiguas siguen en tus archivos, en Memory, dentro de Moved agent notes.",
+      "foldersInto": "El agente trabaja solo en las carpetas de archivos y de memoria de {{name}}.",
+      "foldersOut": "El agente ya no pertenece a un proyecto.",
+      "attachedLost_one": "El proyecto anterior adjuntaba {{count}} herramienta que ya no se aplica: {{names}}.",
+      "attachedLost_other": "El proyecto anterior adjuntaba {{count}} herramientas que ya no se aplican: {{names}}.",
+      "attachedGained_one": "El nuevo proyecto adjunta {{count}} herramienta que recibe el agente: {{names}}.",
+      "attachedGained_other": "El nuevo proyecto adjunta {{count}} herramientas que recibe el agente: {{names}}.",
+      "projectSkills": "Las habilidades del proyecto anterior dejan de aplicarse y empiezan las del nuevo proyecto."
+    },
+    "blocked": {
+      "busy": "Un chat de este agente está ejecutando un turno. Deténlo y luego mueve el agente."
+    },
+    "revoke_one": "Dejar de compartir: este agente está compartido con {{count}} persona y un agente de proyecto no se puede compartir.",
+    "revoke_other": "Dejar de compartir: este agente está compartido con {{count}} personas y un agente de proyecto no se puede compartir.",
+    "disable_one": "Desactivar {{count}} disparador de archivos que vigila una carpeta fuera de las carpetas nuevas ({{names}}).",
+    "disable_other": "Desactivar {{count}} disparadores de archivos que vigilan una carpeta fuera de las carpetas nuevas ({{names}}).",
+    "done": "{{name}} se movió a su nuevo proyecto.",
+    "doneOut": "{{name}} ya no pertenece a un proyecto."
+  },
+  "automations": {
+    "title": "Automatizaciones",
+    "subtitle": "Cuando pasa algo, tus agentes se encargan y tú mantienes el control.",
+    "new": "Nueva automatización",
+    "save": "Guardar automatización",
+    "saved": "Guardada.",
+    "catalogFailed": "No se pudo leer qué puede usar una automatización",
+    "what": "Qué cambia",
+    "advanced": "Más ajustes",
+    "gap": "Segundos mínimos entre ejecuciones",
+    "prompt": "¿Qué debe hacer?",
+    "note": "Nota (opcional)",
+    "remindPrompt": "Recuérdame este elemento.",
+    "autoName": "{{what}} cuando {{when}}",
+    "sentence": "Cuando {{when}}, {{what}}.",
+    "sentenceIf": "Cuando {{when}}, solo si se cumplen las condiciones, {{what}}.",
+    "when": {
+      "something": "algo cambia",
+      "changes": "{{source}} cambia",
+      "webhook": "llega una llamada",
+      "schedule": "llega la hora",
+      "file": "llega un archivo a {{folder}}"
+    },
+    "doing": {
+      "agent": "pide a {{agent}}",
+      "ask": "pide a un agente",
+      "remind": "recuérdamelo ({{offset}})",
+      "flow": "ejecutar sus pasos"
+    },
+    "step": {
+      "when": "Cuándo ocurre",
+      "data": "Datos que recibe",
+      "only": "Solo cuando…",
+      "what": "Qué hacer",
+      "takes": "Recibe",
+      "takesNone": "Este paso no recibe campos.",
+      "gives": "Entrega",
+      "fixed": "Definido en el paso.",
+      "from": "de {{step}} › {{field}}",
+      "unlink": "Desconectar {{field}}",
+      "useField": "Usar un campo para {{field}}",
+      "useFieldShort": "Usar un campo de…",
+      "mismatch": "Recibe {{from}}, espera {{to}}. Revisa el campo.",
+      "after": "Se ejecuta después de {{step}}",
+      "unthen": "No ejecutar después de {{step}}",
+      "goesTo": "Va a {{steps}}",
+      "before": "Antes de ejecutarse",
+      "timeLimit": "Detener este paso después de",
+      "retries": "Si falla",
+      "test": "Probar este paso",
+      "testHint": "Ejecuta solo este paso con los datos de su última ejecución o los ejemplos de sus campos. Un paso que cambiaría algo solo dice lo que haría.",
+      "testSkip": "Caminos no tomados: {{paths}}",
+      "remove": "Quitar paso",
+      "name": "Nombre del paso (opcional)",
+      "nameHint": "Se muestra en el grafo y en las ejecuciones. Déjalo vacío para usar el nombre de lo que ejecuta.",
+      "retryNone": "No volver a intentarlo",
+      "retryTimes_one": "Volver a intentarlo una vez",
+      "retryTimes_other": "Volver a intentarlo hasta {{count}} veces",
+      "otherPathPick": "Otro campo…",
+      "otherPath": "Campo de {{step}}",
+      "otherPathEg": "result.sender.address",
+      "otherPathUse": "Usar",
+      "otherPathCancel": "Cancelar",
+      "otherPathHint": "Escribe la ruta del campo con puntos, por ejemplo result.sender.address. Un campo de los elementos de una lista da la lista de esos valores. El paso comprueba el valor al ejecutarse; una prueba muestra lo que da un paso."
+    },
+    "kind": {
+      "changes": {
+        "title": "Algo cambia",
+        "text": "Un complemento que informa cambios"
+      },
+      "webhook": {
+        "title": "Llega una llamada",
+        "text": "Un servicio llama a tu dirección"
+      },
+      "schedule": {
+        "title": "Una hora",
+        "text": "A horas fijas"
+      },
+      "file": {
+        "title": "Llega un archivo",
+        "text": "En una carpeta que elijas"
+      }
+    },
+    "caller": {
+      "label": "¿Quién lo llamará?",
+      "repohook": {
+        "title": "GitHub",
+        "text": "Un webhook de repositorio firmado por GitHub"
+      },
+      "bearer": {
+        "title": "Un script u otro servicio",
+        "text": "Envía el secreto como token bearer"
+      },
+      "signed": {
+        "title": "Algo que firma con marca de tiempo",
+        "text": "HMAC de la hora y el cuerpo"
+      }
+    },
+    "secret": {
+      "label": "Secreto de firma",
+      "generate": "Genera uno por mí",
+      "own": "Usar un secreto del servicio",
+      "min": "Al menos {{count}} caracteres.",
+      "once": "Se muestra una vez, tras guardar."
+    },
+    "addressLater": "La dirección aparece tras guardar.",
+    "reach": {
+      "localTitle": "Parece una dirección de red doméstica.",
+      "local": "Un servicio de internet no puede llamarla. Da al servidor una dirección pública (un túnel o un proxy inverso con HTTPS) o llama desde la misma red.",
+      "public": "El emisor debe poder llegar a este servidor. Un servicio de internet no puede llamar a un LocalAI que solo está en tu red doméstica: hace falta una dirección pública, como un túnel o un proxy inverso."
+    },
+    "setup": {
+      "title": "Configura quien llama",
+      "repo1": "En el repositorio: Settings, Webhooks, Add webhook.",
+      "repo2": "Payload URL: la dirección de esta automatización.",
+      "repo3": "Content type: application/json.",
+      "repo4": "Secret: el secreto de firma.",
+      "repo5": "Elige los eventos, deja Active activado y guarda.",
+      "repoNote": "GitHub firma cada llamada con X-Hub-Signature-256.",
+      "example": "Llamada de ejemplo",
+      "addressLater": "(dirección, tras guardar)",
+      "yourSecret": "(tu secreto)",
+      "clock": "La marca de tiempo debe estar a menos de 5 minutos del reloj del servidor."
+    },
+    "data": {
+      "from": "De dónde salen los campos",
+      "paste": "Pegar un ejemplo",
+      "test": "Petición de prueba",
+      "hand": "A mano",
+      "sample": "Ejemplo",
+      "sampleHint": "Pega lo que enviará el emisor. De ahí se leen los campos.",
+      "read": "Leer campos",
+      "testLater": "Disponible tras guardar, cuando haya una dirección.",
+      "none": "Aún no hay campos.",
+      "path": "Ruta del campo",
+      "type": "Tipo",
+      "required": "Obligatorio",
+      "add": "Añadir campo",
+      "remove": "Quitar el campo {{path}}",
+      "example": "p. ej. {{value}}",
+      "pickFirst": "Elige primero qué ocurre y sus datos aparecerán aquí.",
+      "error": {
+        "json": "El ejemplo aún no se puede leer.",
+        "object": "Usa un objeto con al menos un campo."
+      }
+    },
+    "types": {
+      "text": "texto",
+      "number": "número",
+      "time": "fecha y hora",
+      "yesno": "sí/no",
+      "list": "lista",
+      "record": "registro",
+      "any": "Cualquiera"
+    },
+    "only": {
+      "add": "Añadir condición",
+      "field": "Campo",
+      "operator": "Operador",
+      "value": "Valor",
+      "pattern": "Patrón",
+      "remove": "Quitar condición",
+      "ignoreCase": "Ignorar mayúsculas",
+      "isNot": "“no es” también requiere que el campo exista.",
+      "help": "Decide si se ejecuta. Vacío: siempre.",
+      "none": "Los horarios y archivos se ejecutan siempre."
+    },
+    "ops": {
+      "is": "es",
+      "is_not": "no es",
+      "contains": "contiene",
+      "starts_with": "empieza por",
+      "matches": "coincide con el patrón",
+      "eq": "=",
+      "ne": "≠",
+      "gt": ">",
+      "ge": "≥",
+      "lt": "<",
+      "le": "≤",
+      "is_yes": "es sí",
+      "is_no": "es no",
+      "before": "antes de",
+      "after": "después de",
+      "within_last": "en los últimos",
+      "within_next": "en los próximos",
+      "empty": "está vacío",
+      "exists": "existe",
+      "not_exists": "no existe"
+    },
+    "verdict": {
+      "empty": "Escribe un patrón.",
+      "invalid": "Patrón no válido.",
+      "unsupported": "No se admiten lookaround ni referencias (RE2).",
+      "noSample": "Válido. No hay ejemplo que probar.",
+      "matches": "Coincide con el ejemplo.",
+      "noMatch": "No coincide con el ejemplo."
+    },
+    "do": {
+      "ask": {
+        "title": "Pedir a un agente",
+        "text": "Trabaja y te informa"
+      },
+      "remind": {
+        "title": "Recordármelo",
+        "text": "Un aviso antes del elemento",
+        "unavailable": "Para elementos con fecha"
+      },
+      "flow": {
+        "title": "Ejecutar varios pasos",
+        "text": "Constrúyela como grafo: agentes, herramientas de complementos, caminos y mensajes."
+      }
+    },
+    "problem": {
+      "source": "Elige qué cambia.",
+      "oneType": "Elige un cambio.",
+      "secret": "El secreto necesita al menos {{count}} caracteres.",
+      "prompt": "Di qué debe hacer.",
+      "pickType": "Elige un evento: este complemento se consulta de uno en uno.",
+      "setup": "Elige {{name}}."
+    },
+    "plan": {
+      "reads": "Qué lee una ejecución",
+      "writes": "Archivo que escribe",
+      "widget": "Widget de inicio que lo muestra"
+    },
+    "created": {
+      "on": "Está activa. Aquí es donde llamarla.",
+      "off": "Guardada, sin activar. Aquí está la dirección.",
+      "address": "Dirección",
+      "shownOnce": "Se muestra una sola vez. Guárdalo ahora.",
+      "offNote": "Está desactivada y rechaza llamadas. Actívala para recibirlas.",
+      "wait": "Esperar una petición de prueba",
+      "waiting": "Esperando una petición en esta dirección. Se guarda y no ejecuta nada.",
+      "stop": "Detener",
+      "received": "Petición de prueba recibida. Sus campos:",
+      "keep": "Conservar estos campos",
+      "kept": "Campos conservados"
+    },
+    "list": {
+      "filter": "Filtrar por estado",
+      "noneWithStatus": "Ninguna automatización tiene este estado.",
+      "shape": "Un inicio y luego {{what}}",
+      "on": "Activa",
+      "off": "Desactivada",
+      "acts": "Puede cambiar cosas por sí sola",
+      "steps": "Varios pasos",
+      "stepCount_one": "{{count}} paso",
+      "stepCount_other": "{{count}} pasos",
+      "byHand": "Se ejecuta cuando la inicias.",
+      "byHandShort": "A mano",
+      "problems_one": "{{count}} problema",
+      "problems_other": "{{count}} problemas",
+      "edit": "Editar",
+      "runs": "Ejecuciones",
+      "hasProblems": "{{name}} tiene problemas. Ábrela para corregirlos.",
+      "approvalsOff": "Se ejecuta sin preguntar"
+    },
+    "does": {
+      "ask": "un agente",
+      "remind": "un recordatorio",
+      "flow": "varios pasos"
+    },
+    "status": {
+      "all": "Todas",
+      "on": "Activas",
+      "paused": "En pausa",
+      "needs_attention": "Requiere atención"
+    },
+    "untitled": "Automatización sin título",
+    "flow": {
+      "prompt": "Ejecuta los pasos de esta automatización.",
+      "note": "Al guardar, se abre el editor con el inicio y el primer paso. Añade más pasos allí. Sigue desactivada hasta que la actives.",
+      "agent": "Primer paso: un agente (opcional)",
+      "instructions": "¿Qué debe hacer el primer agente? (opcional)"
+    },
+    "groups": {
+      "limits": "Con qué frecuencia puede ejecutarse",
+      "limitsHint": "Detiene una automatización que se inicia demasiado a menudo.",
+      "cap": "Máximo de ejecuciones al día",
+      "runLimit": "Detener cada ejecución tras",
+      "limitsMore": "Deja un campo vacío para usar el valor predeterminado.",
+      "acts": "Qué puede hacer por sí sola",
+      "actsHint": "Sin estos, solo puede leer y responder. Concede solo lo que necesite.",
+      "answer": "Adónde va la respuesta",
+      "answerHint": "Tu Bandeja de entrada o un canal que aprobaste.",
+      "files": "Archivos y widget de Inicio",
+      "filesHint": "Opcional: qué lee, dónde escribe y qué muestra tu Inicio.",
+      "readsPlaceholder": "/Notes/inbox.md",
+      "writesPlaceholder": "/Reports/daily.md",
+      "widgetPlaceholder": "/Reports/daily.md"
+    },
+    "kinds": {
+      "start": "Inicio",
+      "agent": "Agente",
+      "addon": "Complemento",
+      "paths": "Caminos",
+      "send": "Enviar mensaje",
+      "inbox": "Enviar a la Bandeja de entrada",
+      "remind": "Recordármelo",
+      "unknown": "Paso",
+      "filter": "Filtro"
+    },
+    "add": {
+      "agent": "Uno de tus agentes trabaja con los datos",
+      "addon": "Una herramienta de un complemento lee o cambia algo",
+      "paths": "Ir por un camino u otro según condiciones",
+      "send": "Un mensaje a un canal que aprobaste",
+      "inbox": "Una fila en tu Bandeja de entrada",
+      "filter": "Seguir solo si se cumplen las condiciones, o quedarse con los elementos de una lista que coinciden"
+    },
+    "agent": {
+      "which": "Qué agente",
+      "pick": "Elige un agente",
+      "instructions": "Más instrucciones (opcional)",
+      "promptHint": "El agente las recibe con los datos de cada ejecución.",
+      "placeholderHint": "Escribe {name} para poner un campo en el texto. Cada uno pasa a ser un campo que recibe este paso.",
+      "send": "Puede enviar mensajes por sí mismo",
+      "sendTo": "Puede enviar a: {{channels}}.",
+      "sendNone": "Aún no tienes un canal aprobado. Aprueba uno en la conexión de una app de chat.",
+      "outsideTitle": "A este agente le llega texto externo",
+      "outside": "Lee contenido escrito por otras personas, como correo, llamadas webhook o los complementos que usa. Ese texto podría dirigir lo que envía el agente. Un paso Enviar mensaje es más seguro.",
+      "addonsTitle": "Qué puede hacer mediante sus complementos",
+      "addonAct": "Actuar mediante {{addon}}",
+      "addonsHint": "Sin esto, el agente solo lee. Con esto, cada llamada que pueda enviar o eliminar espera una aprobación."
+    },
+    "addon": {
+      "tool": "Herramienta",
+      "pick": "Elige una herramienta",
+      "none": "Ningún complemento instalado tiene una herramienta que una automatización pueda usar.",
+      "reads": "Esta herramienta solo lee.",
+      "changes": "Esta herramienta puede cambiar, enviar o borrar cosas. La automatización necesita permiso.",
+      "args": "Argumentos",
+      "argsHint": "Escribe un valor para fijarlo en el paso. Pon {nombre} en un texto para rellenarlo con un campo de un paso anterior, por ejemplo “Hola {name}”. Déjalo vacío para conectarle un campo de un paso anterior.",
+      "fromStep": "De un paso anterior",
+      "fromStepEg": "De un paso anterior, p. ej. {{value}}",
+      "yes": "Sí",
+      "no": "No",
+      "badJson": "Revisa los corchetes y las comillas de este valor.",
+      "badNumber": "Escribe un número."
+    },
+    "paths": {
+      "label": "Camino {{n}}",
+      "labelName": "Nombre del camino {{n}}",
+      "remove": "Quitar el camino {{n}}",
+      "match": "Qué condiciones deben cumplirse",
+      "all": "Todas",
+      "any": "Alguna",
+      "add": "Añadir camino",
+      "else": "Todo lo demás: un camino cuando ningún otro coincide",
+      "elseShort": "Todo lo demás",
+      "every": "Seguir todos los caminos que coincidan",
+      "everyHint": "De forma predeterminada, la ejecución sigue solo el primer camino que coincide.",
+      "help": "Cada camino pasa lo que llegó a los pasos que unas a él."
+    },
+    "send": {
+      "to": "Enviar a",
+      "pick": "Elige un canal",
+      "gone": "{{channel}} (ya no aprobado)",
+      "approved": "Solo se muestran los canales que aprobaste.",
+      "noChannels": "Aún no tienes un canal aprobado. Aprueba uno en la conexión de una app de chat.",
+      "text": "Mensaje",
+      "textPlaceholder": "Nueva reserva de {name}"
+    },
+    "inbox": {
+      "title": "Título",
+      "titlePlaceholder": "Nueva reserva: {kind}",
+      "message": "Mensaje (opcional)"
+    },
+    "each": {
+      "on": "Ejecutar una vez por cada elemento",
+      "list": "Lista",
+      "pick": "Elige una lista",
+      "cap": "Como máximo",
+      "parallel": "A la vez",
+      "onFail": "Si falla un elemento",
+      "stop": "Detener la ejecución",
+      "continue": "Seguir con los demás elementos"
+    },
+    "graph": {
+      "label": "Pasos de la automatización",
+      "add": "Añadir paso",
+      "tidy": "Ordenar",
+      "then": "Después: arrastra para ejecutar otro paso tras este",
+      "unlinked": "Sin conectar",
+      "each": "Por cada {{field}}",
+      "problems_one": "{{count}} problema",
+      "problems_other": "{{count}} problemas",
+      "refused": {
+        "start": "El inicio no recibe nada. Conéctalo al paso que va después.",
+        "self": "Un paso no puede seguirse a sí mismo.",
+        "loop": "Eso crearía un bucle. Una ejecución nunca vuelve a un paso anterior.",
+        "same": "Estos pasos ya están conectados así.",
+        "missing": "Ese paso ya no está."
+      },
+      "zoomIn": "Acercar",
+      "zoomOut": "Alejar",
+      "fit": "Ajustar los pasos a la vista",
+      "approval_asks": "Te pregunta antes",
+      "approval_skipped": "No se pregunta a nadie"
+    },
+    "problems": {
+      "heading": "Problemas",
+      "none": "Sin problemas.",
+      "title_one": "{{count}} problema",
+      "title_other": "{{count}} problemas"
+    },
+    "problemCodes": {
+      "local_unconnected": "no está conectado a un paso anterior.",
+      "local_no_agent": "no tiene agente.",
+      "local_agent_gone": "usa un agente que ya no existe.",
+      "local_no_tool": "no tiene herramienta.",
+      "local_input_unlinked": "necesita un valor para {{field}}.",
+      "local_no_prompt": "necesita instrucciones: ¿qué debe hacer?",
+      "local_secret": "Tu propio secreto debe tener al menos 16 caracteres.",
+      "local_folder": "El agente no puede usar esa carpeta.",
+      "graph_loop": "Los pasos forman un bucle.",
+      "step_bad_config": "tiene un ajuste no válido.",
+      "link_type": "recibe en {{field}} un campo de otro tipo.",
+      "link_no_input": "necesita un valor para {{field}}.",
+      "link_unknown_field": "lee un campo que el paso anterior no entrega.",
+      "link_unknown_input": "recibe un campo que no admite.",
+      "link_input_twice": "recibe {{field}} de dos pasos.",
+      "each_no_field": "se ejecuta por cada elemento pero no tiene lista.",
+      "each_unlinked": "se ejecuta por cada elemento de una lista sin conectar.",
+      "start_unknown": "El inicio ya no está.",
+      "start_unavailable": "El complemento del inicio no está disponible.",
+      "paths_none": "no tiene ningún camino.",
+      "paths_no_condition": "tiene un camino sin condición.",
+      "paths_bad_condition": "tiene una condición no válida.",
+      "send_no_connection": "no tiene un canal al que enviar.",
+      "inbox_no_title": "necesita un título.",
+      "local_one_type": "Elige un cambio.",
+      "local_pick_type": "Elige un evento para el inicio.",
+      "local_setup": "Elige {{field}} para el inicio.",
+      "step_bad_retry": "“{{step}}” se reintenta más veces de las que permite el servidor. Elige menos intentos.",
+      "filter_no_condition": "no tiene ninguna condición.",
+      "filter_bad_condition": "tiene una condición que no es válida.",
+      "filter_bad_items": "indica su lista con una ruta que no es válida.",
+      "filter_too_many": "tiene más de 20 condiciones."
+    },
+    "about": {
+      "description": "Descripción (opcional)",
+      "permissions": "Qué puede hacer por sí sola",
+      "noActs": "Nada: solo lee y responde.",
+      "actSend": "Enviar mensajes a canales que aprobaste",
+      "actAddon": "Cambiar cosas con {{addon}}",
+      "actsHint": "Se derivan de sus pasos. Los concedes al activarla.",
+      "runs": "Ejecuciones",
+      "keep": "Conservar los detalles de cada ejecución",
+      "keep0": "No conservar",
+      "keep86400": "Durante 24 horas",
+      "keep604800": "Durante una semana",
+      "keep2592000": "Durante 30 días",
+      "keepHint": "Los detalles son lo que cada paso recibió y entregó. La lista de ejecuciones se mantiene.",
+      "timeout": "Detener una ejecución después de",
+      "parallel": "Pasos al mismo tiempo",
+      "timeoutHint": "Una ejecución que siga en curso se detiene y cuenta como fallida.",
+      "parallelDefault": "Predeterminado ({{value}})",
+      "parallelHint": "Los pasos en caminos distintos, y los elementos de un paso que se ejecuta una vez por cada elemento, se ejecutan en paralelo hasta este número.",
+      "project": "Proyecto",
+      "noProject": "Sin proyecto",
+      "projectHint": "La página del proyecto muestra la automatización, y un paso puede preguntar a los miembros del proyecto antes de ejecutarse.",
+      "approvalsOff_one": "Las aprobaciones están desactivadas en este servidor: 1 paso se ejecuta sin preguntar a nadie.",
+      "approvalsOff_other": "Las aprobaciones están desactivadas en este servidor: {{count}} pasos se ejecutan sin preguntar a nadie."
+    },
+    "form": {
+      "editInGraph": "Editar en el grafo",
+      "moreSteps": "Añadir más pasos en el grafo"
+    },
+    "editor": {
+      "tabs": "Editar o ejecuciones",
+      "edit": "Editar",
+      "runs": "Ejecuciones",
+      "views": "Vista",
+      "graph": "Grafo",
+      "form": "Formulario",
+      "more": "Más acciones",
+      "about": "Sobre esta automatización",
+      "delete": "Eliminar",
+      "deleteTitle": "¿Eliminar esta automatización?",
+      "deleteBody": "Se eliminarán «{{name}}» y sus ejecuciones. No se puede deshacer.",
+      "deleted": "Automatización eliminada.",
+      "testRun": "Ejecución de prueba",
+      "save": "Guardar",
+      "saved": "Guardada.",
+      "started": "Iniciada. Su ejecución aparece en Ejecuciones.",
+      "on": "Activa",
+      "off": "Desactivada",
+      "draft": "Borrador",
+      "turnOn": "Activar",
+      "turnOff": "Desactivar",
+      "watch": "Vigilar",
+      "reminders": "Recordatorios",
+      "byHand": "Este flujo de trabajo no tiene inicio: solo se ejecuta cuando lo inicias con Ejecución de prueba.",
+      "byHandTitle": "A mano",
+      "becomesWorkflow": "Al guardar, esta automatización tendrá varios pasos. Sigue desactivada hasta que la actives.",
+      "becomesWorkflowOn": "Al guardar, esta automatización tendrá varios pasos y seguirá activa. Si un paso tiene un problema, nada cambia hasta que lo corrijas.",
+      "skipping": "Los pasos están desactivados, así que se omite cada inicio. Activa la automatización o corrige sus problemas.",
+      "hasProblems": "Corrige primero los problemas.",
+      "conflict": "Alguien cambió esta automatización desde que la abriste. Recarga la página para ver la nueva versión.",
+      "loadFailed": "No se pudo abrir esta automatización",
+      "missingTitle": "Automatización no encontrada",
+      "missing": "Puede que se haya eliminado. Vuelve a la lista de automatizaciones.",
+      "export": "Exportar",
+      "exported": "Exportada. Los secretos, datos de ejemplo e historial no están en el archivo. Léelo antes de compartirlo.",
+      "fixFirst": "Esta automatización está activa. Corrige primero los problemas de sus pasos: hasta entonces sigue funcionando como antes."
+    },
+    "runs": {
+      "list": "Ejecuciones",
+      "failed": "No se pudieron leer las ejecuciones",
+      "noneTitle": "Aún no hay ejecuciones",
+      "none": "Pulsa Ejecución de prueba para probarla ahora.",
+      "byHand": "Iniciada por ti",
+      "byStart": "Iniciada por su inicio",
+      "view": "Mostrar la ejecución como",
+      "graph": "Grafo",
+      "table": "Tabla",
+      "stop": "Detener",
+      "again": "Ejecutar de nuevo",
+      "waiting": "Esta ejecución te espera. Respóndele en tu Bandeja de entrada.",
+      "waitingStep": "Esperándote.",
+      "step": "Paso",
+      "what": "Qué pasó",
+      "statusCol": "Estado",
+      "when": "Cuándo",
+      "items_one": "{{count}} elemento",
+      "items_other": "{{count}} elementos",
+      "skipped": "Caminos no tomados: {{paths}}",
+      "notReached": "La ejecución no llegó a este paso.",
+      "stepFailed": "Este paso falló",
+      "openChat": "Abrir el chat del agente",
+      "input": "Recibido",
+      "output": "Entregado",
+      "noDetails": "Los detalles de esta ejecución no se conservan.",
+      "what_done": "Hecho.",
+      "what_running": "En ejecución…",
+      "what_queued": "Esperando para empezar.",
+      "what_waiting": "Esperándote.",
+      "what_skipped": "Omitido.",
+      "what_stopped": "Detenido.",
+      "status": {
+        "queued": "En cola",
+        "running": "En ejecución",
+        "waiting": "Esperándote",
+        "done": "Hecho",
+        "failed": "Fallido",
+        "skipped": "Omitido",
+        "stopped": "Detenido"
+      }
+    },
+    "sender": {
+      "title": "Nombrar el remitente (opcional)",
+      "hint": "Etiquetas opcionales para las llamadas a esta dirección. Déjalas vacías para un webhook simple.",
+      "name": "Nombre del remitente",
+      "type": "Tipo de evento"
+    },
+    "approvalsOff": {
+      "title": "Las aprobaciones están desactivadas en este servidor.",
+      "body": "Un administrador desactivó las aprobaciones: las automatizaciones envían y borran sin preguntar antes a nadie. Cada paso que se ejecuta así queda en el registro de su ejecución."
+    },
+    "duration": {
+      "default": "Predeterminado ({{value}})",
+      "seconds_one": "{{count}} segundo",
+      "seconds_other": "{{count}} segundos",
+      "minutes_one": "{{count}} minuto",
+      "minutes_other": "{{count}} minutos",
+      "hours_one": "{{count}} hora",
+      "hours_other": "{{count}} horas"
+    },
+    "eventSetup": {
+      "optional": "(opcional)",
+      "loading": "Leyendo la lista…",
+      "pick": "Elegir…",
+      "connectionFirst": "Elige primero una conexión.",
+      "noConnection": "Todavía no tienes una conexión para esto.",
+      "addConnection": "Añadir una conexión",
+      "describeFailed": "No se pudieron leer las opciones: {{message}}",
+      "retry": "Reintentar"
+    },
+    "import": {
+      "openDialog": "Importar",
+      "title": "Importar una automatización",
+      "file": "O elige un archivo",
+      "paste": "Pega el contenido del archivo",
+      "unreadable": "Esto no es un archivo de automatización.",
+      "note": "Llega desactivada. Los secretos, permisos y conexiones no están en el archivo; vuelve a indicarlos.",
+      "run": "Importar",
+      "done": "Importada. Está desactivada.",
+      "open": "Abrirla",
+      "close": "Cerrar",
+      "missingAgents": "Agentes que no están en este servidor: {{names}}. Elige otros antes de activarla.",
+      "missingAddons": "Complementos no instalados: {{names}}.",
+      "webhook": "Un webhook recibe una dirección y un secreto nuevos.",
+      "summary_one": "{{name}}: {{count}} paso",
+      "summary_other": "{{name}}: {{count}} pasos",
+      "problems_one": "Hay {{count}} cosa que revisar antes de poder activarla.",
+      "problems_other": "Hay {{count}} cosas que revisar antes de poder activarla."
+    },
+    "ask": {
+      "on": "Preguntar antes de ejecutarlo",
+      "stepCan": "Este paso puede enviar o eliminar.",
+      "agentCan": "Este agente puede enviar o borrar a través de sus complementos.",
+      "who": "Preguntar a",
+      "whoOwner": "A ti",
+      "whoProject": "Cualquiera del proyecto",
+      "whoOwnerHint": "Solo tú puedes responder.",
+      "whoProjectHint": "Tú y todos los que pueden escribir en el proyecto. Basta la primera respuesta.",
+      "noProject": "Para preguntar a las personas de un proyecto, elige el proyecto en Acerca de esta automatización.",
+      "wait": "Esperar",
+      "wait3600": "1 hora",
+      "wait14400": "4 horas",
+      "wait86400": "1 día",
+      "wait259200": "3 días",
+      "late": "Si nadie responde",
+      "lateSkip": "No ejecutarlo",
+      "lateStop": "Detener la ejecución y avisarme",
+      "message": "Mensaje",
+      "messageHint": "Qué revisar antes de aprobar",
+      "canEdit": "Se puede editar antes de aprobar",
+      "onReject": "Si se rechaza, pasar mi motivo (una salida “si se rechaza”)",
+      "rejectedPort": "si se rechaza",
+      "waits": "La solicitud espera en tu Bandeja. Ves lo que hará el paso antes de que se ejecute.",
+      "agentWaits": "Cada llamada que envía o elimina espera en tu Bandeja, con lo que el agente quiere hacer. Un rechazo termina el paso.",
+      "skipped": "Las aprobaciones están desactivadas en este servidor: este paso se ejecuta sin preguntar a nadie.",
+      "off": "Desactivado: el paso se ejecuta sin preguntar a nadie. Actívalo para aprobar antes cada ejecución de este paso.",
+      "outsideTitle": "Texto de fuera puede llegar a un paso que envía o borra",
+      "outside": "Este paso puede enviar o borrar, y puede leer lo que escriben otras personas, como correo, llamadas de webhook o datos de complementos. Se ejecuta sin preguntar antes. Añade un paso Filtro antes, o activa su aprobación."
+    },
+    "filter": {
+      "mode": "Qué filtra",
+      "modeRun": "La ejecución",
+      "modeItems": "Elementos de una lista",
+      "list": "Lista",
+      "listHint": "La ruta de la lista, por ejemplo result.messages. Las condiciones comprueban entonces cada elemento, con rutas dentro del elemento; usa value para una lista de textos o números.",
+      "helpRun": "Si se cumplen las condiciones, la ejecución sigue y pasa lo recibido. Si no, se omiten los pasos siguientes.",
+      "helpItems": "El paso da los elementos que coinciden y cuántos son. Si ninguno coincide, se omiten los pasos siguientes."
+    },
+    "start": {
+      "remindersKept": "Los recordatorios que puso la vigilancia siguen funcionando como antes.",
+      "insteadOfChat": "Un elemento nuevo ejecuta estos pasos en lugar de un chat con el modelo.",
+      "moved": "Ejecutar también cuando solo cambia la hora",
+      "movedHint": "Cuando un elemento solo cambia de hora, la vigilancia mueve su recordatorio sin usar el modelo. Con esto activado, también se ejecutan los pasos."
+    },
+    "templates": {
+      "title": "O empieza con una plantilla",
+      "use": "Usar esta",
+      "morning": {
+        "name": "Plan de la mañana",
+        "text": "Cada día laborable a las 08:00, un agente escribe tu plan del día.",
+        "prompt": "Mira lo que tengo hoy y escribe un plan breve del día, lo más importante primero."
+      },
+      "files": {
+        "name": "Ordenar archivos nuevos",
+        "text": "Cuando llega un archivo a una carpeta, un agente lo lee y te dice qué es.",
+        "prompt": "Lee el archivo nuevo. Dime en dos líneas qué es y qué debo hacer con él."
+      },
+      "intake": {
+        "name": "Solicitudes de un formulario",
+        "text": "Llega una llamada a una dirección web; los pasos la revisan, un agente la gestiona y recibes una línea en tu bandeja.",
+        "prompt": "Lee la solicitud y escribe una respuesta breve que pueda revisar."
+      }
+    }
+  },
+  "admin": {
+    "workflows": "Flujos de trabajo ({{count}})",
+    "noneWorkflows": "No hay flujos de trabajo.",
+    "steps_one": "{{count}} paso",
+    "steps_other": "{{count}} pasos"
+  },
+  "ports": {
+    "takes": "Recibe",
+    "gives": "Entrega",
+    "takesHint": "Cada campo es una entrada del paso, que llena un campo de un paso anterior. Sin campos, el paso toma los marcadores {name} de sus instrucciones.",
+    "givesHint": "El agente responde con cada campo y los pasos siguientes pueden usarlos. Sin campos, entrega un texto, answer.",
+    "name": "Nombre",
+    "namePh": "tema",
+    "type": "Tipo",
+    "items": "Tipo de los elementos",
+    "label": "Etiqueta",
+    "labelPh": "Qué contiene (opcional)",
+    "remove": "Quitar {{name}}",
+    "add": "Añadir campo",
+    "summary": "Recibe {{takes}}, entrega {{gives}}",
+    "summaryNone": "Sus marcadores y una respuesta"
+  },
+  "usedBy": {
+    "title": "Usado por automatizaciones",
+    "none": "Ninguna automatización tiene un paso de este agente.",
+    "step": "Un paso de esta automatización",
+    "deleteTitle": "¿Eliminar {{name}}?",
+    "deleteAsk_one": "Esta automatización usa el agente. Su próxima ejecución falla hasta que elijas otro agente en ella:",
+    "deleteAsk_other": "Estas {{count}} automatizaciones usan el agente. Sus próximas ejecuciones fallan hasta que elijas otro agente en ellas:",
+    "deleteAnyway": "Eliminar de todos modos"
   }
 }

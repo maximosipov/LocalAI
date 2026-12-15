@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/schema"
@@ -226,12 +227,13 @@ func newEvidenceGate(cfg *config.ModelConfig, messages []schema.Message) *eviden
 		return nil
 	}
 	g := &evidenceGate{sources: check.Sources, sourcesLabel: check.SourcesHeading()}
+	systemPrompt := cfg.RenderedSystemPrompt(time.Now())
 	if check.Numbers {
 		g.note = check.EvidenceNote()
-		g.evidence = evidenceNumbers(cfg.SystemPrompt, messages)
+		g.evidence = evidenceNumbers(systemPrompt, messages)
 	}
 	if check.URLs {
-		g.requestURLs = evidenceURLs(cfg.SystemPrompt, messages)
+		g.requestURLs = evidenceURLs(systemPrompt, messages)
 		g.urlsNote = check.UnverifiedURLsNote
 	}
 	return g
@@ -253,6 +255,11 @@ func (g *evidenceGate) markToolExecuted(result string) {
 // suffix returns the text to append to answer, or "" when it needs none.
 func (g *evidenceGate) suffix(answer string) string {
 	if g == nil {
+		return ""
+	}
+	// An empty answer gets nothing appended: a source line or a note alone would
+	// read as an answer and hide that the model said nothing.
+	if strings.TrimSpace(answer) == "" {
 		return ""
 	}
 	var suffix string

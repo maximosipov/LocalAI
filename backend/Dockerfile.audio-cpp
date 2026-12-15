@@ -57,6 +57,13 @@ ARG APT_PORTS_MIRROR
 # CMAKE_CUDA_ARCHITECTURES is unset, and no CI runner has a GPU to enumerate.
 # The value is the same cuda-major-version the matrix entry declares.
 ARG CUDA_MAJOR_VERSION
+# ROCm packages installed when BUILD_TYPE=hipblas: the BLAS and hipCUB headers
+# this backend compiles against. The names depend on the ROCm release of
+# BASE_IMAGE (see docs/content/getting-started/build.md); this backend needs
+# hipCUB on top of the BLAS list the other Dockerfiles use. The default is for
+# the ROCm 10.1 base (hipCUB is in amdrocm-ccl-dev10.1); on ROCm 7.x use
+# "hipblas-dev rocblas-dev hipcub-dev".
+ARG ROCM_PACKAGES="amdrocm-blas-dev10.1 amdrocm-ccl-dev10.1"
 
 ENV BUILD_TYPE=${BUILD_TYPE} \
     CUDA_MAJOR_VERSION=${CUDA_MAJOR_VERSION} \
@@ -76,19 +83,21 @@ WORKDIR /build
 # BUILD_TYPE=vulkan additionally needs the loader headers and glslc; both are in
 # Noble. The CUDA and ROCm toolkits come from their matching BASE_IMAGE.
 RUN --mount=type=bind,source=.docker/apt-mirror.sh,target=/usr/local/sbin/apt-mirror \
+    --mount=type=bind,source=.docker/rocm-compat-links.sh,target=/usr/local/sbin/rocm-compat-links \
     sh /usr/local/sbin/apt-mirror && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
+    sh /usr/local/sbin/apt-mirror apt-get update && \
+    sh /usr/local/sbin/apt-mirror apt-get install -y --no-install-recommends \
         git cmake build-essential pkg-config ca-certificates \
         libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc && \
     if [ "${BUILD_TYPE}" = "vulkan" ]; then \
-        apt-get install -y --no-install-recommends libvulkan-dev glslc; \
+        sh /usr/local/sbin/apt-mirror apt-get install -y --no-install-recommends libvulkan-dev glslc; \
     fi && \
     if [ "${BUILD_TYPE}" = "hipblas" ]; then \
-        apt-get install -y --no-install-recommends hipblas-dev rocblas-dev hipcub-dev; \
+        sh /usr/local/sbin/apt-mirror apt-get install -y --no-install-recommends ${ROCM_PACKAGES} && \
+        sh /usr/local/sbin/rocm-compat-links; \
     fi && \
     if [ "${TARGETARCH}" = "arm64" ]; then \
-        apt-get install -y --no-install-recommends gcc-14 g++-14; \
+        sh /usr/local/sbin/apt-mirror apt-get install -y --no-install-recommends gcc-14 g++-14; \
     fi && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
@@ -102,14 +111,13 @@ COPY . /LocalAI
 # the table has to COMPILE even though a host only ever dlopens the one its own
 # CPU supports, so one unbuildable variant fails the whole image.
 #
-# ON EVERY arm64 BUILD_TYPE, which is where this differs from llama-cpp's script
-# and why that difference is spelled out rather than assumed. llama-cpp only
-# needs gcc-14 for its pure-CPU image because its GPU builds run
-# llama-cpp-fallback, which has no variant table at all. This backend's Makefile
-# sets ENGINE_ENABLE_CPU_ALL_VARIANTS for every non-Darwin build, GPU included,
-# so an arm64 GPU image would hit the identical compile error. Gating this on an
-# empty BUILD_TYPE would leave that trap armed for the first arm64 GPU entry
-# added to the matrix, which today has none.
+# ON EVERY arm64 BUILD_TYPE: this backend's Makefile sets ENGINE_ENABLE_CPU_ALL_VARIANTS
+# for every non-Darwin build, GPU included, so an arm64 GPU image hits the same compile
+# error. llama-cpp no longer needs this step: its variants come from a separate stage
+# (backend/Dockerfile.llama-cpp, cpu-variants). This backend cannot use that stage because
+# its ggml is vendored and configured by the audio.cpp project's own CMake
+# (ENGINE_ENABLE_*), at its own pin, and the engine links ggml statically with its
+# variants, so there is no loader and GPU backend tree to split from the CPU tree.
 RUN --mount=type=cache,target=/root/.ccache,id=audio-cpp-ccache-${TARGETARCH}-${BUILD_TYPE},sharing=locked \
     if [ "${TARGETARCH}" = "arm64" ]; then \
         export CC=gcc-14 CXX=g++-14; \

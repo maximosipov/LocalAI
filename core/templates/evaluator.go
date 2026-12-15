@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/core/privacy"
 	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/pkg/functions"
 	"github.com/mudler/xlog"
@@ -125,7 +127,7 @@ func (e *Evaluator) TemplateMessages(input schema.OpenAIRequest, messages []sche
 		// First attempt to populate content via a chat message specific template
 		if config.TemplateConfig.ChatMessage != "" {
 			chatMessageData := ChatMessageTemplateData{
-				SystemPrompt: config.SystemPrompt,
+				SystemPrompt: config.RenderedSystemPrompt(time.Now()),
 				Role:         r,
 				RoleName:     role,
 				Content:      i.StringContent,
@@ -209,7 +211,7 @@ func (e *Evaluator) TemplateMessages(input schema.OpenAIRequest, messages []sche
 	}
 
 	predInput = strings.Join(mess, joinCharacter)
-	xlog.Debug("Prompt (before templating)", "prompt", predInput)
+	xlog.Debug("Prompt (before templating)", "prompt", privacy.Redact(input.Context, predInput))
 
 	promptTemplate := ChatPromptTemplate
 
@@ -218,7 +220,7 @@ func (e *Evaluator) TemplateMessages(input schema.OpenAIRequest, messages []sche
 	}
 
 	templatedInput, err := e.EvaluateTemplateForPrompt(promptTemplate, *config, PromptTemplateData{
-		SystemPrompt:         config.SystemPrompt,
+		SystemPrompt:         config.RenderedSystemPrompt(time.Now()),
 		SuppressSystemPrompt: suppressConfigSystemPrompt,
 		Input:                predInput,
 		Functions:            funcs,
@@ -227,7 +229,7 @@ func (e *Evaluator) TemplateMessages(input schema.OpenAIRequest, messages []sche
 	})
 	if err == nil {
 		predInput = templatedInput
-		xlog.Debug("Template found, input modified", "input", predInput)
+		xlog.Debug("Template found, input modified", "input", privacy.Redact(input.Context, predInput))
 	} else {
 		xlog.Debug("Template failed loading", "error", err)
 	}

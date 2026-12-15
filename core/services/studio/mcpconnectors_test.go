@@ -57,7 +57,7 @@ func (f *fakeMCPConnectors) Resolve(_ context.Context, user string, refs []strin
 	}
 	if all {
 		for _, c := range f.conns[user] {
-			if c.Enabled {
+			if c.Enabled && !c.AgentsOnly {
 				use(c)
 			}
 		}
@@ -99,18 +99,20 @@ func newFakeMCPConnectors() *fakeMCPConnectors {
 type mcpConnRig struct {
 	*agentRig
 	fc *fakeMCPConnectors
-	// asks counts calls of the model MCP hook.
-	asks *int
 	// servers is what the model has.
 	servers *[]studio.ModelMCPServer
 }
 
 func newMCPConnRig(script func(workspace.Actor, string) []studiotest.ToolStep, fc *fakeMCPConnectors, modelFns ...functions.Function) *mcpConnRig {
+	return newMCPConnRigWith(script, fc, nil, modelFns...)
+}
+
+// newMCPConnRigWith is newMCPConnRig with one more option on the Deps.
+func newMCPConnRigWith(script func(workspace.Actor, string) []studiotest.ToolStep, fc *fakeMCPConnectors, opt func(*studio.Deps), modelFns ...functions.Function) *mcpConnRig {
 	as, err := agents.NewJSON("")
 	Expect(err).NotTo(HaveOccurred())
 	fm := &fakeMCP{fns: modelFns}
 	ask := &mcpAsk{}
-	asks := 0
 	servers := []studio.ModelMCPServer{{Name: "crm", Auto: true}, {Name: "mail", Auto: true}, {Name: "manual", Auto: false}}
 	svc, h := newToolService(script, func(d *studio.Deps) {
 		d.Agents, d.Connectors = as, fc
@@ -121,15 +123,17 @@ func newMCPConnRig(script func(workspace.Actor, string) []studiotest.ToolStep, f
 			return servers
 		}
 		d.MCP = func(_ context.Context, user, model string, only []string, limited bool) (mcpendpoint.ToolExecutor, []string) {
-			asks++
-			ask.only, ask.limited = only, limited
+			ask.record(only, limited)
 			if len(modelFns) == 0 {
 				return nil, nil
 			}
 			return fm, nil
 		}
+		if opt != nil {
+			opt(d)
+		}
 	})
-	return &mcpConnRig{agentRig: &agentRig{svc: svc, h: h, agents: as, ask: ask}, fc: fc, asks: &asks, servers: &servers}
+	return &mcpConnRig{agentRig: &agentRig{svc: svc, h: h, agents: as, ask: ask}, fc: fc, servers: &servers}
 }
 
 func (r *mcpConnRig) turn(id, text string) {
@@ -155,6 +159,43 @@ var _ = Describe("mcpconnectors", func() {
 		Expect(res).To(HaveLen(1), "result = %+v", res)
 		Expect(res[0].Out).To(Equal("from c1"), "result = %+v", res)
 		Expect(fc.calls).To(ContainElement("c1/doc_search"), "calls = %v", fc.calls)
+	})
+
+	It("a plain chat does not get a connector for agents only, nor list it, while an agent naming it does", func() {
+		fc := newFakeMCPConnectors()
+		fin := mcpConn("c4", "Finance", true)
+		fin.AgentsOnly = true
+		fc.conns[alice] = append(fc.conns[alice], fin)
+		fc.tools["c4"] = []string{"book_invoice"}
+		r := newMCPConnRig(sayOK, fc)
+		id := create(r.svc, alice)
+		r.turn(id, "hi")
+		names := r.h.ToolNames(id)
+		Expect(names).To(ContainElement("doc_search"), "tools = %v, a normal connector must stay", names)
+		Expect(names).NotTo(ContainElement("book_invoice"), "tools = %v hold the agents-only connector", names)
+		Expect(fc.asked).NotTo(ContainElement("c4"), "a plain chat asked for the agents-only connector")
+		panel, err := r.svc.Tools(context.Background(), alice, id)
+		Expect(err).NotTo(HaveOccurred())
+		for _, c := range panel.Connectors {
+			Expect(c.ID).NotTo(Equal("c4"), "the panel of a plain chat offers the agents-only connector: %+v", panel.Connectors)
+		}
+		draft, err := r.svc.DraftTools(context.Background(), alice, "", "", studio.Switches{})
+		Expect(err).NotTo(HaveOccurred())
+		for _, c := range draft.Connectors {
+			Expect(c.ID).NotTo(Equal("c4"), "a new chat offers the agents-only connector: %+v", draft.Connectors)
+		}
+
+		r.save(agents.Agent{ID: "ag", Name: "A", MCPServers: []string{"connector:c4"}})
+		withAgent := r.chatWith("ag")
+		r.turn(withAgent, "hi")
+		names = r.h.ToolNames(withAgent)
+		Expect(names).To(ContainElement("book_invoice"), "tools = %v, the agent names the connector", names)
+		Expect(names).NotTo(ContainElement("doc_search"), "tools = %v", names)
+		panel, err = r.svc.Tools(context.Background(), alice, withAgent)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(panel.Connectors).To(HaveLen(1))
+		Expect(panel.Connectors[0].ID).To(Equal("c4"))
+		Expect(panel.Connectors[0].Usable).To(BeTrue())
 	})
 
 	It("a connector tool cannot take a built in or an addon name", func() {
@@ -215,8 +256,9 @@ var _ = Describe("mcpconnectors", func() {
 		Expect(names).NotTo(ContainElement("mail_send"), "tools = %v, want only the granted connector c1", names)
 		Expect(names).NotTo(ContainElement("never"), "tools = %v, want only the granted connector c1", names)
 		Expect(names).NotTo(ContainElement("bob_tool"), "tools = %v, want only the granted connector c1", names)
-		Expect(r.ask.limited).To(BeTrue(), "the model hook was asked %+v, want the unprefixed name only", r.ask)
-		Expect(r.ask.only).To(Equal([]string{"crm"}), "the model hook was asked %+v, want the unprefixed name only", r.ask)
+		ask := r.ask.snapshot()
+		Expect(ask.limited).To(BeTrue(), "the model hook was asked %+v, want the unprefixed name only", ask)
+		Expect(ask.only).To(Equal([]string{"crm"}), "the model hook was asked %+v, want the unprefixed name only", ask)
 		msg := strings.Join(r.h.Sent(id), "\n")
 		for _, want := range []string{"unavailable this turn", "MCP connector Off", "MCP connector gone", "MCP connector b1"} {
 			Expect(msg).To(ContainSubstring(want), "note lacks %q: %q", want, msg)
@@ -230,7 +272,7 @@ var _ = Describe("mcpconnectors", func() {
 		r.save(agents.Agent{ID: "ag", Name: "A", MCPServers: []string{"connector:c2"}})
 		id := r.chatWith("ag")
 		r.turn(id, "hi")
-		Expect(*r.asks).To(BeNumerically("==", 0), "the model hook was called %d times", *r.asks)
+		Expect(r.ask.snapshot().calls).To(BeZero(), "the model hook should not be called")
 		names := r.h.ToolNames(id)
 		Expect(names).To(ContainElement("mail_send"), "tools = %v", names)
 		Expect(names).NotTo(ContainElement("doc_search"), "tools = %v", names)
@@ -262,16 +304,18 @@ var _ = Describe("mcpconnectors", func() {
 		r := newMCPConnRig(sayOK, fc, lookupFn())
 		id := create(r.svc, alice)
 		r.turn(id, "one")
-		Expect(r.h.ToolNames(id)).To(ContainElement("doc_search"), "before: tools %v, asked %+v", r.h.ToolNames(id), r.ask)
-		Expect(r.ask.limited).To(BeFalse(), "before: tools %v, asked %+v", r.h.ToolNames(id), r.ask)
+		ask := r.ask.snapshot()
+		Expect(r.h.ToolNames(id)).To(ContainElement("doc_search"), "before: tools %v, asked %+v", r.h.ToolNames(id), ask)
+		Expect(ask.limited).To(BeFalse(), "before: tools %v, asked %+v", r.h.ToolNames(id), ask)
 		Expect(r.svc.SetMcpOff(context.Background(), alice, id, []string{"connector:c1", "crm"})).To(Succeed())
 		r.turn(id, "two")
 		names := r.h.ToolNames(id)
 		Expect(names).NotTo(ContainElement("doc_search"), "tools after switching Docs off = %v", names)
 		Expect(names).To(ContainElement("mail_send"), "tools after switching Docs off = %v", names)
 		// The plain chat's own servers are the auto ones; with crm off, only mail is asked for.
-		Expect(r.ask.limited).To(BeTrue(), "the model hook was asked %+v, want the auto servers less crm", r.ask)
-		Expect(r.ask.only).To(Equal([]string{"mail"}), "the model hook was asked %+v, want the auto servers less crm", r.ask)
+		ask = r.ask.snapshot()
+		Expect(ask.limited).To(BeTrue(), "the model hook was asked %+v, want the auto servers less crm", ask)
+		Expect(ask.only).To(Equal([]string{"mail"}), "the model hook was asked %+v, want the auto servers less crm", ask)
 	})
 
 	It("an agent chat switches off within its grants and never adds beyond them", func() {
@@ -286,7 +330,8 @@ var _ = Describe("mcpconnectors", func() {
 		Expect(names).NotTo(ContainElement("doc_search"), "tools = %v", names)
 		Expect(names).NotTo(ContainElement("never"), "tools = %v", names)
 		Expect(names).To(ContainElement("mail_send"), "tools = %v", names)
-		Expect(r.ask.only).To(Equal([]string{"crm"}), "asked %+v", r.ask)
+		ask := r.ask.snapshot()
+		Expect(ask.only).To(Equal([]string{"crm"}), "asked %+v", ask)
 		panel, err := r.svc.Tools(context.Background(), alice, id)
 		Expect(err).NotTo(HaveOccurred())
 		var ids []string

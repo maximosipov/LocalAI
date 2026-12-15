@@ -22,19 +22,19 @@
     "nodesLabel": "Nodes"
   },
   "assistant": {
-    "title": "Gestisci LocalAI chattando",
-    "description": "Installa modelli, cambia backend, modifica configurazioni e controlla lo stato parlando con LocalAI.",
+    "title": "Gestisci {{appName}} chattando",
+    "description": "Installa modelli, cambia backend, modifica configurazioni e controlla lo stato parlando con {{appName}}.",
     "open": "Apri assistente",
-    "tooltip": "Gestisci LocalAI chattando",
+    "tooltip": "Gestisci {{appName}} chattando",
     "noModel": "Scegli prima un modello di chat.",
     "startFailed": "Impossibile avviare la chat dell'assistente: {{message}}",
-    "chatTitle": "Assistente LocalAI"
+    "chatTitle": "Assistente {{appName}}"
   },
   "input": {
     "placeholder": "Messaggio...",
-    "attachImage": "Allega immagine",
-    "attachAudio": "Allega audio",
     "attachFile": "Allega file",
+    "dropFiles": "Rilascia i file per allegarli",
+    "dropFilesNote": "Rilascia i file per allegarli al messaggio.",
     "enterToSend": "Invio per inviare",
     "selectModelFirst": "Seleziona prima un modello",
     "sendMessage": "Invia messaggio",
@@ -60,7 +60,11 @@
     "count_other": "{{count}} modelli caricati",
     "stop": "Ferma modello",
     "stopAll": "Ferma tutti",
-    "serving": "Serving"
+    "serving": "Serving",
+    "menu": "Azioni per {{name}}",
+    "edit": "Modifica configurazione",
+    "logs": "Log",
+    "openLogs": "Apri i log di {{name}}"
   },
   "stopDialog": {
     "title": "Ferma modello",
@@ -82,17 +86,23 @@
       "step2Title": "Installa un modello",
       "step2Body": "Clicca installa per scaricarlo e configurarlo automaticamente.",
       "step3Title": "Inizia a chattare",
-      "step3Body": "Chatta con il tuo modello dal browser o usa l'API."
+      "step3Body": "Chatta con il tuo modello dal browser o usa l'API.",
+      "step4Title": "Collega i tuoi agenti",
+      "step4Body": "Crea una chiave API, poi collega un agente di programmazione: {{agents}}. La guida compila per te indirizzo e chiave.",
+      "step5Title": "Estendi {{appName}} con un add-on",
+      "step5Body": "Gli add-on aggiungono nuove funzioni. Installali dalla libreria."
     },
     "browseGallery": "Sfoglia galleria modelli",
     "importModel": "Importa modello",
     "docs": "Documentazione",
     "noModelsTitle": "Nessun modello disponibile",
-    "noModelsBody": "Non ci sono ancora modelli installati. Chiedi al tuo amministratore di configurare i modelli per iniziare a chattare."
+    "noModelsBody": "Non ci sono ancora modelli installati. Chiedi al tuo amministratore di configurare i modelli per iniziare a chattare.",
+    "connectAgents": "Collega un agente di programmazione",
+    "browseAddons": "Sfoglia gli add-on"
   },
   "connect": {
     "title": "Un endpoint, ogni API",
-    "subtitle": "LocalAI offre una propria API completa: generazione di immagini e video, profondità, rilevamento oggetti, reranking, audio, riconoscimento del volto e della voce e voce in tempo reale via WebRTC e WebSocket. In più, un livello di compatibilità drop-in fa funzionare senza modifiche qualsiasi app creata per OpenAI, Anthropic, Ollama o OpenAI Responses.",
+    "subtitle": "{{appName}} offre una propria API completa: generazione di immagini e video, profondità, rilevamento oggetti, reranking, audio, riconoscimento del volto e della voce e voce in tempo reale via WebRTC e WebSocket. In più, un livello di compatibilità drop-in fa funzionare senza modifiche qualsiasi app creata per OpenAI, Anthropic, Ollama o OpenAI Responses.",
     "nativeTitle": "API nativa",
     "compatTitle": "Compatibilità drop-in",
     "apiReference": "Riferimento API completo",
@@ -100,7 +110,8 @@
     "copied": "Copiato",
     "browse": "Esplora le API",
     "hide": "Nascondi gli endpoint",
-    "dismiss": "Ignora"
+    "dismiss": "Ignora",
+    "agentsLink": "Collega un agente di programmazione: crea una chiave API e copia la sua configurazione"
   },
   "jump": {
     "heading": "Jump back in",
@@ -130,8 +141,8 @@
       "desc": "Server MCP che le tue chat possono usare"
     },
     "memory": {
-      "label": "Memoria",
-      "desc": "Raccolte in cui le tue chat possono cercare"
+      "label": "Conoscenza",
+      "desc": "Conoscenza in cui le tue chat possono cercare"
     },
     "complete": "completa"
   },
@@ -139,7 +150,15 @@
     "appUnavailable": "L’app non è più disponibile.",
     "addonsDownTitle": "I componenti aggiuntivi non rispondono ora",
     "addonsDownBody": "{{name}} è un componente aggiuntivo. Riprova tra un momento.",
-    "addonsRetry": "Riprova"
+    "addonsRetry": "Riprova",
+    "setupDownTitle": "La configurazione non è disponibile al momento",
+    "setupDownBody": "{{appName}} non è riuscito ad aprire la pagina di configurazione del componente aggiuntivo {{name}}. Puoi continuare a usare {{appName}}. La configurazione resta incompleta finché il componente non è in esecuzione.",
+    "setupOpenTitle": "La configurazione non è completa",
+    "setupOpenBody": "Il componente aggiuntivo {{name}} deve ancora completare la configurazione di questo server {{appName}}.",
+    "setupRetry": "Riprova",
+    "setupAddons": "Apri i componenti aggiuntivi",
+    "setupContinue": "Continua la configurazione",
+    "setupSkip": "Salta per ora"
   },
   "picker": {
     "aliasOf": "alias di {{target}}",
@@ -147,9 +166,73 @@
     "disabled": "disattivato",
     "pinned": "fissato",
     "useTyped": "Usa \"{{name}}\"",
+    "chooseModel": "Scegli un modello",
+    "defaultMissing": "Il tuo modello predefinito {{model}} non è installato. Scegli un modello.",
     "empty": "Nessun modello disponibile",
     "add": "Aggiungi un modello",
-    "remove": "Rimuovi {{name}}",
     "clear": "Cancella"
+  },
+  "starters": {
+    "checkingFit": "Verifica dei modelli adatti al tuo hardware…",
+    "title": "Consigliato per la tua macchina",
+    "tier": {
+      "cpu": "Solo CPU",
+      "gpu-small": "GPU piccola",
+      "gpu-mid": "GPU di fascia media",
+      "gpu-large": "GPU grande"
+    },
+    "undetected": "Non siamo riusciti a rilevare il tuo hardware, quindi questi sono i modelli per un computer senza GPU.",
+    "cluster": "Dimensionato sulla macchina migliore del tuo cluster.",
+    "nothingFits": "Nessuno dei modelli consigliati entra in questa macchina. Questo è il più piccolo; potrebbe essere lento o non caricarsi.",
+    "facts": {
+      "size": "{{size}} da scaricare",
+      "window": "{{window}} di contesto",
+      "memory": "circa {{memory}} di memoria"
+    },
+    "fit": {
+      "tight": "Al limite",
+      "does_not_fit": "Non entra"
+    },
+    "reasons": {
+      "little_headroom": "Entra, ma lascia poca memoria libera.",
+      "below_chat_minimum": "La finestra di contesto sarebbe troppo piccola per la chat.",
+      "exceeds_memory": "Richiede più memoria di quella di questa macchina.",
+      "estimate_unavailable": "Non è stato possibile stimare l'uso di memoria.",
+      "hardware_unknown": "Non è stato possibile leggere il tuo hardware, quindi l'idoneità non è verificata."
+    },
+    "more": "Altri modelli",
+    "fewer": "Meno modelli",
+    "askAdmin": "Solo un amministratore può installare i modelli. Chiedigli di installarne uno.",
+    "installModel": "Installa {{model}}",
+    "cpuNote": "Nessuna GPU rilevata. Questi modelli restano reattivi su un processore.",
+    "gpuNote": "Scelti per entrare nella tua scheda grafica con spazio per una chat completa.",
+    "install": "Installa",
+    "installing": "Installazione",
+    "installStarted": "Installazione di {{model}}…",
+    "installFailed": "Installazione non riuscita: {{message}}"
+  },
+  "remoteSetup": {
+    "where": {
+      "title": "Dove girano i tuoi modelli?",
+      "local": "Su questa macchina",
+      "remote": "Su un altro server o servizio",
+      "remoteIntro": "Connetti un modello che gira già altrove. Potrai installare modelli locali più tardi.",
+      "remoteNote": "Per i modelli remoti i controlli sul modello consigliato e sulla dimensione del contesto vengono saltati."
+    },
+    "step1Title": "Connetti un remoto",
+    "step1Body": "Scegli il tipo, poi verifica che {{appName}} riesca a raggiungerlo.",
+    "step2Title": "Scegli i modelli",
+    "step2Body": "Ogni modello scelto diventa un modello qui.",
+    "done": "{{name}} connesso. Aggiunto {{count}} modello.",
+    "done_other": "{{name}} connesso. Aggiunti {{count}} modelli.",
+    "skipped": "{{count}} modello non è stato aggiunto:",
+    "skipped_other": "{{count}} modelli non sono stati aggiunti:"
+  },
+  "strip": {
+    "allNodes": "Tutti i nodi",
+    "nodeDown": "Non integro"
+  },
+  "library": {
+    "connect": "Collega app"
   }
 }

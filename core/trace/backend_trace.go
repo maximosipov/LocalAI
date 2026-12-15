@@ -1,7 +1,9 @@
 package trace
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/emirpasic/gods/v2/queues/circularbuffer"
+	"github.com/mudler/LocalAI/core/privacy"
 	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/core/trace/tracepersist"
 	"github.com/mudler/xlog"
@@ -122,7 +125,7 @@ func InitBackendTracingIfEnabled(maxItems, maxBodyBytes int) {
 	}
 	backendMu.Lock()
 	key := filepath.Join(backendTraceDataPath, strconv.Itoa(maxItems))
-	if backendTraceBuffer == nil || backendTraceStoreKey != key {
+	if backendTraceBuffer == nil || backendTraceStoreKey != key || (backendTraceStore != nil && backendTraceStore.Closed()) {
 		var store *tracepersist.Store[BackendTrace]
 		var restored []BackendTrace
 		if backendTraceDataPath != "" {
@@ -164,7 +167,7 @@ func InitBackendTracingIfEnabled(maxItems, maxBodyBytes int) {
 					continue
 				}
 				if command.store != nil {
-					if err := command.store.Append(command.trace.ID, *command.trace); err != nil {
+					if err := command.store.Append(command.trace.ID, *command.trace); err != nil && !errors.Is(err, tracepersist.ErrClosed) {
 						xlog.Warn("Failed to persist backend trace", "error", err)
 					}
 				}
@@ -181,6 +184,18 @@ func InitBackendTracingIfEnabled(maxItems, maxBodyBytes int) {
 func ConfigureBackendTracePersistence(dataPath string) {
 	backendMu.Lock()
 	backendTraceDataPath = dataPath
+	backendMu.Unlock()
+}
+
+// ReleaseBackendTracePersistence keeps a later InitBackendTracingIfEnabled
+// from opening a store under dataPath again, e.g. from a backend call that
+// finishes after its application shut down. Another application's path is
+// left alone. Callers then close the open stores with tracepersist.CloseUnder.
+func ReleaseBackendTracePersistence(dataPath string) {
+	backendMu.Lock()
+	if backendTraceDataPath == dataPath {
+		backendTraceDataPath = ""
+	}
 	backendMu.Unlock()
 }
 
@@ -202,6 +217,26 @@ func advanceBackendTraceID(id string) {
 	}
 	for current := backendTraceIDSeq.Load(); n > current && !backendTraceIDSeq.CompareAndSwap(current, n); current = backendTraceIDSeq.Load() {
 	}
+}
+
+// RecordBackendTraceFor is RecordBackendTrace for the request of ctx. A
+// zero-retention request records nothing: a backend trace carries the
+// prompt and the output.
+func RecordBackendTraceFor(ctx context.Context, trace BackendTrace) {
+	if !privacy.Allows(ctx, privacy.StoreTrace) {
+		return
+	}
+	RecordBackendTrace(trace)
+}
+
+// BeginBackendTraceFor is BeginBackendTrace for the request of ctx. A
+// zero-retention request gets no trace and the empty ID; its summary would
+// show the start of the prompt in the Traces page.
+func BeginBackendTraceFor(ctx context.Context, t BackendTrace) string {
+	if !privacy.Allows(ctx, privacy.StoreTrace) {
+		return ""
+	}
+	return BeginBackendTrace(t)
 }
 
 func RecordBackendTrace(trace BackendTrace) {

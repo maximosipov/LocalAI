@@ -23,7 +23,7 @@ const EXPECTED = [
 const ROUTES = [
   '/app', '/app/chats/all', '/app/chats/skills', '/app/chats/agents', '/app/chats/triggers', '/app/chats/connectors',
   '/app/chats/conversion', '/app/files', '/app/collections', '/app/build', '/app/operate', '/app/models',
-  '/app/settings', '/app/usage', '/app/account', '/app/activity', '/app/traces', '/app/backends',
+  '/app/settings', '/app/usage', '/app/account', '/app/activity', '/app/traces', '/app/backends', '/app/updates',
 ]
 
 const PHONE = { width: 390, height: 844 }
@@ -56,8 +56,10 @@ test.describe('Removed pages', () => {
     ['/app/chats?model=some-model', /\/app\?model=some-model$/],
     ['/app/chats/agents', /\/app\/agents$/],
     ['/app/chats/skills', /\/app\/skills$/],
-    ['/app/chats/triggers', /\/app\/triggers$/],
-    ['/app/agent-jobs', /\/app\/triggers$/],
+    // The triggers became automations: the old addresses open the list.
+    ['/app/chats/triggers', /\/app\/automations$/],
+    ['/app/agent-jobs', /\/app\/automations$/],
+    ['/app/triggers', /\/app\/automations$/],
   ]
   for (const [from, to] of MAP) {
     test(`${from} opens its current page`, async ({ page }) => {
@@ -74,21 +76,31 @@ test.describe('Removed pages', () => {
 test.describe('Theme and language', () => {
   test('the theme choice sticks across a reload', async ({ page }) => {
     await page.goto('/app')
+    const html = page.locator('html')
+    const read = () => page.evaluate(() => document.documentElement.getAttribute('data-theme') || document.documentElement.className)
+    const before = await read()
     await page.getByRole('button', { name: /Switch to (dark|light) mode/ }).click()
-    const after = await page.evaluate(() => document.documentElement.getAttribute('data-theme') || document.documentElement.className)
+    // The switch runs inside a view transition and the choice is stored in an
+    // effect, so wait for both to land before reading it and reloading.
+    await expect(html).not.toHaveAttribute('data-theme', before)
+    const after = await read()
+    await page.waitForFunction(v => localStorage.getItem('localai.theme') === v, after)
     await page.reload()
     const again = await page.evaluate(() => document.documentElement.getAttribute('data-theme') || document.documentElement.className)
     expect(again).toBe(after)
   })
 
   test('switching the language to Italian changes the sidebar and leaves no raw key behind', async ({ page }) => {
+    // Five full page loads: too many for the default budget on a loaded CI
+    // runner with coverage.
+    test.slow()
     await page.goto('/app')
     await page.getByRole('button', { name: 'Change language' }).click()
     await page.getByRole('option', { name: /Italiano/ }).click()
     await expect(page.getByRole('link', { name: 'File', exact: true })).toBeVisible()
     for (const route of ['/app/chats/all', '/app/agents', '/app/files', '/app/skills']) {
       await page.goto(route)
-      await expect(page.getByRole('heading').first()).toBeVisible()
+      await expect(page.getByRole('heading').first()).toBeVisible({ timeout: 15_000 })
       const body = await page.locator('body').innerText()
       expect(body, route).not.toMatch(/\b(?:errors|composer|list|attach|agentsPage|skillsPage|triggersPage)\.[a-zA-Z]+\b/)
     }

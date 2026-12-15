@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,21 +15,25 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"github.com/mudler/LocalAI/pkg/atomicfile"
 	"github.com/mudler/xlog"
 
 	"github.com/mudler/LocalAI/core/services/addons/apps"
 	"github.com/mudler/LocalAI/core/services/addons/catalog"
 	"github.com/mudler/LocalAI/core/services/addons/hostops"
+	"github.com/mudler/LocalAI/core/services/addons/managedcreds"
 	"github.com/mudler/LocalAI/core/services/addons/packages"
+	"github.com/mudler/LocalAI/core/services/addons/publishers"
 	"github.com/mudler/LocalAI/core/services/addons/recovery"
 	addonruntime "github.com/mudler/LocalAI/core/services/addons/runtime"
+	"github.com/mudler/LocalAI/core/services/addons/setupstate"
 	"github.com/mudler/LocalAI/core/services/addons/updates"
 	"github.com/mudler/LocalAI/core/services/addons/uploads"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
 	"github.com/mudler/LocalAI/pkg/addons/zipformat"
+	"github.com/mudler/LocalAI/pkg/oci/cosignverify"
 )
 
 var (
@@ -89,6 +93,14 @@ const (
 	// protocol or data format this host no longer runs. It cannot be turned
 	// on; an upgrade to a compatible release can.
 	CauseInstalledIncompatible = "installed_incompatible"
+	// CauseNeedsNewerHost: the add-on needs a higher feature level than this
+	// host has (see contract.HostFeatureLevel).
+	CauseNeedsNewerHost = "needs_newer_host"
+	// CauseIdentityChanged: the signed file comes from another library,
+	// channel or signer than the add-on that is installed or has data here.
+	CauseIdentityChanged = "identity_changed"
+	// CauseDataFormat: the signed file cannot read the data of that add-on.
+	CauseDataFormat = "incompatible_data_format"
 )
 
 // FailureCause is the typed cause of a failed operation. Its text is fixed and
@@ -96,6 +108,13 @@ const (
 type FailureCause struct {
 	Code   string
 	detail error
+}
+
+func recordedFailure(st OperationStatus) error {
+	if cosignverify.PublisherRefusalMessage(st.FailureCode) != "" {
+		return fmt.Errorf("%w: %w", ErrOperationFailed, &FailureCause{Code: st.FailureCode})
+	}
+	return ErrOperationFailed
 }
 
 func (c *FailureCause) Error() string { return "addon operation failed: " + c.Code }
@@ -113,6 +132,14 @@ type Migrator interface {
 }
 
 type Manager struct {
+	publisherStore *publishers.Store
+	manualMu       sync.Mutex
+	manualStrict   atomic.Bool
+	manualReviews  map[string]*manualReview
+	applyLibraries func() error
+	// access is the host's per-user add-on check (see SetAccess). It is read
+	// without mu, because a read never waits for a lifecycle operation.
+	access atomic.Pointer[AccessOf]
 	// One lock also serializes journal publication across addons. No operation can
 	// overtake another operation on the same addon, including reconciliation.
 	mu                            sync.Mutex
@@ -125,7 +152,11 @@ type Manager struct {
 	upgradeActive, upgradeClosing bool
 	// opMu serializes Submit and Reconcile as whole operations, so mu can be
 	// released around a slow fetch without letting another operation in.
-	opMu                    sync.Mutex
+	opMu sync.Mutex
+	// stageMu keeps Reconcile from cleaning the stage folder while a host
+	// access preview stages a package. A preview holds it for reading and
+	// never opMu, so a slow preview download does not hold back an install.
+	stageMu                 sync.RWMutex
 	toolCache               map[string]toolDeclaration
 	config                  OwnerConfig
 	catalog                 catalog.Catalog
@@ -169,6 +200,8 @@ type Manager struct {
 	autoFailures map[string]string
 	// heldUpgrades holds, per add-on, an upgrade that waits for approval.
 	heldUpgrades map[string]heldUpgrade
+	// previews keeps the verified answer of the host access preview per release.
+	previews previewCache
 	// skillSync keeps the chats' skill layer in step with the installed
 	// packages. Nil until the chats' files exist (see SetSkillSync).
 	skillSync SkillSync
@@ -183,17 +216,38 @@ type Manager struct {
 	floor     atomic.Pointer[hostops.Authority]
 	// grants records the grants made in the UI; pending holds, per add-on, the
 	// operations an install or upgrade in flight is about to be granted.
-	grantsMu sync.Mutex
-	grants   GrantStore
-	pending  map[string][]string
+	grantsLocked atomic.Bool // set once at owner startup; never cleared
+	grantsMu     sync.Mutex
+	grants       GrantStore
+	opRefusal    func(op string) string
+	records      AddonRecords
+	pending      map[string][]string
 	// completed holds the operations that completed; see OperationCompleted.
 	completed map[string]bool
 	// identities maps an installed add-on to its trusted identity; see
 	// TrustedIdentity.
 	identities map[string]string
+	// packageIdentities maps an installed add-on to its package as privileged
+	// grants know it; see TrustedPackage.
+	packageIdentities map[string]hostops.Package
+	enabled           map[string]bool
+	// setupPages maps an installed add-on to its ui.setup; see SetupPage.
+	setupPages map[string]string
+	// setupState names the holder of the setup page; nil where none can hold it.
+	setupState atomic.Pointer[func() (setupstate.Status, bool)]
+	candidates map[string]candidateGeneration
+	// credentialSync follows the journal with the managed credentials.
+	credentialSync func(map[string]managedcreds.Installed)
 	// uploads holds the zip files waiting for an install. Nil means the owner
 	// does not install from a file.
 	uploads atomic.Pointer[uploads.Store]
+	// view is the copy of the journal that reads use; see readview.go.
+	view atomic.Pointer[readView]
+	// preinstallFailures is why entries of the preinstall file failed at this
+	// start; guarded by mu.
+	preinstallFailures []apps.PreinstallFailure
+	// required is what the deployment requires; see SetRequired.
+	required atomic.Pointer[map[string]RequiredAddon]
 }
 
 // SetAuthority sets the Authority that admission and the apps list ask. The
@@ -216,6 +270,30 @@ func (m *Manager) hostAuthority() hostops.Authority {
 		return *f
 	}
 	return hostops.NewStaticAuthority(nil)
+}
+
+// SetCredentialSync sets what removes and applies the managed credentials
+// when the journal or the grants change. It runs under the manager lock, so it
+// must not call back into anything but TrustedPackage, TrustedIdentity and
+// OperationCompleted. Set it before Reconcile.
+func (m *Manager) SetCredentialSync(sync func(map[string]managedcreds.Installed)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.credentialSync = sync
+}
+
+// syncCredentials runs with mu held.
+func (m *Manager) syncCredentials() {
+	if m.credentialSync == nil {
+		return
+	}
+	installed := map[string]managedcreds.Installed{}
+	for id, st := range m.journal.Addons {
+		if st.Installed {
+			installed[id] = managedcreds.Installed{Key: hostPackage(st).Key, Enabled: st.DesiredEnabled}
+		}
+	}
+	m.credentialSync(installed)
 }
 
 // SetHostOps sets the host operation grants of the add-ons (the host setting,
@@ -321,15 +399,34 @@ func NewManager(ctx context.Context, cfg OwnerConfig, c catalog.Catalog, i *pack
 		_ = release()
 		return nil, e
 	}
+	m.publisherStore, e = publishers.Open(cfg.Root)
+	if e != nil {
+		xlog.Warn("Publisher policy unavailable", "error", e)
+	} else if m.installer != nil {
+		m.installer.Publishers = m.publisherStore
+		m.installer.AcquirePublisher = m.publisherStore.AcquirePublisher
+	}
+	if m.publisherStore != nil && c.Sources != nil {
+		c.Sources.SetIndexPublishers(m.publisherStore)
+	}
 	m.syncUpgradeViews(true)
 	return m, nil
 }
+
+// PublisherStore is the active owner policy; nil means custom verification is unavailable.
+func (m *Manager) PublisherStore() *publishers.Store { return m.publisherStore }
+
 func (m *Manager) Close() error {
 	m.upgradeMu.Lock()
 	m.upgradeClosing = true
 	m.upgradeCancel()
 	m.upgradeMu.Unlock()
 	m.upgradeWG.Wait()
+	if m.publisherStore != nil {
+		if err := m.publisherStore.Close(); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed && m.release == nil {
@@ -444,7 +541,11 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 	// It installs only with the approval the administrator gave in the dialog
 	// of their own browser session; the plain typed install, which an API key
 	// or a tool can make, never takes a file.
-	if cmd.SourceID == zipformat.SourceID && (cmd.Action == "install" || cmd.Action == "upgrade") && (cmd.Approval == nil || owner) {
+	if cmd.SourceID == zipformat.SourceID && (cmd.Action == "install" || cmd.Action == "upgrade") && (cmd.Approval == nil || owner || m.grantsLocked.Load()) {
+		return OperationStatus{}, ErrForbidden
+	}
+	move := cmd.MoveFrom != ""
+	if move && !m.mayMove(ctx, cmd, owner) {
 		return OperationStatus{}, ErrForbidden
 	}
 	if old, ok := m.journal.Operations[cmd.OperationID]; ok {
@@ -463,7 +564,7 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 			if e := m.syncRuntime(ctx, cmd.AddonID); e != nil {
 				return old.Status, e
 			}
-			return old.Status, ErrOperationFailed
+			return old.Status, recordedFailure(old.Status)
 		}
 		if accepted {
 			// Accepted work continues exactly once under the owner worker.
@@ -516,6 +617,11 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 		if !next.Installed {
 			return OperationStatus{}, ErrConflict
 		}
+		// Refused before the intent record, like a stale request: nothing is
+		// left to resume. Every caller comes through here.
+		if (cmd.Action == "disable" || cmd.Action == "uninstall") && m.protects(next) {
+			return OperationStatus{OperationID: cmd.OperationID, AddonID: cmd.AddonID, FailureCode: CauseRequiredByDeployment}, requiredRefusal()
+		}
 		// A caller that names the generation it saw must not change a newer
 		// one. This precedes the intent record, so a stale request leaves
 		// nothing behind and cannot block the addon.
@@ -531,6 +637,16 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 		}
 	default:
 		return OperationStatus{}, ErrConflict
+	}
+	if move && !resumed {
+		if m.recovery == nil {
+			return OperationStatus{}, ErrNotOwner
+		}
+		// The installed package is not the one the confirmation named: ask
+		// again, and record nothing.
+		if moveFingerprint(next) != cmd.MoveFrom {
+			return OperationStatus{}, &ApprovalStaleError{Digest: cmd.Approval.Digest}
+		}
 	}
 	if accepted {
 		phase, _, err := upgradeTransition(lifecyclePhase(op.Status.Phase), upgradeStart)
@@ -552,7 +668,13 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 			return op.Status, e
 		}
 	} else if !resumed {
-		op = journalOperation{Command: cmd, Actor: actor, Status: OperationStatus{OperationID: cmd.OperationID, AddonID: cmd.AddonID, Phase: string(lifecycleIntent)}}
+		op = journalOperation{Command: cmd, Actor: actor, StartedAt: time.Now().UTC().Format(time.RFC3339), Status: OperationStatus{OperationID: cmd.OperationID, AddonID: cmd.AddonID, Phase: string(lifecycleIntent)}}
+		if mc, ok := ctx.Value(manualCommitKey{}).(*manualCommit); ok {
+			if e := m.linkOutcome(mc.review); e != nil {
+				return OperationStatus{}, e
+			}
+			op.Actor.CredentialID = "session"
+		}
 		m.journal.Operations[cmd.OperationID] = op
 		if e := m.persist(string(lifecycleIntent)); e != nil {
 			return op.Status, e
@@ -568,9 +690,24 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 		op.Status.Stage = m.journal.Operations[cmd.OperationID].Status.Stage
 		op.Status.Phase = string(lifecycleFailed)
 		op.Status.FailureCode = "upgrade_failed"
+		if ctx.Err() != nil {
+			// A fetch stopped by a cancel reports a fetch error, not the
+			// cancel; the context says what happened.
+			op.Status.FailureCode = "interrupted"
+		}
 		for _, c := range cause {
+			var typed *FailureCause
+			if ctx.Err() == nil && errors.As(c, &typed) && cosignverify.PublisherRefusalMessage(typed.Code) != "" {
+				op.Status.FailureCode = typed.Code
+			}
 			if errors.Is(c, context.Canceled) || errors.Is(c, context.DeadlineExceeded) {
 				op.Status.FailureCode = "interrupted"
+			}
+			if errors.Is(c, packages.ErrPublisherPolicy) {
+				op.Status.FailureCode = "publisher_policy_changed"
+			}
+			if errors.Is(c, ErrForbidden) {
+				op.Status.FailureCode = "forbidden"
 			}
 			if errors.Is(c, recovery.ErrNeedsRecovery) {
 				op.Status.FailureCode = "recovery_required"
@@ -580,10 +717,16 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 		if e := m.persist(string(lifecycleFailed)); e != nil {
 			return op.Status, e
 		}
+		if cosignverify.PublisherRefusalMessage(op.Status.FailureCode) != "" {
+			return op.Status, recordedFailure(op.Status)
+		}
 		for _, c := range cause {
 			var refusal *contract.SDKRefusal
 			if errors.As(c, &refusal) {
 				return op.Status, fmt.Errorf("%w: %w", ErrOperationFailed, refusal)
+			}
+			if errors.Is(c, packages.ErrPublisherPolicy) || errors.Is(c, ErrForbidden) {
+				return op.Status, fmt.Errorf("%w: %w", ErrOperationFailed, c)
 			}
 			if errors.Is(c, packages.ErrPackage) {
 				// The package is not what its library entry says. The text of
@@ -610,8 +753,24 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 				}
 				return op.Status, fmt.Errorf("%w: %w", ErrOperationFailed, stale)
 			}
+			var unavailable *OperationUnavailableError
+			if errors.As(c, &unavailable) {
+				op.Status.FailureCode = "operation_unavailable"
+				m.journal.Operations[cmd.OperationID] = op
+				if e := m.persist(string(lifecycleFailed)); e != nil {
+					return op.Status, e
+				}
+				return op.Status, fmt.Errorf("%w: %w", ErrOperationFailed, unavailable)
+			}
 			var typed *FailureCause
 			if errors.As(c, &typed) {
+				if typed.Code == CauseRequiredByDeployment || typed.Code == CauseUnsignedNotAcknowledged || typed.Code == CauseIdentityChanged || (move && MoveRefusalMessage(typed.Code) != "") {
+					op.Status.FailureCode = typed.Code
+					m.journal.Operations[cmd.OperationID] = op
+					if e := m.persist(string(lifecycleFailed)); e != nil {
+						return op.Status, e
+					}
+				}
 				return op.Status, fmt.Errorf("%w: %w", ErrOperationFailed, typed)
 			}
 		}
@@ -623,10 +782,34 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 		next.DataDirectory = filepath.Join(m.config.Root, "data", cmd.AddonID)
 		next.GrantsPath = filepath.Join(m.config.Root, "metadata", cmd.AddonID, "grants.json")
 	}
+	// fileStage is the stage of a signed file whose library may need adding.
+	var releaseSources func()
+	defer func() {
+		if releaseSources != nil {
+			releaseSources()
+		}
+	}()
+	var fileStage packages.StagedPackage
+	manual, _ := ctx.Value(manualCommitKey{}).(*manualCommit)
 	switch cmd.Action {
 	case "install", "upgrade":
+		automatic := owner && !op.Async && actor == AutoUpgradeActor
+		var publisherRelease func()
+		defer func() {
+			if publisherRelease != nil {
+				publisherRelease()
+			}
+		}()
 		receipt, published := m.canceled[cmd.OperationID]
 		delete(m.canceled, cmd.OperationID)
+		if published && receipt.RequiresPublisherLease() {
+			defer m.endGrants(cmd.OperationID, cmd.AddonID)
+			var err error
+			publisherRelease, err = m.resumePublisher(ctx, op, receipt, automatic)
+			if err != nil {
+				return fail(err)
+			}
+		}
 		if !published {
 			// Resolving a release and staging a package fetch and verify over
 			// the network and the disk. They touch neither the journal nor
@@ -634,14 +817,25 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 			// available, and opMu keeps every other operation out.
 			var r catalog.Release
 			var resolveErr error
-			if e := m.upgradeStage(cmd.OperationID, "preparing-package"); e != nil {
+			if e := m.upgradeStage(cmd.OperationID, stagePreparing); e != nil {
 				return op.Status, e
 			}
+			report := installProgressFrom(ctx)
+			report(InstallProgress{Phase: InstallPhaseResolving, Cancellable: true})
 			m.mu.Unlock()
 			fromFile := cmd.SourceID == zipformat.SourceID
 			var staged packages.StagedPackage
 			var stageErr error
-			if fromFile {
+			if manual != nil {
+				var path string
+				path, _, stageErr = m.uploadStore().Open(manual.review.file, manual.review.owner)
+				if stageErr == nil {
+					staged, stageErr = m.installer.StageManualReview(ctx, path, manual.review.Digest)
+				}
+			} else if seeded, ok := seedFrom(ctx); ok {
+				// Already staged and verified from the bundle file.
+				staged = seeded
+			} else if fromFile {
 				// A local file has no library entry: the staged file is the
 				// release, and the same Stage checks apply to its contents.
 				staged, stageErr = m.stageUpload(ctx, actor, cmd.Version)
@@ -652,7 +846,7 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 					r, resolveErr = m.resolveRelease(ctx, cmd)
 				}
 				if resolveErr == nil {
-					staged, stageErr = m.installer.Stage(ctx, r, nil)
+					staged, stageErr = m.installer.Stage(ctx, r, stageProgress(report))
 				}
 			}
 			m.mu.Lock()
@@ -660,10 +854,25 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 				return fail(resolveErr, &FailureCause{Code: resolveCauseCode(resolveErr), detail: resolveErr})
 			}
 			if stageErr != nil {
+				var file *packages.FileError
+				if errors.As(stageErr, &file) && cosignverify.PublisherRefusalMessage(file.Code) != "" {
+					return fail(&FailureCause{Code: file.Code, detail: stageErr})
+				}
 				if errors.Is(stageErr, uploads.ErrNotFound) {
 					return fail(stageErr, &FailureCause{Code: CauseFileMissing, detail: stageErr})
 				}
+				var level *contract.FeatureLevelRefusal
+				if errors.As(stageErr, &level) {
+					return fail(stageErr, &FailureCause{Code: CauseNeedsNewerHost, detail: stageErr})
+				}
 				return fail(stageErr, &FailureCause{Code: CausePackageFetch, detail: stageErr})
+			}
+			if manual != nil {
+				defer m.installer.Discard(staged) // no-op refusal once published; owns all unpublished exits
+				if e := m.validateManual(ctx, actor, manual, staged); e != nil {
+					_ = m.installer.Discard(staged)
+					return fail(e)
+				}
 			}
 			if fromFile {
 				if cause := m.fileVersionRefusal(cmd, next, staged.Receipt()); cause != nil {
@@ -682,6 +891,41 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 			if m.uncertain || m.runtimeRecoveryRequired {
 				return op.Status, ErrRecoveryRequired
 			}
+			if seeded, ok := seedFrom(ctx); ok {
+				// Checked here too, under the lock, against what is recorded now.
+				if e := m.checkSeed(cmd.AddonID, seeded); e != nil {
+					return fail(e)
+				}
+			}
+			if e := m.checkPublisherContinuity(cmd, staged.Receipt()); e != nil {
+				m.DiscardSeed(staged)
+				return fail(e)
+			}
+			if m.breaksRequirement(m.journal.Addons[cmd.AddonID], staged.Receipt()) {
+				if discardErr := m.installer.Discard(staged); discardErr != nil {
+					xlog.Warn("Could not discard refused addon stage", "addon", cmd.AddonID, "error", discardErr)
+				}
+				return fail(&FailureCause{Code: CauseRequiredByDeployment})
+			}
+			if fromFile && signedStage(staged.Receipt()) {
+				if cause := m.fileIdentityRefusal(cmd.AddonID, staged); cause != nil {
+					if discardErr := m.installer.Discard(staged); discardErr != nil {
+						xlog.Warn("Could not discard refused addon stage", "addon", cmd.AddonID, "error", discardErr)
+					}
+					return fail(cause)
+				}
+				fileStage = staged
+			}
+			if rc := staged.Receipt(); rc.Manifest.LibrarySources != nil {
+				_, seeded := seedFrom(ctx)
+				fileApproved := manual == nil && m.approvedFileSources(cmd, rc)
+				deploymentApproved := seeded && rc.Verification == "sha256+sigstore"
+				if (!fileApproved && !deploymentApproved) || m.applyLibraries == nil || m.catalog.Sources == nil || m.catalog.Sources.CheckFixedBundle(rc.Manifest.LibrarySources, staged.Library()) != nil || cmd.Action != "install" {
+					m.DiscardSeed(staged)
+					return fail(&FailureCause{Code: "library_sources_not_approved"})
+				}
+				op.FixedSources = rc.Manifest.LibrarySources
+			}
 			grant, blanket, e := m.approvedGrant(ctx, cmd, staged.Receipt())
 			if e != nil {
 				op.Status.HostOperations = summaryPointer(m.requests(staged.Receipt()))
@@ -694,8 +938,14 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 			// The grants are written before the journal commits the operation,
 			// and removed again when it does not complete. They take effect
 			// only once it has. Until then admission sees them as pending.
-			if len(grant) > 0 {
-				if e = m.stageGrants(ctx, cmd, actor, staged.Receipt(), next, grant, blanket); e != nil {
+			hosts := m.approvedCredentialHosts(cmd, staged.Receipt(), grant)
+			if manual != nil && (!slices.Equal(grant, manual.consent.Operations) || !slices.Equal(hosts, manual.consent.CredentialHosts) || blanket != "") {
+				m.setPending(cmd.AddonID, nil)
+				_ = m.installer.Discard(staged)
+				return fail(ErrManualReview)
+			}
+			if len(grant)+len(hosts) > 0 {
+				if e = m.stageGrants(ctx, cmd, actor, staged.Receipt(), next, grant, hosts, blanket); e != nil {
 					m.setPending(cmd.AddonID, nil)
 					if discardErr := m.installer.Discard(staged); discardErr != nil {
 						xlog.Warn("Could not discard refused addon stage", "addon", cmd.AddonID, "error", discardErr)
@@ -709,34 +959,89 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 			if release != nil {
 				// An explicit upgrade never changes the trusted identity,
 				// the library or the channel, whatever the add-on holds.
-				if last, ok := lastReceipt(m.journal.Addons[cmd.AddonID]); !ok || recovery.CheckCompatible(last, staged.Receipt()) != nil || staged.Receipt().Digest != cmd.CandidateDigest {
-					return fail()
+				last, ok := lastReceipt(m.journal.Addons[cmd.AddonID])
+				if !ok {
+					return fail(logOnly("the add-on has no installed generation to upgrade"))
+				}
+				if e := recovery.CheckCompatible(last, staged.Receipt()); e != nil {
+					return fail(logOnly("the candidate is not compatible with the installed generation: " + e.Error()))
+				}
+				if staged.Receipt().Digest != cmd.CandidateDigest {
+					return fail(logOnly("the candidate digest is not the one that was reviewed"))
 				}
 			}
-			if m.recovery != nil && m.recovery.HasData(cmd.AddonID) {
+			// A move always goes through recovery: it takes a backup first and
+			// proves the new package starts before it replaces anything.
+			if move || (m.recovery != nil && m.recovery.HasData(cmd.AddonID)) {
 				// Retained data is only handed to the same trusted identity
 				// and never to an older data format: this holds for an
 				// upgrade and for a reinstall alike.
-				if last, ok := lastReceipt(m.journal.Addons[cmd.AddonID]); ok && recovery.CheckCompatible(last, staged.Receipt()) != nil {
-					return fail()
+				if last, ok := lastReceipt(m.journal.Addons[cmd.AddonID]); ok && !move {
+					if e := recovery.CheckCompatible(last, staged.Receipt()); e != nil {
+						return fail(logOnly("the package is not compatible with the retained data: " + e.Error()))
+					}
 				}
-				if cmd.Action != "upgrade" {
+				if cmd.Action != "upgrade" && !move {
 					// A reinstall has no running generation to back up, and
 					// the candidate would migrate the retained data when it
 					// starts. Only an upgrade takes a verified backup first.
 					if last, ok := lastReceipt(m.journal.Addons[cmd.AddonID]); ok && recovery.FormatChanged(last, staged.Receipt()) {
-						return fail()
+						return fail(logOnly("a reinstall cannot migrate the retained data without a backup, and the package changes the data format"))
 					}
 				}
-				if cmd.Action == "upgrade" {
-					return m.upgradeWithRecovery(ctx, cmd, op, &next, staged, fail)
+				if cmd.Action == "upgrade" || move {
+					if move {
+						op.Move = m.moveRecord(actor, m.journal.Addons[cmd.AddonID], staged.Receipt())
+						op.Status.Stage = m.journal.Operations[cmd.OperationID].Status.Stage
+						m.journal.Operations[cmd.OperationID] = op
+						if e := m.persist(string(lifecycleIntent)); e != nil {
+							return op.Status, e
+						}
+					}
+					report(InstallProgress{Phase: InstallPhaseStarting})
+					if seeded, ok := seedFrom(ctx); ok {
+						if e := m.setSeedHeld(cmd.AddonID, seeded.Receipt().Digest, true); e != nil {
+							return fail(&FailureCause{Code: CauseInstallStorage, detail: e})
+						}
+					}
+					digest := staged.Receipt().Digest
+					result, e := m.upgradeWithRecovery(ctx, cmd, op, &next, staged, automatic, fail)
+					if cur, ok := currentReceipt(m.journal.Addons[cmd.AddonID]); fromFile && ok && cur.Digest == digest {
+						m.addFileLibrary(fileStage)
+						m.dropUpload(actor, cmd.Version)
+					}
+					return result, e
 				}
 			}
-			if e = m.upgradeStage(cmd.OperationID, "committing-package"); e != nil {
+			if e = m.upgradeStage(cmd.OperationID, stageCommitting); e != nil {
 				return op.Status, e
 			}
-			receipt, e = m.installer.Commit(ctx, staged)
+			report(InstallProgress{Phase: InstallPhaseCommitting})
+			if manual != nil {
+				rc := staged.Receipt()
+
+				if !m.emptyAddonData(rc.Manifest.ID) || m.catalog.Sources == nil {
+					return fail(ErrManualReview)
+				}
+				releaseSources, e = m.holdManualPolicy(ctx, actor, manual.review)
+				if e != nil {
+					return fail(e)
+				}
+				audit := packages.ManualApproval{Origin: rc.Origin, Digest: rc.Digest, AddonID: rc.Manifest.ID, Version: rc.Manifest.Version, By: actor.UserID, At: time.Now().UTC().Format(time.RFC3339Nano), Reason: manual.review.Reason, Operations: slices.Clone(grant), CredentialHosts: slices.Clone(hosts)}
+				receipt, e = m.installer.CommitManual(ctx, staged, audit)
+				op.ManualApproval = &audit
+			} else {
+				if e = m.checkPublisherPublication(ctx, op, staged.Receipt(), automatic); e != nil {
+					_ = m.installer.Discard(staged)
+					return fail(e)
+				}
+				receipt, publisherRelease, e = m.installer.CommitForPublication(ctx, staged)
+			}
 			if e != nil {
+				if errors.Is(e, packages.ErrPublisherPolicy) {
+					_ = m.installer.Discard(staged)
+					return fail(e)
+				}
 				return fail(&FailureCause{Code: CauseInstallStorage, detail: fmt.Errorf("commit: %w", e)})
 			}
 			// Installer publication alone is not a power-loss durability promise. Flush
@@ -754,10 +1059,20 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 		next.Generation++
 		next.Generations = append(next.Generations, Generation{Number: next.Generation, Receipt: receipt})
 		next.Installed = true
+		// A preinstalled add-on is enabled in the same journal record, so a
+		// crash cannot leave it installed and off.
+		if _, seeded := seedFrom(ctx); seeded && cmd.Action == "install" {
+			next.DesiredEnabled = true
+		}
 		// A new generation of a running add-on must prove it can start before
 		// it replaces the last good one in the journal. When it cannot, the
 		// last good generation runs again and the operation fails.
 		if cmd.Action == "upgrade" {
+			if e := m.upgradeStage(cmd.OperationID, stageStarting); e != nil {
+				return op.Status, e
+			}
+			m.noteCandidate(cmd.AddonID, next.Generation, cmd.OperationID, next.Identity)
+			installProgressFrom(ctx)(InstallProgress{Phase: InstallPhaseStarting})
 			if e := m.startCandidate(ctx, cmd.AddonID, m.journal.Addons[cmd.AddonID], receipt, next.Generation); e != nil {
 				if ctx.Err() != nil {
 					// The caller went away, which says nothing about the
@@ -769,7 +1084,7 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 					m.canceled[cmd.OperationID] = receipt
 					return op.Status, e
 				}
-				return fail()
+				return fail(startCause(e))
 			}
 		}
 	case "enable":
@@ -778,7 +1093,7 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 		}
 		// Data that needs recovery is not served: it is restored or purged first.
 		if m.dataBlocked(cmd.AddonID) {
-			return fail()
+			return fail(logOnly("the retained data needs recovery before the add-on can be served"))
 		}
 		// A package the host cannot run would only fail to start and leave
 		// the add-on off with no reason. Say so, and keep the upgrade open.
@@ -807,9 +1122,29 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 	if e := m.persist(string(lifecyclePrepared)); e != nil {
 		return op.Status, e
 	}
-	result, e := m.apply(op)
+	// Prepared pins the exact generation. A publisher-backed operation must
+	// reacquire authority if interrupted before apply.
+	if releaseSources != nil {
+		releaseSources()
+		releaseSources = nil
+	}
+	result, e := m.applyCurrent(ctx, op, owner && !op.Async && actor == AutoUpgradeActor)
 	if e != nil {
-		if m.runtime != nil {
+		if errors.Is(e, packages.ErrPublisherPolicy) || errors.Is(e, ErrForbidden) {
+			// The journal still names the previous generation. Stop any candidate
+			// started for this upgrade and restore the old runtime before cleanup.
+			m.forgetCandidate(cmd.AddonID)
+			dctx, done := m.detached(ctx)
+			restoreErr := m.syncRuntime(dctx, cmd.AddonID)
+			done()
+			if restoreErr != nil {
+				m.runtimeRecoveryRequired = true
+				return result, errors.Join(e, restoreErr)
+			}
+			m.sweepPackages()
+			return result, e
+		}
+		if m.runtime != nil && !errors.Is(e, ErrOperationFailed) {
 			m.runtimeRecoveryRequired = true
 			_ = m.runtime.Close(context.Background())
 		}
@@ -819,11 +1154,52 @@ func (m *Manager) submit(ctx context.Context, actor contract.Actor, cmd Lifecycl
 	case "install", "upgrade", "uninstall":
 		m.syncSkills(ctx, cmd.AddonID)
 	}
-	if cmd.SourceID == zipformat.SourceID && (cmd.Action == "install" || cmd.Action == "upgrade") {
+	if manual == nil && cmd.SourceID == zipformat.SourceID && (cmd.Action == "install" || cmd.Action == "upgrade") {
 		// The package is installed; the staged file has done its work.
+		m.addFileLibrary(fileStage)
 		m.dropUpload(actor, cmd.Version)
 	}
-	return result, m.syncFor(ctx, cmd.AddonID)
+	e = m.syncFor(ctx, cmd.AddonID)
+	switch cmd.Action {
+	case "install", "upgrade":
+		// The new generation is journaled, so the package two generations
+		// back is no longer needed for a rollback.
+		m.sweepPackages()
+	}
+	return result, e
+}
+
+// logOnly is a cause that only the owner log shows. It has no wire code, so
+// the answer to the client stays the generic failure. It does not unwrap, so
+// no typed handling in fail() applies to the text.
+type logOnly string
+
+func (c logOnly) Error() string { return string(c) }
+
+// maxCauseText bounds one cause in the log, in runes.
+const maxCauseText = 400
+
+var (
+	causeURLUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
+	causeSecretPair  = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:token|secret|password|passwd|apikey|api_key|authorization|credential)[a-z0-9_.-]*)\s*[=:]\s*\S+`)
+)
+
+// boundCause makes the text of an error fit one log field: one line, no
+// credentials in URLs or in key=value pairs, at most maxCauseText runes.
+func boundCause(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	text = causeURLUserinfo.ReplaceAllString(text, "${1}[redacted]@")
+	text = causeSecretPair.ReplaceAllString(text, "${1}=[redacted]")
+	if r := []rune(text); len(r) > maxCauseText {
+		text = string(r[:maxCauseText]) + "..."
+	}
+	return text
+}
+
+// startCause is the log cause of a candidate generation that did not start or
+// did not complete its handshake. The previous generation was restored.
+func startCause(e error) error {
+	return logOnly("the new generation did not start; the previous generation was kept: " + boundCause(addonruntime.Cause(e)))
 }
 
 // describeCauses is the text of the errors a failed operation had, for the log.
@@ -832,9 +1208,9 @@ func describeCauses(causes []error) string {
 	for _, c := range causes {
 		var typed *FailureCause
 		if errors.As(c, &typed) && typed.detail != nil {
-			parts = append(parts, typed.Code+": "+typed.detail.Error())
+			parts = append(parts, typed.Code+": "+boundCause(addonruntime.Cause(typed.detail)))
 		} else if c != nil {
-			parts = append(parts, c.Error())
+			parts = append(parts, boundCause(addonruntime.Cause(c)))
 		}
 	}
 	if len(parts) == 0 {
@@ -845,6 +1221,10 @@ func describeCauses(causes []error) string {
 
 // resolveCauseCode is the cause code of a release that could not be resolved.
 func resolveCauseCode(e error) string {
+	var refusal *catalog.IndexPublisherError
+	if errors.As(e, &refusal) {
+		return refusal.Code()
+	}
 	switch {
 	case errors.Is(e, catalog.ErrNotFound):
 		return CauseReleaseNotFound
@@ -870,14 +1250,66 @@ func (m *Manager) resolveRelease(ctx context.Context, cmd LifecycleCommand) (cat
 	return m.catalog.Resolve(ctx, cmd.SourceID, cmd.AddonID, cmd.Version)
 }
 
-func (m *Manager) apply(op journalOperation) (OperationStatus, error) {
+func (m *Manager) applyCurrent(ctx context.Context, op journalOperation, automatic bool) (OperationStatus, error) {
+	release, err := m.holdPublication(ctx, op, automatic)
+	if err != nil {
+		op.Next = nil
+		op.FixedSources = nil
+		op.Status.Phase = string(lifecycleFailed)
+		op.Status.FailureCode = "publisher_policy_changed"
+		var cause *FailureCause
+		if errors.As(err, &cause) {
+			op.Status.FailureCode = cause.Code
+		} else if errors.Is(err, ErrForbidden) {
+			op.Status.FailureCode = "forbidden"
+		}
+		m.journal.Operations[op.Command.OperationID] = op
+		if e := m.persist(string(lifecycleFailed)); e != nil {
+			return op.Status, e
+		}
+		return op.Status, fmt.Errorf("%w: %w", ErrOperationFailed, err)
+	}
+	if release == nil && op.FixedSources != nil && op.Status.Phase != string(lifecycleApplied) {
+		if m.catalog.Sources == nil || m.applyLibraries == nil {
+			return op.Status, ErrConfiguration
+		}
+		err := m.catalog.Sources.ApplyFixedSources(op.FixedSources)
+		if err != nil {
+			// No definition was changed. Do not publish a generation whose prerequisites conflict.
+			op.Next = nil
+			op.FixedSources = nil
+			op.Status.Phase = string(lifecycleFailed)
+			op.Status.FailureCode = "library_sources_refused"
+			m.journal.Operations[op.Command.OperationID] = op
+			if e := m.persist(string(lifecycleFailed)); e != nil {
+				return op.Status, e
+			}
+			return op.Status, fmt.Errorf("%w: %w", ErrOperationFailed, err)
+		}
+		if err = m.applyLibraries(); err != nil {
+			return op.Status, err
+		}
+	}
 	m.journal.Addons[op.Command.AddonID] = copyStatus(*op.Next)
 	op.Status.Phase = string(lifecycleApplied)
 	m.journal.Operations[op.Command.OperationID] = op
-	if e := m.persist(string(lifecycleApplied)); e != nil {
+	if e := m.persistWithRelease(string(lifecycleApplied), release); e != nil {
 		return op.Status, e
 	}
+	// The live-apply callback reads the catalog. For publisher files run it
+	// after the fenced journal write, and retry it on recovery from applied.
+	if op.FixedSources != nil {
+		if r, ok := currentReceipt(*op.Next); ok && r.RequiresPublisherLease() {
+			if m.applyLibraries == nil {
+				return op.Status, ErrConfiguration
+			}
+			if err := m.applyLibraries(); err != nil {
+				return op.Status, err
+			}
+		}
+	}
 	op.Status.Phase = string(lifecycleCompleted)
+	op.FixedSources = nil
 	op.Next = nil
 	m.journal.Operations[op.Command.OperationID] = op
 	e := m.persist(string(lifecycleCompleted))
@@ -886,6 +1318,9 @@ func (m *Manager) apply(op journalOperation) (OperationStatus, error) {
 		// an add-on the Authority does not know yet.
 		m.noteIdentity(op.Command.AddonID, m.journal.Addons[op.Command.AddonID])
 		m.markCompleted(op.Command.OperationID)
+		// Last of the three: until here the new process is told to retry.
+		m.forgetCandidate(op.Command.AddonID)
+		m.syncCredentials()
 	}
 	return op.Status, e
 }
@@ -906,9 +1341,23 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		return e
 	}
 	m.uncertain = false
-	if e := m.cleanStages(); e != nil {
+	// A preview stages under stageMu only, so it does not wait for an
+	// install; the stage folder is cleaned only when no preview stages.
+	m.stageMu.Lock()
+	e := m.cleanStages()
+	m.stageMu.Unlock()
+	if e != nil {
 		return e
 	}
+	// opMu serializes publication, so at most one generation could have been
+	// prepared but not applied before interruption. Never acquire a second
+	// reader while a writer may be waiting for this recovery to finish.
+	var recoveredRelease func()
+	defer func() {
+		if recoveredRelease != nil {
+			recoveredRelease()
+		}
+	}()
 	for id, op := range m.journal.Operations {
 		if e := ctx.Err(); e != nil {
 			return e
@@ -925,7 +1374,38 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			if op.Next == nil {
 				return ErrConfiguration
 			}
-			if _, e := m.apply(op); e != nil {
+			// Applied is already a durable installation. Removal does not
+			// uninstall it. Only prepared work still needs publication authority.
+			if op.Status.Phase == string(lifecyclePrepared) && (op.Command.Action == "install" || op.Command.Action == "upgrade") {
+				r, ok := currentReceipt(*op.Next)
+				if !ok {
+					return ErrConfiguration
+				}
+				if r.RequiresPublisherLease() {
+					if recoveredRelease != nil {
+						return ErrConfiguration
+					}
+					recoveredRelease, e = m.resumePublisher(ctx, op, r, !op.Async && op.Actor == AutoUpgradeActor)
+					if e != nil {
+						if ctx.Err() != nil {
+							return ctx.Err()
+						}
+						op.Next = nil
+						op.FixedSources = nil
+						op.Status.Phase = string(lifecycleFailed)
+						op.Status.FailureCode = "publisher_policy_changed"
+						if errors.Is(e, ErrForbidden) {
+							op.Status.FailureCode = "forbidden"
+						}
+						m.journal.Operations[id] = op
+						if err := m.persist(string(lifecycleFailed)); err != nil {
+							return err
+						}
+						continue
+					}
+				}
+			}
+			if _, e := m.applyCurrent(ctx, op, !op.Async && op.Actor == AutoUpgradeActor); e != nil && !errors.Is(e, ErrOperationFailed) {
 				return e
 			}
 		case lifecycleCompleted, lifecycleFailed:
@@ -943,6 +1423,13 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	if e := m.persist("reconciled"); e != nil {
 		return e
 	}
+	// A crash may have left credentials of an add-on that is gone, off or
+	// replaced; nothing runs yet.
+	m.syncCredentials()
+	// The journals are settled and nothing has started yet, so this is the
+	// one point where the referenced packages are known and none is in use
+	// by an operation.
+	m.sweepPackages()
 	// Grants follow the journal: a crash between the two files leaves entries
 	// of operations that never completed and of add-ons that are gone.
 	if e := m.reconcileGrantsLocked(ctx); e != nil {
@@ -965,6 +1452,12 @@ func syncPackage(root string) error {
 			return e
 		}
 		e = f.Sync()
+		if e != nil && atomicfile.SyncDenied(e) {
+			// Windows: a Sync through a read-only handle fails (FlushFileBuffers
+			// needs a writable handle) even though the data is durable; the
+			// immutable 0400 files of an installed package are read-only.
+			e = nil
+		}
 		return errors.Join(e, f.Close())
 	})
 	if e != nil {
@@ -976,87 +1469,16 @@ func syncPackage(root string) error {
 		if e != nil {
 			return e
 		}
-		e = f.Sync()
+		// The established directory-sync helper: on Windows the directory
+		// handle's Sync fails with "Access is denied" and the file data is
+		// already durable.
+		e = atomicfile.SyncDirTolerant(f)
 		e = errors.Join(e, f.Close())
 		if e != nil {
 			return e
 		}
 	}
 	return nil
-}
-
-// Only unpublished Installer staging is collectible. An unreferenced published
-// package may be the result of a crash before prepared; retain it for inspection.
-func (m *Manager) cleanStages() error {
-	root, e := openPackageRoot(m.installer.Root)
-	if os.IsNotExist(e) {
-		return nil
-	}
-	if e != nil {
-		return e
-	}
-	defer func() { _ = root.Close() }()
-	entries, e := fs.ReadDir(root.FS(), ".")
-	if e != nil {
-		return e
-	}
-	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), "stage-") {
-			continue
-		}
-		if e = fs.WalkDir(root.FS(), entry.Name(), func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if !d.IsDir() {
-				return nil
-			}
-			// Descriptor chmod avoids following a link swapped in after WalkDir.
-			f, err := root.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
-			if err != nil {
-				return err
-			}
-			return errors.Join(f.Chmod(0700), f.Close()) // #nosec G122 -- the tree is owned by this process and locked; the walk only normalises its own files
-		}); e != nil {
-			return e
-		}
-		if e = root.RemoveAll(entry.Name()); e != nil {
-			return e
-		}
-	}
-	return nil
-}
-
-// Pin each ancestor and reject links, including the package root, before any
-// enumeration or mutation. Root operations keep later path races contained.
-func openPackageRoot(path string) (*os.Root, error) {
-	root, err := os.OpenRoot(string(filepath.Separator))
-	if err != nil {
-		return nil, err
-	}
-	for _, part := range strings.Split(strings.TrimPrefix(filepath.Clean(path), string(filepath.Separator)), string(filepath.Separator)) {
-		info, e := root.Lstat(part)
-		if e != nil {
-			_ = root.Close()
-			return nil, e
-		}
-		if !info.IsDir() {
-			_ = root.Close()
-			return nil, ErrConfiguration
-		}
-		next, e := root.OpenRoot(part)
-		_ = root.Close()
-		if e != nil {
-			return nil, e
-		}
-		pinned, e := next.Stat(".")
-		if e != nil || !os.SameFile(info, pinned) {
-			_ = next.Close()
-			return nil, ErrConfiguration
-		}
-		root = next
-	}
-	return root, nil
 }
 
 // AttachRuntime is owner-only. Durable reconciliation precedes process execution.
@@ -1086,12 +1508,29 @@ func (m *Manager) syncFor(ctx context.Context, id string) error {
 	return m.startFailed[id]
 }
 
+// StartFailure is the reason, for people, why an enabled add-on is not
+// running, when its last start gave one (WSL 2 cannot run an add-on that
+// needs it, for one). It is empty otherwise, also for a failure whose text is
+// not meant for people. It is an observation of this owner process.
+func (m *Manager) StartFailure(id string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var r *addonruntime.StartRefusal
+	if errors.As(m.startFailed[id], &r) {
+		return r.Reason
+	}
+	return ""
+}
+
 // startCandidate stops the running generation of an enabled add-on and starts
 // the one that an upgrade published. If the candidate does not become ready,
 // the previous generation is started again, so a failed upgrade never leaves
 // the add-on stopped on a generation that never ran. Without a running
 // instance there is nothing to replace and nothing to prove here.
 func (m *Manager) startCandidate(ctx context.Context, id string, prev Status, receipt packages.PackageReceipt, number uint64) error {
+	if receipt.RequiresPublisherLease() && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if e := m.admit(receipt); e != nil {
 		return e
 	}
@@ -1130,6 +1569,7 @@ func (m *Manager) startCandidate(ctx context.Context, id string, prev Status, re
 		// Recorded so that the next command on this add-on, with any
 		// operation ID, tries the journaled generation again.
 		m.startFailed[id] = be
+		xlog.Warn("Addon previous generation did not restart after a failed upgrade", "addonId", id, "generation", g.Number, "cause", boundCause(addonruntime.Cause(be)))
 	}
 	return e
 }
@@ -1226,6 +1666,7 @@ func (m *Manager) syncRuntime(ctx context.Context, target string) error {
 				continue
 			}
 			m.startFailed[l.id] = l.err
+			xlog.Warn("An add-on did not start", "addon", l.id, "error", l.err)
 			continue
 		}
 		delete(m.startFailed, l.id)
@@ -1259,7 +1700,14 @@ func (m *Manager) Runtime(ctx context.Context, id string) (addonruntime.Instance
 // ConnectorKind is a kind of connector binding that a running add-on serves.
 type ConnectorKind struct {
 	AddonID string
+	// AuthKind is contract.CredentialKindOAuth2 when the add-on's credential
+	// slot is an OAuth login, and empty otherwise.
+	AuthKind string
 	contract.ConnectorKind
+	// Translations is the manifest's i18n text of this kind, by language tag.
+	// It is display text only and is never part of the kind that the add-on
+	// registers.
+	Translations map[string]contract.KindText `json:"translations,omitempty"`
 }
 
 // ConnectorKinds lists the connector kinds of the add-ons that run now. An
@@ -1283,8 +1731,20 @@ func (m *Manager) ConnectorKinds(ctx context.Context) ([]ConnectorKind, error) {
 		if r.Capabilities.Connector == nil {
 			continue
 		}
+		var manifest contract.Manifest
+		if st, ok := m.journal.Addons[r.AddonID]; ok {
+			if receipt, ok := currentReceipt(st); ok {
+				manifest = receipt.Manifest
+			}
+		}
+		auth := ""
+		for _, slot := range r.Capabilities.Credentials {
+			if slot.Kind == contract.CredentialKindOAuth2 {
+				auth = contract.CredentialKindOAuth2
+			}
+		}
 		for _, k := range r.Capabilities.Connector.Kinds {
-			out = append(out, ConnectorKind{AddonID: r.AddonID, ConnectorKind: k})
+			out = append(out, ConnectorKind{AddonID: r.AddonID, AuthKind: auth, ConnectorKind: k, Translations: manifest.KindTranslations(k.ID)})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].AddonID+"/"+out[i].ID < out[j].AddonID+"/"+out[j].ID })
@@ -1304,6 +1764,49 @@ func (m *Manager) Connector(ctx context.Context, addonID string, req contract.Co
 	return cr.Connector(ctx, req)
 }
 
+// clientRuntime returns the running add-on as one that serves client routes.
+// An add-on that is not running, or declared none, is not one.
+func (m *Manager) clientRuntime(ctx context.Context, addonID string) (contract.ClientCaller, contract.ClientRouteSource, error) {
+	instance, e := m.Runtime(ctx, addonID)
+	if e != nil {
+		return nil, nil, e
+	}
+	cc, ok := instance.Client.(contract.ClientCaller)
+	src, ok2 := instance.Client.(contract.ClientRouteSource)
+	if !ok || !ok2 {
+		return nil, nil, addonruntime.ErrRuntime
+	}
+	return cc, src, nil
+}
+
+// ClientRoutes lists the client routes of a running add-on.
+func (m *Manager) ClientRoutes(ctx context.Context, addonID string) ([]contract.ClientRoute, error) {
+	_, src, e := m.clientRuntime(ctx, addonID)
+	if e != nil {
+		return nil, e
+	}
+	return src.ClientRoutes(), nil
+}
+
+// Client calls a client route of a running add-on that does not stream, on
+// behalf of the actor of a client (see contract.ClientCaller).
+func (m *Manager) ClientCall(ctx context.Context, addonID string, actor contract.Actor, req contract.ClientRequest) (contract.ClientResponse, error) {
+	cc, _, e := m.clientRuntime(ctx, addonID)
+	if e != nil {
+		return contract.ClientResponse{}, e
+	}
+	return cc.ClientCallAs(ctx, actor, req)
+}
+
+// ClientStream opens a client route of a running add-on that streams.
+func (m *Manager) ClientStream(ctx context.Context, addonID string, actor contract.Actor, req contract.ClientRequest) (io.ReadCloser, error) {
+	cc, _, e := m.clientRuntime(ctx, addonID)
+	if e != nil {
+		return nil, e
+	}
+	return cc.ClientStreamAs(ctx, actor, req)
+}
+
 // OperationStatus only observes lifecycle intent. It never resumes a command or
 // infers runtime completion from a completed journal publication.
 func (m *Manager) OperationStatus(ctx context.Context, actor contract.Actor, id string) (OperationStatus, error) {
@@ -1318,7 +1821,7 @@ func (m *Manager) OperationStatus(ctx context.Context, actor contract.Actor, id 
 		if m.admin == nil || m.admin(ctx, actor) != nil {
 			return OperationStatus{}, ErrForbidden
 		}
-		if view.Actor != actor {
+		if !sameOperationOwner(view.Actor, actor) {
 			return OperationStatus{}, ErrOperationNotFound
 		}
 		if err := ctx.Err(); err != nil {
@@ -1344,10 +1847,13 @@ func (m *Manager) OperationStatus(ctx context.Context, actor contract.Actor, id 
 		return OperationStatus{}, ErrForbidden
 	}
 	op, ok := m.journal.Operations[id]
-	if !ok || op.Actor.UserID == "" || op.Actor.CredentialID == "" || (op.Actor.Mode != "named-user" && op.Actor.Mode != "local-owner") || op.Actor != actor {
+	if !ok || op.Actor.UserID == "" || op.Actor.CredentialID == "" || (op.Actor.Mode != "named-user" && op.Actor.Mode != "local-owner") || !sameOperationOwner(op.Actor, actor) {
 		return OperationStatus{}, ErrOperationNotFound
 	}
 	result := OperationStatus{OperationID: id, AddonID: op.Status.AddonID, Phase: op.Status.Phase, Generation: op.Status.Generation, RuntimeState: "not-observed", HostOperations: copyRequestSummary(op.Status.HostOperations)}
+	if cosignverify.PublisherRefusalMessage(op.Status.FailureCode) != "" || op.Status.FailureCode == "publisher_policy_changed" {
+		result.FailureCode = op.Status.FailureCode
+	}
 	if m.uncertain || m.runtimeRecoveryRequired {
 		result.RuntimeState = string(lifecycleRecovery)
 	}
@@ -1356,32 +1862,117 @@ func (m *Manager) OperationStatus(ctx context.Context, actor contract.Actor, id 
 
 var ErrOperationNotFound = errors.New("addon lifecycle operation not found")
 
+// sameOperationOwner says whether a reader owns an operation. The owner is the
+// user, not the credential: a browser session id changes at every login, so
+// comparing it would hide the operation of an earlier session from the same
+// administrator. Another user still gets the answer for a missing operation.
+func sameOperationOwner(owner, reader contract.Actor) bool {
+	return owner.Mode == reader.Mode && owner.UserID == reader.UserID
+}
+
+// AccessOf reads the access of one actor once and returns the answer for each
+// add-on: nil for yes, ErrForbidden for no. An error of the read is the answer
+// for every add-on: ErrForbidden refuses them all, and any other error means
+// it could not answer, which is never read as yes.
+type AccessOf func(ctx context.Context, actor contract.Actor) (func(addonID string) error, error)
+
+// SetAccess sets the host's answer to whether an actor may use one add-on.
+// The check returns nil for yes and ErrForbidden for no; any other error means
+// it could not answer, which is never read as yes. Without a check every
+// add-on is allowed. The manager asks on every read and keeps no answer.
+func (m *Manager) SetAccess(f func(context.Context, contract.Actor, string) error) {
+	if f == nil {
+		m.access.Store(nil)
+		return
+	}
+	m.SetAccessOf(func(ctx context.Context, actor contract.Actor) (func(string) error, error) {
+		return func(id string) error { return f(ctx, actor, id) }, nil
+	})
+}
+
+// SetAccessOf is SetAccess for a check that reads the access of an actor once
+// for all add-ons. A read that names many add-ons, such as Apps, then asks the
+// account store once per call, never across calls.
+func (m *Manager) SetAccessOf(f AccessOf) {
+	if f == nil {
+		m.access.Store(nil)
+		return
+	}
+	m.access.Store(&f)
+}
+
+// accessOf reads the access of the actor once, for one read of the manager. A
+// refusal of the actor refuses every add-on. Never call it while holding mu:
+// the check reads the account database.
+func (m *Manager) accessOf(ctx context.Context, actor contract.Actor) (func(string) error, error) {
+	f := m.access.Load()
+	if f == nil {
+		return func(string) error { return nil }, nil
+	}
+	allowed, e := (*f)(ctx, actor)
+	if errors.Is(e, ErrForbidden) {
+		return func(string) error { return ErrForbidden }, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	return func(id string) error {
+		e := allowed(id)
+		if errors.Is(e, ErrForbidden) {
+			return ErrForbidden
+		}
+		return e
+	}, nil
+}
+
+// allowed asks the check of SetAccess. A refusal comes back as the bare
+// ErrForbidden of an unknown add-on. Never call it while holding mu: the check
+// reads the account database.
+func (m *Manager) allowed(ctx context.Context, actor contract.Actor, id string) error {
+	allowed, e := m.accessOf(ctx, actor)
+	if e != nil {
+		return e
+	}
+	return allowed(id)
+}
+
 // Apps returns the apps the actor may see. The owner decides who is an
 // administrator from its own check, never from the request; a check that
 // cannot answer yields the reader's view, which has fewer rights.
 //
-// Visibility in version one: an addon that is installed and desired-enabled is
-// visible to every authenticated caller who holds the addons feature, which
-// the gateway checks first. No per-addon ACL exists; data access stays under
-// per-resource ACLs on every call. An administrator also sees installed addons
-// that are disabled, so a stopped addon can be started.
+// Visibility: an addon that is installed and desired-enabled is visible to a
+// caller who holds the addons feature, which the gateway checks first, and
+// whom the check of SetAccess allows to use it. A check that cannot answer
+// fails the whole list, so a partial list is never read as the full one. Data
+// access stays under per-resource ACLs on every call. An administrator also
+// sees installed addons that are disabled, so a stopped addon can be started.
 func (m *Manager) Apps(ctx context.Context, actor contract.Actor) ([]apps.App, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if e := m.check(ctx); e != nil {
+	// A read never waits for a lifecycle operation: see readView.
+	v, e := m.readStateLive(ctx)
+	if e != nil {
 		return nil, e
 	}
-	if m.uncertain || m.runtimeRecoveryRequired {
-		return nil, ErrRecoveryRequired
-	}
 	isAdmin := m.admin != nil && m.admin(ctx, actor) == nil
-	snaps := make([]apps.Snapshot, 0, len(m.journal.Addons))
-	for id, st := range m.journal.Addons {
+	snaps := make([]apps.Snapshot, 0, len(v.addons))
+	// The access is read once for the whole list, when the first add-on
+	// needs it, and again on the next call.
+	var allowed func(string) error
+	for id, st := range v.addons {
 		receipt, ok := currentReceipt(st)
 		if !ok {
 			continue
 		}
-		snap := apps.Snapshot{AddonID: id, InstalledAt: st.InstalledAt, Installed: st.Installed, Enabled: st.DesiredEnabled, Generation: st.Generation, State: addonruntime.StateStopped, Receipt: receipt, HostOps: held(m.hostAuthority(), id)}
+		if allowed == nil {
+			if allowed, e = m.accessOf(ctx, actor); e != nil {
+				return nil, e
+			}
+		}
+		if e := allowed(id); errors.Is(e, ErrForbidden) {
+			continue
+		} else if e != nil {
+			return nil, e
+		}
+		snap := apps.Snapshot{AddonID: id, InstalledAt: st.InstalledAt, Installed: st.Installed, Enabled: st.DesiredEnabled, Generation: st.Generation, State: addonruntime.StateStopped, Receipt: receipt, HostOps: held(m.hostAuthority(), id), Required: m.protects(st)}
 		if st.DesiredEnabled && m.runtime != nil {
 			snap.State = m.runtime.State(id, st.Generation)
 		}
@@ -1398,31 +1989,83 @@ func (m *Manager) Apps(ctx context.Context, actor contract.Actor) ([]apps.App, e
 				snap.UpdatePending = true
 			}
 		}
+		snap.Operation = v.operationFor(id)
 		snaps = append(snaps, snap)
 	}
 	return apps.Build(snaps, isAdmin), nil
+}
+
+// SetSetupState sets who answers for the setup page.
+func (m *Manager) SetSetupState(state func() (setupstate.Status, bool)) {
+	m.setupState.Store(&state)
+}
+
+// AppSetup returns the setup page beside the apps that Apps listed for the
+// same actor. Only an administrator is told that there is one: for every other
+// caller, and without a holder, it is nil.
+func (m *Manager) AppSetup(ctx context.Context, actor contract.Actor, list []apps.App) *apps.Setup {
+	state := m.setupState.Load()
+	if state == nil || m.admin == nil || m.admin(ctx, actor) != nil {
+		return nil
+	}
+	s, ok := (*state)()
+	if !ok {
+		return nil
+	}
+	return apps.BuildSetup(list, s.AddonID, s.Page, s.Pending)
 }
 
 // InstalledIDs returns the identifiers of every installed addon, enabled or
 // not, sorted. It is for the host's own housekeeping (the pin sweep); it takes
 // no actor and returns no detail.
 func (m *Manager) InstalledIDs(ctx context.Context) ([]string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if e := m.check(ctx); e != nil {
+	v, e := m.readStateLive(ctx)
+	if e != nil {
 		return nil, e
 	}
-	if m.uncertain || m.runtimeRecoveryRequired {
-		return nil, ErrRecoveryRequired
-	}
-	out := make([]string, 0, len(m.journal.Addons))
-	for id, st := range m.journal.Addons {
+	out := make([]string, 0, len(v.addons))
+	for id, st := range v.addons {
 		if st.Installed {
 			out = append(out, id)
 		}
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// EnabledApps returns every installed and enabled addon as an app, sorted by
+// identifier. It takes no actor and asks no access check: it is for the host to
+// name an add-on to someone who may not use it.
+func (m *Manager) EnabledApps(ctx context.Context) ([]apps.App, error) {
+	v, e := m.readStateLive(ctx)
+	if e != nil {
+		return nil, e
+	}
+	snaps := make([]apps.Snapshot, 0, len(v.addons))
+	for id, st := range v.addons {
+		if receipt, ok := currentReceipt(st); ok && st.Installed {
+			snaps = append(snaps, apps.Snapshot{AddonID: id, Installed: true, Enabled: st.DesiredEnabled, Generation: st.Generation, State: addonruntime.StateStopped, Receipt: receipt})
+		}
+	}
+	return apps.Build(snaps, false), nil
+}
+
+// InstalledSummaries returns every installed addon, enabled or not, with what
+// its manifest says about it, sorted by identifier. Like InstalledIDs it takes
+// no actor: it is for the host's own administration surfaces, which have
+// passed their own administrator check.
+func (m *Manager) InstalledSummaries(ctx context.Context) ([]apps.Installed, error) {
+	v, e := m.readStateLive(ctx)
+	if e != nil {
+		return nil, e
+	}
+	snaps := make([]apps.Snapshot, 0, len(v.addons))
+	for id, st := range v.addons {
+		if receipt, ok := currentReceipt(st); ok && st.Installed {
+			snaps = append(snaps, apps.Snapshot{AddonID: id, Installed: true, Receipt: receipt})
+		}
+	}
+	return apps.BuildInstalled(snaps), nil
 }
 
 func currentReceipt(st Status) (packages.PackageReceipt, bool) {
@@ -1440,6 +2083,9 @@ func currentReceipt(st Status) (packages.PackageReceipt, bool) {
 // package is the same denial for every caller, administrators included: a page
 // that is still open must not be able to fetch code the owner has withdrawn.
 func (m *Manager) AppAsset(ctx context.Context, actor contract.Actor, id, digest string) (packages.PackageReceipt, uint64, error) {
+	// Asked before the lock and applied after the state checks, so a refused
+	// add-on answers like an unknown one in every state of the owner.
+	access := m.allowed(ctx, actor, id)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if e := m.check(ctx); e != nil {
@@ -1447,6 +2093,9 @@ func (m *Manager) AppAsset(ctx context.Context, actor contract.Actor, id, digest
 	}
 	if m.uncertain || m.runtimeRecoveryRequired {
 		return packages.PackageReceipt{}, 0, ErrRecoveryRequired
+	}
+	if access != nil {
+		return packages.PackageReceipt{}, 0, access
 	}
 	st, ok := m.journal.Addons[id]
 	if !ok || !addonID.MatchString(id) || !st.Installed || !st.DesiredEnabled || st.Generation == 0 || len(digest) != 64 {
@@ -1463,6 +2112,22 @@ func (m *Manager) AppAsset(ctx context.Context, actor contract.Actor, id, digest
 // is the installed one and the package has a verified icon. Every other case
 // is the same denial, so the answer reveals nothing about hidden addons.
 func (m *Manager) AppIcon(ctx context.Context, actor contract.Actor, id string, generation uint64) (packages.PackageReceipt, error) {
+	return m.appImage(ctx, actor, id, generation, func(r packages.PackageReceipt) bool {
+		return r.Icon != nil && r.Manifest.Capabilities.UI.Icon == r.Icon.Path
+	})
+}
+
+// AppGlyph is AppIcon for the verified glyph of the package.
+func (m *Manager) AppGlyph(ctx context.Context, actor contract.Actor, id string, generation uint64) (packages.PackageReceipt, error) {
+	return m.appImage(ctx, actor, id, generation, func(r packages.PackageReceipt) bool {
+		return r.Glyph != nil && r.Manifest.Capabilities.UI.Glyph == r.Glyph.Path
+	})
+}
+
+// appImage returns the receipt when the actor may see the app at that
+// generation and verified(receipt) holds for a receipt with a UI.
+func (m *Manager) appImage(ctx context.Context, actor contract.Actor, id string, generation uint64, verified func(packages.PackageReceipt) bool) (packages.PackageReceipt, error) {
+	access := m.allowed(ctx, actor, id)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if e := m.check(ctx); e != nil {
@@ -1470,6 +2135,9 @@ func (m *Manager) AppIcon(ctx context.Context, actor contract.Actor, id string, 
 	}
 	if m.uncertain || m.runtimeRecoveryRequired {
 		return packages.PackageReceipt{}, ErrRecoveryRequired
+	}
+	if access != nil {
+		return packages.PackageReceipt{}, access
 	}
 	st, ok := m.journal.Addons[id]
 	if !ok || !addonID.MatchString(id) || !st.Installed || generation == 0 || generation != st.Generation {
@@ -1479,7 +2147,7 @@ func (m *Manager) AppIcon(ctx context.Context, actor contract.Actor, id string, 
 		return packages.PackageReceipt{}, ErrForbidden
 	}
 	receipt, ok := currentReceipt(st)
-	if !ok || receipt.Icon == nil || receipt.Manifest.Capabilities.UI == nil || receipt.Manifest.Capabilities.UI.Icon != receipt.Icon.Path {
+	if !ok || receipt.Manifest.Capabilities.UI == nil || !verified(receipt) {
 		return packages.PackageReceipt{}, ErrForbidden
 	}
 	return receipt, nil
@@ -1555,11 +2223,20 @@ func (m *Manager) DeclaredCapabilities(ctx context.Context, id string, generatio
 		return contract.Capabilities{}, ErrForbidden
 	}
 	c := receipt.Manifest.Capabilities
-	out := contract.Capabilities{Service: c.Service, Tools: append([]string(nil), c.Tools...), AdminTools: append([]string(nil), c.AdminTools...), Actions: c.Actions, Undo: c.Undo}
+	out := contract.Capabilities{Service: c.Service, Tools: append([]string(nil), c.Tools...), AdminTools: append([]string(nil), c.AdminTools...), Actions: c.Actions, OwnerData: c.OwnerData, Undo: c.Undo}
 	out.ToolDefinitions = append([]contract.ToolDefinition(nil), c.ToolDefinitions...)
 	out.SkillDefinitions = append([]contract.SkillDefinition(nil), c.SkillDefinitions...)
 	out.ContextFiles = append([]contract.ContextFile(nil), c.ContextFiles...)
 	out.Credentials = slices.Clone(c.Credentials)
+	out.Provides = slices.Clone(c.Provides)
+	out.Events = slices.Clone(c.Events)
+	out.CredentialHosts = slices.Clone(c.CredentialHosts)
+	out.Subscribes = slices.Clone(c.Subscribes)
+	if c.ModelSearch != nil {
+		ms := *c.ModelSearch
+		ms.Sorts, ms.Filters = slices.Clone(ms.Sorts), slices.Clone(ms.Filters)
+		out.ModelSearch = &ms
+	}
 	for _, us := range c.UserSettings {
 		us.Values = slices.Clone(us.Values)
 		out.UserSettings = append(out.UserSettings, us)
@@ -1567,6 +2244,10 @@ func (m *Manager) DeclaredCapabilities(ctx context.Context, id string, generatio
 	if c.ExecutionProvider != nil {
 		p := *c.ExecutionProvider
 		p.Tools = slices.Clone(p.Tools)
+		if p.Jobs != nil {
+			j := *p.Jobs
+			p.Jobs = &j
+		}
 		out.ExecutionProvider = &p
 	}
 	if c.HostOperations != nil {
@@ -1579,5 +2260,6 @@ func (m *Manager) DeclaredCapabilities(ctx context.Context, id string, generatio
 		r := *c.Resources
 		out.Resources = &r
 	}
+	out.Delegation = c.Delegation.Clone()
 	return out, nil
 }

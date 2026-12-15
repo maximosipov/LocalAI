@@ -2,6 +2,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mudler/LocalAI/core/privacy"
 	"github.com/mudler/LocalAI/core/services/addons/hostops"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
 )
@@ -39,12 +41,37 @@ type ForwardedRequest struct {
 	// receives. Nil (omitted) for a call that no chat made, so such a
 	// request signs as before.
 	Chat *hostops.Binding `json:"chat,omitempty"`
+	// Connection is the binding the frontend chose for a credentialed call of
+	// that chat (see WithConnection). It is covered by the signature and is
+	// sent only together with Chat: the owner checks it against the
+	// connections the chat enables now, so it cannot widen access. Without
+	// it a chat that enables several connections of an add-on cannot run a
+	// forwarded call. Empty (omitted) otherwise, so such a request signs as
+	// before.
+	Connection string `json:"connection,omitempty"`
 	// HumanSurface says the receiving frontend found the request to come from
 	// the administrator's own browser tab (see WithHumanSurface). It is
-	// covered by the signature and the owner honors it only for a host access
-	// call. Omitted when false, so other requests sign as before.
-	HumanSurface bool   `json:"humanSurface,omitempty"`
-	Signature    []byte `json:"signature"`
+	// covered by the signature and honored only for host access and publisher
+	// management calls. Omitted when false, so other requests sign as before.
+	HumanSurface bool `json:"humanSurface,omitempty"`
+	// ChatTurn says the call ran inside a chat turn on the frontend (see
+	// WithChatTurn). It is covered by the signature, and the owner restores
+	// it into the call's context so a proposal that waits for a person is
+	// not confirmed on behalf of a model. Omitted when false, so other
+	// requests sign as before and an older sender reads as no chat turn.
+	ChatTurn bool `json:"chatTurn,omitempty"`
+	// Chain is where the call stands in a chain of reactions (see
+	// contract.EventChain), such as a step of an automation that an event
+	// started. It is covered by the signature, and the owner records it next
+	// to the envelope, so the events the add-on emits carry it. Omitted for a
+	// call that no event caused, so such a request signs as before.
+	Chain *contract.EventChain `json:"chain,omitempty"`
+	// Privacy is the privacy level of the frontend's request, by name. It is
+	// covered by the signature, and the owner restores it, so the add-on is
+	// told and its callbacks are handled at that level. Omitted for a normal
+	// request, so such a request signs as before.
+	Privacy   string `json:"privacy,omitempty"`
+	Signature []byte `json:"signature"`
 }
 
 // Binding returns the chat binding of the request. Call it only on a request
@@ -70,11 +97,19 @@ func (m *ForwardedRequest) Sign(key ed25519.PrivateKey) {
 // audience at each owner startup before accepting envelopes. An audience must
 // never be reused across verifier instances.
 type ForwardVerifier struct {
-	OwnerID    string
-	Keys       map[string]ed25519.PublicKey
-	Revalidate func(context.Context, contract.Actor) error
-	mu         sync.Mutex
-	seen       map[string]time.Time
+	OwnerID        string
+	Keys           map[string]ed25519.PublicKey
+	PublisherAdmin func(context.Context, contract.Actor) error
+	Revalidate     func(context.Context, contract.Actor) error
+	// Account is the account check of a forwarded sharing call of a kind
+	// that is not an add-on. Without it such a call is checked with
+	// Revalidate, the add-ons feature included.
+	Account func(context.Context, contract.Actor) error
+	// ReminderPerson checks the named account of a forwarded test reminder on
+	// a host with one local owner, see Gateway.ReminderPerson.
+	ReminderPerson func(context.Context, contract.Actor) error
+	mu             sync.Mutex
+	seen           map[string]time.Time
 }
 
 func (v *ForwardVerifier) Verify(ctx context.Context, peer PeerIdentity, message ForwardedRequest) (contract.Actor, error) {
@@ -87,11 +122,34 @@ func (v *ForwardVerifier) Verify(ctx context.Context, peer PeerIdentity, message
 	if message.Chat != nil && !message.Chat.Valid() {
 		return denied()
 	}
+	if message.Connection != "" && (message.Chat == nil || len(message.Connection) > 256) {
+		return denied()
+	}
+	if message.Chain != nil && (!message.Chain.Caused() || !message.Chain.Valid()) {
+		return denied()
+	}
+	if _, err := privacy.ParseLevel(message.Privacy); err != nil {
+		return denied()
+	}
 	a := message.Actor
 	if a.UserID == "" || a.CredentialID == "" || len(a.UserID) > 256 || len(a.CredentialID) > 256 || (a.Mode != "named-user" && a.Mode != "local-owner") || v.Revalidate == nil {
 		return denied()
 	}
-	if err := ClassifyCheck(v.Revalidate(ctx, a)); err != nil {
+	// The signature above covers the body, so the call it names is the one
+	// the frontend sent.
+	check := v.Revalidate
+	if v.Account != nil && forwardedSharing(message.Body) {
+		check = v.Account
+	}
+	// Publisher management retains the named credential even on a host whose
+	// other add-on actions use the synthetic local owner.
+	if v.PublisherAdmin != nil && forwardedPublisher(message.Body) {
+		check = v.PublisherAdmin
+	}
+	if v.ReminderPerson != nil && a.Mode == "named-user" && forwardedReminderTest(message.Body) {
+		check = v.ReminderPerson
+	}
+	if err := ClassifyCheck(check(ctx, a)); err != nil {
 		return contract.Actor{}, err
 	}
 	v.mu.Lock()
@@ -115,10 +173,26 @@ func (v *ForwardVerifier) Verify(ctx context.Context, peer PeerIdentity, message
 	return a, nil
 }
 
+// forwardedSharing says whether a forwarded body is a sharing call of a kind
+// that is not an add-on and nothing else. The owner serves exactly that call
+// from it, so the lighter account check covers nothing more.
+func forwardedSharing(body []byte) bool {
+	var w wireRequest
+	if decode(bytes.NewReader(body), &w) != nil || w.Resource == nil || !w.exclusive() {
+		return false
+	}
+	return w.Resource.sharing() && w.Request.Action == w.Resource.wireAction()
+}
+
 // VerifierConfig is copied at bootstrap; request callers cannot choose an audience.
 type VerifierConfig struct {
-	Keys       map[string]ed25519.PublicKey
-	Revalidate func(context.Context, contract.Actor) error
+	Keys           map[string]ed25519.PublicKey
+	PublisherAdmin func(context.Context, contract.Actor) error
+	Revalidate     func(context.Context, contract.Actor) error
+	// Account is the account check of the sharing calls, see
+	// ForwardVerifier.Account.
+	Account        func(context.Context, contract.Actor) error
+	ReminderPerson func(context.Context, contract.Actor) error
 }
 
 func NewForwardVerifier(c VerifierConfig) (*ForwardVerifier, error) {
@@ -129,7 +203,7 @@ func NewForwardVerifier(c VerifierConfig) (*ForwardVerifier, error) {
 	if _, err := rand.Read(seed[:]); err != nil {
 		return nil, err
 	}
-	v := &ForwardVerifier{OwnerID: hex.EncodeToString(seed[:]), Keys: make(map[string]ed25519.PublicKey), Revalidate: c.Revalidate}
+	v := &ForwardVerifier{OwnerID: hex.EncodeToString(seed[:]), Keys: make(map[string]ed25519.PublicKey), Revalidate: c.Revalidate, Account: c.Account, ReminderPerson: c.ReminderPerson, PublisherAdmin: c.PublisherAdmin}
 	for id, key := range c.Keys {
 		if id == "" || len(key) != ed25519.PublicKeySize {
 			return nil, ErrForbidden

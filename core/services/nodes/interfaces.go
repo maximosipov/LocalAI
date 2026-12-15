@@ -7,6 +7,7 @@ import (
 
 	"github.com/mudler/LocalAI/core/services/workerctl"
 	grpc "github.com/mudler/LocalAI/pkg/grpc"
+	"github.com/mudler/LocalAI/pkg/model"
 )
 
 type ExactModelStopper interface {
@@ -70,8 +71,13 @@ type ModelRouter interface {
 // de-duplicate concurrent loaders across replicas without holding the per-model
 // advisory lock for the whole load. See ModelLoadJob.
 type LoadJobStore interface {
-	ClaimLoadJob(ctx context.Context, trackingKey, owner string) (*ModelLoadJob, bool, error)
-	GetLoadJob(ctx context.Context, trackingKey string) (*ModelLoadJob, error)
+	// ClaimLoadJobOn claims the load of trackingKey on nodeID. Each node has
+	// its own job, so a slow load on one node does not hold the model.
+	ClaimLoadJobOn(ctx context.Context, trackingKey, nodeID, owner string) (*ModelLoadJob, bool, error)
+	// ListLoadJobs returns every job of trackingKey, one per node.
+	ListLoadJobs(ctx context.Context, trackingKey string) ([]ModelLoadJob, error)
+	// GetLoadJobByRef returns the row of one attempt, or nil when it is gone.
+	GetLoadJobByRef(ctx context.Context, ref LoadJobRef) (*ModelLoadJob, error)
 	UpdateLoadJob(ctx context.Context, ref LoadJobRef, u LoadJobUpdate) error
 	FailLoadJob(ctx context.Context, ref LoadJobRef, msg string, workMayRun bool) error
 	DeleteLoadJob(ctx context.Context, ref LoadJobRef) error
@@ -155,6 +161,28 @@ type LoadOperationControl interface {
 	LoadOperationRenewer
 	ReplicaUnloader
 	ExactModelStopper
+}
+
+// NodeControl is every control verb the frontend sends to workers, whatever
+// carries it. The router, the reconciler, the backend and model managers and
+// the model loader take it instead of a concrete sender, so a carrier is
+// replaced in one place. A carrier implements all of it; the part beyond
+// NodeCommandSender is the lookups and fan-outs built on those verbs.
+//
+// The model loader reads the three unload interfaces through type assertions
+// (see pkg/model), which is why each one is named here: a value that lacks one
+// compiles and silently loses that behaviour.
+type NodeControl interface {
+	NodeCommandSender
+	NodeProcessLister
+	model.RemoteModelUnloader
+	model.RemoteModelContextUnloader
+	model.RemoteModelPresenceChecker
+
+	// InstallTimeout is the longest an install request waits for its reply.
+	InstallTimeout() time.Duration
+	// DeleteModelFiles asks every node that holds the model to delete its files.
+	DeleteModelFiles(modelName string) error
 }
 
 // ConcurrencyConflictResolver returns the names of configured models that
@@ -245,6 +273,39 @@ func (f *tokenClientFactory) NewClient(_, address string, parallel bool) grpc.Ba
 		return grpc.NewClientWithToken(address, parallel, nil, false, f.token)
 	}
 	return grpc.NewClient(address, parallel, nil, false)
+}
+
+// NewTokenClientFactory returns the direct BackendClientFactory: it dials the
+// address it is handed and sends token as a bearer credential when it is not
+// empty.
+func NewTokenClientFactory(token string) BackendClientFactory {
+	return &tokenClientFactory{token: token}
+}
+
+// BackendDialerFor returns the dial function that reaches the backend processes
+// of one worker, in the shape grpc.WithContextDialer takes.
+type BackendDialerFor func(nodeID string) func(ctx context.Context, addr string) (net.Conn, error)
+
+// dialerClientFactory builds clients that reach their backend through a dialer
+// chosen by node.
+type dialerClientFactory struct {
+	token   string
+	dialFor BackendDialerFor
+}
+
+// NewDialerClientFactory returns a BackendClientFactory whose clients do not dial
+// the address they are handed. The dialer of the node opens the connection, and
+// the address becomes the name of a backend process of the worker. A tunnel
+// carrier uses it.
+//
+// The clients are lazy, as every client of pkg/grpc is: a dial that fails shows
+// up on the first call, and grpc.LastDialErrorOf reads why.
+func NewDialerClientFactory(token string, dialFor BackendDialerFor) BackendClientFactory {
+	return &dialerClientFactory{token: token, dialFor: dialFor}
+}
+
+func (f *dialerClientFactory) NewClient(nodeID, address string, parallel bool) grpc.Backend {
+	return grpc.NewClientWithDialer(address, parallel, nil, false, f.token, f.dialFor(nodeID))
 }
 
 // WorkerNetDialerFor returns the dial function that reaches one worker's own

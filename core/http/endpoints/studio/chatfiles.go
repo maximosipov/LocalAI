@@ -5,8 +5,8 @@ import (
 	"strings"
 
 	"github.com/labstack/echo/v4"
-
 	"github.com/mudler/LocalAI/core/schema"
+	"github.com/mudler/LocalAI/core/services/studio/files"
 	"github.com/mudler/LocalAI/core/services/studio/session"
 )
 
@@ -43,4 +43,27 @@ func (h *Handlers) ChatFiles(c echo.Context) error {
 // homePath turns a guest path in the home mount into a path of the files API.
 func homePath(guest string) string {
 	return strings.TrimPrefix(guest, session.GuestRoot+"/"+session.GuestHome)
+}
+
+// ChatOutput downloads one published stream as data, never inline HTML.
+// @Summary Download a chat output.
+// @Description Downloads one output that an add-on published to the chat. The response is application/octet-stream with an attachment disposition, never inline HTML. An output that does not exist gets 404.
+// @Tags chats
+// @Param id path string true "conversation id"
+// @Param file path string true "output id"
+// @Param name path string true "file name"
+// @Produce octet-stream
+// @Success 200 {file} binary "The output"
+// @Router /api/chats/{id}/output/{file}/{name} [get]
+func (h *Handlers) ChatOutput(c echo.Context) error {
+	ctx := c.Request().Context()
+	x, err := h.svc.ChatAccess(ctx, userID(c), c.Param("id"))
+	if err != nil {
+		return failFor(c, err)
+	}
+	err = h.svc.Files().DownloadOutput(ctx, x.Actor(), files.OutputPrefix+c.Param("file")+"/"+c.Param("name"), c.Response())
+	if err != nil && !c.Response().Committed {
+		return failFor(c, session.ErrNotFound)
+	}
+	return err
 }

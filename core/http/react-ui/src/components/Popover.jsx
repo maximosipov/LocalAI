@@ -3,8 +3,8 @@ import { createPortal } from 'react-dom'
 
 // Minimal popover: positions itself below-right of the trigger's bounding box,
 // flips above when there isn't room below, closes on outside click or Escape,
-// returns focus to the trigger. Uses the existing .card surface so it picks
-// up theme/border/shadow automatically — no new theming work.
+// returns focus to the trigger. The surface (.popover in the kit's kit.css) is
+// the one of the home model menu: radius, shadow, edge and entrance.
 //
 // Rendered through a portal on document.body: the popover is position:fixed and
 // positioned from the trigger's viewport rect, so it must escape any ancestor
@@ -20,7 +20,11 @@ import { createPortal } from 'react-dom'
 //   ariaLabel: accessible label for the dialog
 //   className: extra class, so a page can restyle the surface (for example as
 //              a bottom sheet on a phone)
-export default function Popover({ anchor, open, onClose, children, ariaLabel, className = '' }) {
+//   align:     'start' (default) puts the left edges together; 'end' puts the
+//              right edges together, for a trigger at the right of a row
+//   id:        an id for the surface, so the trigger can name it in
+//              aria-controls
+export default function Popover({ anchor, open, onClose, children, ariaLabel, className = '', align = 'start', id }) {
   const popoverRef = useRef(null)
   const wasOpenRef = useRef(open)
   const [pos, setPos] = useState({ top: 0, left: 0, flipped: false })
@@ -35,10 +39,15 @@ export default function Popover({ anchor, open, onClose, children, ariaLabel, cl
     const spaceBelow = window.innerHeight - rect.bottom
     const flipped = popoverHeight > spaceBelow - 16 && rect.top > popoverHeight
     const top = flipped ? rect.top - popoverHeight - 8 : rect.bottom + 8
-    // Prefer left-aligned; clamp so we don't go off-screen right.
-    const left = Math.min(rect.left, window.innerWidth - 320)
+    // Prefer left-aligned; clamp so we don't go off-screen right. The
+    // popover measures its own width once it is drawn (312 before), so a wide
+    // end-aligned one still lines up with the right edge of its trigger.
+    const width = popoverRef.current?.offsetWidth || 312
+    const left = align === 'end'
+      ? Math.min(rect.right - width, window.innerWidth - width - 8)
+      : Math.min(rect.left, window.innerWidth - width - 8)
     setPos({ top, left: Math.max(8, left), flipped })
-  }, [anchor])
+  }, [anchor, align])
 
   // useLayoutEffect so we measure + place the popover before the browser
   // paints — otherwise it flashes at its initial {0,0} for a frame.
@@ -93,9 +102,10 @@ export default function Popover({ anchor, open, onClose, children, ariaLabel, cl
   return createPortal(
     <div
       ref={popoverRef}
+      id={id}
       role="dialog"
       aria-label={ariaLabel}
-      className={`popover card${pos.flipped ? ' popover--up' : ''}${className ? ` ${className}` : ''}`}
+      className={`popover${pos.flipped ? ' popover--up' : ''}${className ? ` ${className}` : ''}`}
       style={{ top: pos.top, left: pos.left }}
     >
       {children}

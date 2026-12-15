@@ -10,6 +10,7 @@
 import {
   FIELDS, FIELD_BY_KEY, getValue, valuesEqual, parseGoDuration, vramBudgetError, compactDuration,
 } from './settingsSchema.js'
+import { storageFieldError } from './storageReclaim.js'
 import { checkHost, hostEntries, MAX_ALLOWED_HOSTS } from './egressHosts.js'
 
 // Fields in the order of the page that differ from `initial`. A field the
@@ -58,7 +59,6 @@ export function linesOf(text) {
 
 export function displayValue(field, v) {
   if (field.sensitive) {
-    if (field.key === 'p2p_token' && v === '0') return 'new token'
     return String(v ?? '').trim() ? 'set' : 'empty'
   }
   switch (field.kind) {
@@ -92,6 +92,8 @@ export function runChecks(changes, initial, draft) {
   const checks = []
   const changed = key => changes.find(c => c.field.key === key)
   for (const { field, to } of visibleChanges(changes)) {
+    // The storage settings have their own, translated, checks (storageChecks).
+    if (field.i18n) continue
     if (field.kind === 'duration') {
       const zero = field.allowZero && (String(to).trim() === '' || String(to).trim() === '0')
       if (zero || parseGoDuration(to) !== null) {
@@ -111,7 +113,7 @@ export function runChecks(changes, initial, draft) {
       const entries = hostEntries(to)
       const allowPrivate = !!draft?.chats_egress_allow_private
       const bad = entries.find(e => { const r = checkHost(e, { allowPrivate }); return r.error && r.error !== 'duplicate' && r.error !== 'full' })
-      if (bad) checks.push({ level: 'error', text: `${field.label}: "${bad}" is not a valid host or whole-label pattern. Write host, *.domain or *, optionally with :port; no scheme or path.` })
+      if (bad) checks.push({ level: 'error', text: `${field.label}: "${bad}" is not a valid host, IP address, address range or whole-label pattern. Write host, 203.0.113.7, 203.0.113.0/24, *.domain or *, optionally with :port; no scheme or path.` })
       else if (entries.length > MAX_ALLOWED_HOSTS) checks.push({ level: 'error', text: `${field.label}: at most ${MAX_ALLOWED_HOSTS} hosts.` })
       else checks.push({ level: 'ok', text: `${field.label}: ${entries.length} ${entries.length === 1 ? 'host' : 'hosts'}.` })
     }
@@ -148,10 +150,6 @@ export function runChecks(changes, initial, draft) {
   if (restart.length) {
     checks.push({ level: 'warn', text: `Restart LocalAI for ${restart.map(c => c.field.label).join(', ')} to take effect.` })
   }
-  const token = changed('p2p_token')
-  if (token && !String(token.to).trim() && String(token.from).trim()) {
-    checks.push({ level: 'warn', text: 'An empty P2P token stops peer-to-peer networking.' })
-  }
   const force = changed('force_eviction_when_busy')
   if (force && force.to) {
     checks.push({ level: 'warn', text: 'Evicting while busy can interrupt requests in flight.' })
@@ -170,14 +168,55 @@ export function runChecks(changes, initial, draft) {
   return checks
 }
 
+// The checks of the storage settings. `localize` gives the field in the
+// person's language and `t` is the admin namespace.
+export function storageChecks(changes, localize, t) {
+  return visibleChanges(changes).filter(c => c.field.check).map(({ field, to }) => {
+    const label = localize(field).label
+    const problem = storageFieldError(field, to)
+    return problem
+      ? { level: 'error', text: `${label}: ${t(`storage.errors.${problem}`)}` }
+      : { level: 'ok', text: t('storage.checkOk', { label, value: displayValue(field, to) }) }
+  })
+}
+
 export function hasBlockingCheck(checks) {
   return checks.some(c => c.level === 'error')
 }
 
 // ---- Request body ------------------------------------------------------------
 // POST /api/settings merges the keys it receives over the saved settings, so
-// the page sends only the fields that changed. (The old page sent every field
-// each time, which also restarted peer-to-peer networking on every save.)
+// the page sends only the fields that changed.
+
+// The memory settings: in distributed mode one document for every frontend
+// (MemorySettingKeys in core/config/memory_settings.go).
+export const MEMORY_SETTING_KEYS = new Set([
+  'watchdog_enabled', 'watchdog_idle_enabled', 'watchdog_busy_enabled',
+  'watchdog_idle_timeout', 'watchdog_busy_timeout', 'watchdog_interval',
+  'max_active_backends', 'single_backend',
+  'memory_reclaimer_enabled', 'memory_reclaimer_threshold',
+  'force_eviction_when_busy', 'size_aware_eviction',
+  'lru_eviction_max_retries', 'lru_eviction_retry_interval',
+  'model_swap', 'vram_budget', 'distributed_memory_eviction',
+  // The disk prompt cache: cluster settings too (config.PromptCacheSettingKeys).
+  'prompt_cache_disk', 'prompt_cache_disk_max_size_mib', 'prompt_cache_disk_ttl',
+  'prompt_cache_disk_user_quota_mib', 'prompt_cache_disk_min_tokens', 'prompt_cache_disk_shared',
+  'prompt_cache_disk_low_free_mib', 'prompt_cache_disk_critical_free_mib',
+])
+
+// isMemoryConflict reports whether a failed save was refused because the
+// cluster memory settings changed since the page read them (409 with the
+// current memory_revision).
+export function isMemoryConflict(err) {
+  return !!err && err.status === 409 && typeof err.body?.memory_revision === 'number'
+}
+
+// withMemoryRevision returns values with the memory revision of a save
+// reply, when the reply carries one.
+export function withMemoryRevision(values, reply) {
+  if (!values || typeof reply?.memory_revision !== 'number') return values
+  return { ...values, memory_revision: reply.memory_revision }
+}
 
 export function payloadFor(changes, source) {
   const body = {}
@@ -215,6 +254,12 @@ export function payloadFor(changes, source) {
       default:
         body[field.key] = getValue(field, source)
     }
+  }
+  // In distributed mode the save of a memory setting names the revision the
+  // page read, so a change made meanwhile on another frontend is not
+  // overwritten: the server answers 409 instead.
+  if (typeof source?.memory_revision === 'number' && Object.keys(body).some(k => MEMORY_SETTING_KEYS.has(k))) {
+    body.memory_revision = source.memory_revision
   }
   return body
 }

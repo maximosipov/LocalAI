@@ -39,6 +39,7 @@ func RunStoreSuite(newStore NewStore) {
 	describeReadablePrefixes(newStore)
 	describeGrants(newStore)
 	describeMoves(newStore)
+	describeGrantMoves(newStore)
 	describeHistory(newStore)
 	describeProperty(newStore)
 	describeConcurrency(newStore)
@@ -47,8 +48,12 @@ func RunStoreSuite(newStore NewStore) {
 	describeUpperOwn(newStore)
 	describeSandboxAccess(newStore)
 	describePurge(newStore)
+	describeTrash(newStore)
+	describeRecreatedTrash(newStore)
 	describeFence(newStore)
 	describeNodeByID(newStore)
+	describeDataMode(newStore)
+	describePageGrants(newStore)
 }
 
 // Ctx returns the context the suite uses.

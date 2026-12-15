@@ -2,11 +2,17 @@
 package addons
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+
+	"github.com/google/uuid"
+	managerpkg "github.com/mudler/LocalAI/core/services/addons"
+	"github.com/mudler/LocalAI/core/services/galleryop"
 
 	"github.com/labstack/echo/v4"
 	"github.com/mudler/LocalAI/core/services/addons/gateway"
@@ -45,7 +51,7 @@ type UpgradeRequest struct {
 // updateCall runs one update action on the owner and writes its answer. The
 // owner's typed refusal is part of its result, so every frontend gives the
 // same status and type.
-func updateCall(c echo.Context, g *gateway.Gateway, a contract.Actor, id, opID, action string, generation uint64, args any, wrap bool) error {
+func updateCall(c echo.Context, g *gateway.Gateway, a contract.Actor, id, opID, action string, generation uint64, args any, wrap bool, after afterUpdate) error {
 	raw, e := json.Marshal(args)
 	if e != nil {
 		return failure(c, 400, "Invalid update request")
@@ -65,12 +71,27 @@ func updateCall(c echo.Context, g *gateway.Gateway, a contract.Actor, id, opID, 
 		}
 		return c.JSON(code, AddonErrorResponse{Error: AddonError{Type: env.Error.Type, Message: env.Error.Message, Code: code}})
 	}
+	status := http.StatusOK
+	if after != nil {
+		data, st, e := after(c, a, id, opID, env.Data)
+		var refusal *afterRefusal
+		if errors.As(e, &refusal) {
+			return c.JSON(refusal.status, AddonErrorResponse{Error: AddonError{Type: refusal.kind, Message: refusal.message, Code: refusal.status}})
+		}
+		if e != nil {
+			return failure(c, 503, "Addons unavailable")
+		}
+		env.Data = data
+		if st != 0 {
+			status = st
+		}
+	}
 	if wrap {
 		// The answer of a lifecycle action is the operation status in a
 		// result, as every other lifecycle route gives it.
-		return c.JSON(200, contract.Result{Payload: env.Data})
+		return c.JSON(status, contract.Result{Payload: env.Data})
 	}
-	return c.Blob(200, echo.MIMEApplicationJSON, env.Data)
+	return c.Blob(status, echo.MIMEApplicationJSON, env.Data)
 }
 
 // GetUpdate reads the update status of an add-on.
@@ -104,7 +125,7 @@ func GetUpdate(g *gateway.Gateway, db *gorm.DB, opts ...Option) echo.HandlerFunc
 		if _, e = rand.Read(raw[:]); e != nil {
 			return failure(c, 503, "Addons unavailable")
 		}
-		return updateCall(c, g, a, id, "u"+hex.EncodeToString(raw[:]), gateway.ActionUpdateStatus, 0, struct{}{}, false)
+		return updateCall(c, g, a, id, "u"+hex.EncodeToString(raw[:]), gateway.ActionUpdateStatus, 0, struct{}{}, false, nil)
 	}
 }
 
@@ -112,6 +133,15 @@ func GetUpdate(g *gateway.Gateway, db *gorm.DB, opts ...Option) echo.HandlerFunc
 // authentication, administration (before the body is read) and the human
 // surface bound to the operation ID.
 func updateMutation(g *gateway.Gateway, db *gorm.DB, opts []Option, action string, wrap bool, body func() any, opOf func(any) string, argsOf func(any) (uint64, any)) echo.HandlerFunc {
+	return updateMutationWith(g, db, opts, action, wrap, body, opOf, argsOf, nil)
+}
+
+// afterUpdate rewrites the data of a successful update action before it is
+// answered, with the HTTP status of the answer (zero is 200); nil answers it
+// as the owner gave it.
+type afterUpdate func(c echo.Context, a contract.Actor, id, opID string, data json.RawMessage) (json.RawMessage, int, error)
+
+func updateMutationWith(g *gateway.Gateway, db *gorm.DB, opts []Option, action string, wrap bool, body func() any, opOf func(any) string, argsOf func(any) (uint64, any), after afterUpdate) echo.HandlerFunc {
 	s := resolve(opts)
 	return func(c echo.Context) error {
 		privateHeaders(c)
@@ -144,8 +174,9 @@ func updateMutation(g *gateway.Gateway, db *gorm.DB, opts []Option, action strin
 		if g == nil {
 			return failure(c, 503, "Addons unavailable")
 		}
+		c.Set(ctxUpdateRequest, req)
 		generation, args := argsOf(req)
-		return updateCall(c, g, a, id, opID, action, generation, args, wrap)
+		return updateCall(c, g, a, id, opID, action, generation, args, wrap, after)
 	}
 }
 
@@ -172,13 +203,14 @@ func CheckUpdate(g *gateway.Gateway, db *gorm.DB, opts ...Option) echo.HandlerFu
 
 // UpgradeAddon upgrades to the checked candidate.
 // @Summary Upgrade an addon to the candidate that was checked (administrators, browser session)
-// @Description Administrators only, from their own browser session (same-origin fetch, X-LocalAI-Confirm equal to the operationId). The only action that applies an update. It carries the digest of the installed package the caller saw (expectedDigest) and the digest of the candidate the check resolved (candidateDigest). The owner re-resolves the library the add-on came from and refuses, before it records anything, an installed package that is not the expected one (409 stale_installed), a candidate that is not the one it resolves now (409 candidate_changed), an incompatible candidate (409 incompatible), a rewritten immutable version (409 integrity_error) and the same transition under another operation ID (409 upgrade_conflict). It never changes the library or the channel. The upgrade then follows the lifecycle of an add-on: the candidate is staged and verified, the data is backed up and migrated when the add-on has any, and the new generation is published only when it starts. A failure or cancellation keeps the last good generation or leaves an explicit recovery state; the previous installation is never deleted. Repeating the operationId returns the recorded result and never runs again; after outcome_unknown read operation-status with the same operationId. No MCP tool maps to this route.
+// @Description Administrators only, from their own browser session (same-origin fetch, X-LocalAI-Confirm equal to the operationId). The only action that applies an update. With the operation queue (the normal server) the upgrade is recorded and answered at once in the accepted phase, with jobId, the operation of /api/operations that runs it in the background on the queue of backend operations; cancel it there while it waits or downloads. It carries the digest of the installed package the caller saw (expectedDigest) and the digest of the candidate the check resolved (candidateDigest). The owner re-resolves the library the add-on came from and refuses, before it records anything, an installed package that is not the expected one (409 stale_installed), a candidate that is not the one it resolves now (409 candidate_changed), an incompatible candidate (409 incompatible), a rewritten immutable version (409 integrity_error) and the same transition under another operation ID (409 upgrade_conflict). It never changes the library or the channel. The upgrade then follows the lifecycle of an add-on: the candidate is staged and verified, the data is backed up and migrated when the add-on has any, and the new generation is published only when it starts. A failure or cancellation keeps the last good generation or leaves an explicit recovery state; the previous installation is never deleted. Repeating the operationId returns the recorded result and never runs again; after outcome_unknown read operation-status with the same operationId. No MCP tool maps to this route.
 // @Tags Addons
 // @Accept json
 // @Produce json
 // @Param id path string true "Add-on ID"
 // @Param request body UpgradeRequest true "Operation and the pinned digests"
 // @Success 200 {object} contract.Result "Operation accepted; the payload is the operation status"
+// @Success 202 {object} contract.Result "Operation accepted and handed to an upgrade run that did not start it within the wait; the payload has run and runId but no jobId, and the run starts the recorded operation later"
 // @Failure 400 {object} AddonErrorResponse "Malformed request"
 // @Failure 401 {object} AddonErrorResponse "Named authentication required"
 // @Failure 403 {object} AddonErrorResponse "Feature, administration or browser session denied"
@@ -186,14 +218,106 @@ func CheckUpdate(g *gateway.Gateway, db *gorm.DB, opts ...Option) echo.HandlerFu
 // @Failure 503 {object} AddonErrorResponse "Unavailable, check_failed, or outcome_unknown (with operationId)"
 // @Router /api/addons/{id}/upgrade [post]
 func UpgradeAddon(g *gateway.Gateway, db *gorm.DB, opts ...Option) echo.HandlerFunc {
+	if s := resolve(opts); s.queue != nil {
+		// With the operation queue the upgrade is recorded now and runs in
+		// the background, so several can be submitted at once.
+		return updateMutationWith(g, db, opts, gateway.ActionUpdateQueue, true,
+			func() any { return &UpgradeRequest{} },
+			func(v any) string { return v.(*UpgradeRequest).OperationID },
+			upgradeArgs,
+			func(c echo.Context, a contract.Actor, id, opID string, status json.RawMessage) (json.RawMessage, int, error) {
+				if s.runs != nil && s.upgrader != nil {
+					if svc := s.runs(); svc != nil {
+						return runUpgrade(c, g, s, svc, a, id, opID, status)
+					}
+				}
+				data, err := queueUpgrade(g, s, a, id, opID, status)
+				return data, 0, err
+			})
+	}
 	return updateMutation(g, db, opts, gateway.ActionUpdateUpgrade, true,
 		func() any { return &UpgradeRequest{} },
 		func(v any) string { return v.(*UpgradeRequest).OperationID },
-		func(v any) (uint64, any) {
-			r := v.(*UpgradeRequest)
-			return r.Generation, struct {
-				ExpectedDigest  string `json:"expectedDigest"`
-				CandidateDigest string `json:"candidateDigest"`
-			}{r.ExpectedDigest, r.CandidateDigest}
-		})
+		upgradeArgs)
+}
+
+func upgradeArgs(v any) (uint64, any) {
+	r := v.(*UpgradeRequest)
+	return r.Generation, struct {
+		ExpectedDigest  string `json:"expectedDigest"`
+		CandidateDigest string `json:"candidateDigest"`
+	}{r.ExpectedDigest, r.CandidateDigest}
+}
+
+// queueUpgrade hands an upgrade the owner recorded to the operation queue and
+// adds the job of /api/operations to the recorded status. The owner runs it
+// with the same checks as the explicit upgrade: the pins are checked again
+// when it starts. The add-on key keeps an install and an upgrade of one
+// add-on apart.
+func queueUpgrade(g *gateway.Gateway, s settings, a contract.Actor, id, opID string, status json.RawMessage) (json.RawMessage, error) {
+	var view map[string]any
+	if json.Unmarshal(status, &view) != nil {
+		return nil, errors.New("unreadable operation status")
+	}
+	// A repeated request answers the recorded operation and queues nothing.
+	if phase, _ := view["Phase"].(string); phase != "accepted" {
+		return status, nil
+	}
+	var opcache addonOpCache
+	if s.opcache != nil {
+		opcache = s.opcache
+	}
+	jobID := enqueueRecordedUpgrade(g, s.queue, opcache, a, id, opID, false)
+	view["jobId"] = jobID
+	return json.Marshal(view)
+}
+
+// addonQueue is the operation queue a recorded upgrade runs on (the gallery
+// service implements it).
+type addonQueue interface {
+	EnqueueAddonOp(op galleryop.AddonOp)
+}
+
+// addonOpCache lists an operation in /api/operations (galleryop.OpCache
+// implements it).
+type addonOpCache interface {
+	Set(key, value string)
+}
+
+// enqueueRecordedUpgrade hands an upgrade the owner recorded (update-queue) to
+// the operation queue and returns the job of /api/operations that runs it.
+// The owner runs it for the actor that recorded it and checks the pins again
+// when it starts. inRun marks the operation as one of an upgrade run.
+func enqueueRecordedUpgrade(g *gateway.Gateway, queue addonQueue, opcache addonOpCache, a contract.Actor, id, opID string, inRun bool) string {
+	call := func(ctx context.Context, action string) (contract.Result, error) {
+		return g.Dispatch(ctx, a, contract.Request{AddonID: id, OperationID: opID, Action: action, Arguments: json.RawMessage(`{}`)})
+	}
+	jobID := uuid.NewString()
+	if opcache != nil {
+		opcache.Set(galleryop.AddonOpKey(id), jobID)
+	}
+	queue.EnqueueAddonOp(galleryop.AddonOp{
+		ID: jobID, AddonID: id, Upgrade: true, InRun: inRun,
+		Run: func(ctx context.Context, progress func(*galleryop.OpStatus)) error {
+			ctx = managerpkg.WithInstallProgress(ctx, func(p managerpkg.InstallProgress) { progress(installStatus(p)) })
+			out, err := call(ctx, gateway.ActionUpdateRunQueued)
+			if err != nil {
+				return runError(err)
+			}
+			var env gateway.UpdateEnvelope
+			if json.Unmarshal(out.Payload, &env) != nil {
+				return errors.New("the upgrade failed")
+			}
+			if env.Error != nil {
+				return errors.New(env.Error.Message)
+			}
+			var st managerpkg.OperationStatus
+			if json.Unmarshal(env.Data, &st) == nil && st.Phase == "failed" {
+				return fmt.Errorf("the upgrade failed (%s)", st.FailureCode)
+			}
+			return nil
+		},
+		Abandon: func() { _, _ = call(context.Background(), gateway.ActionUpdateDropQueued) },
+	})
+	return jobID
 }

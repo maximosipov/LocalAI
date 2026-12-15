@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 // eslint-disable-next-line no-unused-vars
 import { Link } from 'react-router-dom'
@@ -6,44 +6,98 @@ import { failureView } from '../../utils/chatFailure'
 import { renderMarkdown } from '../../utils/markdown'
 import { escapeHtml } from './chatText'
 import { messageParts } from '../../utils/chatAttachments'
+import { spaceSafeLinks } from '../../utils/chatMedia'
+import { backendsApi } from '../../utils/api'
+import { useUpdates } from '../../contexts/UpdatesContext'
+import { updateForBackend } from '../../utils/updates'
 // eslint-disable-next-line no-unused-vars
 import { InvokedChip } from './CommandCards'
 // eslint-disable-next-line no-unused-vars
 import MessageAttachments from './Attachments'
 // eslint-disable-next-line no-unused-vars
-import { ActivityGroup, ActivityProposals, StreamingActivity } from './ActivityFold'
+import { ActivityGroup, ActivityProposals, StreamingFlow } from './ActivityFold'
+import { liveSteps } from '../../utils/chatLive'
 import Icon from '../Icon'
 // eslint-disable-next-line no-unused-vars
-import AddonSlot from '../../addons/AddonSlot'
-
-// Assistant prose. The HTML string is memoised, so React leaves the node alone
-// while the page re-renders for other reasons (polling, streaming elsewhere):
-// a text selection inside an answer survives.
+import { SenderLine } from './ConnectorChat'
 // eslint-disable-next-line no-unused-vars
-function Prose({ html, className = '' }) {
-  return <div className={`cx-prose ${className}`} dangerouslySetInnerHTML={{ __html: html }} />
-}
+import AddonSlot from '../../addons/AddonSlot'
+// eslint-disable-next-line no-unused-vars
+import { AssistantAvatar } from '../wellknown/Identity'
+// eslint-disable-next-line no-unused-vars
+import ReadAloudButton from './ReadAloudButton'
+// eslint-disable-next-line no-unused-vars
+import Prose from './Prose'
+// eslint-disable-next-line no-unused-vars
+import StreamingMarkdown from './StreamingMarkdown'
 
 // A turn that failed: the reason in plain words, what to do about it, a Retry
-// that sends the last question again and, apart, the cleaned technical detail.
+// that goes on from where the turn stopped (the lines before it stay) and,
+// apart, the cleaned technical detail.
 // failure says why (see utils/chatFailure.js); without it the card still shows
-// that the turn failed and offers the Retry.
-export function ErrorCard({ failure, isAdmin, kept, onRetry, canRetry }) {
+// that the turn failed and offers the Retry. For a turn a restart interrupted,
+// auto says what the page does by itself (see utils/turnResume.js): wait, then
+// resume; the person can stop it or give up and retry.
+// The update of the backend that was too old for the model. It shows for an
+// administrator when the server knows a newer build of that backend; it starts
+// the same upgrade as the Updates page and leaves the retry to the person, since
+// the upgrade runs for a while and the Operate badge follows it.
+function OutdatedBackendAction({ backend }) {
+  const { t } = useTranslation('chat')
+  const updates = useUpdates()
+  const row = updateForBackend(updates && updates.rows, backend)
+  const [phase, setPhase] = useState('idle')
+  if (!row) return null
+  const start = async () => {
+    setPhase('busy')
+    try {
+      await backendsApi.upgrade(row.name)
+      setPhase('started')
+      if (updates.refresh) updates.refresh()
+    } catch {
+      setPhase('failed')
+    }
+  }
+  return (
+    <>
+      <button type="button" className="cx-btn cx-btn--primary" onClick={start} disabled={phase === 'busy' || phase === 'started'} data-testid="chat-error-update-backend">
+        {phase === 'busy' || phase === 'started' ? t('error.updateBackendBusy') : t('error.updateBackend', { backend: row.name })}
+      </button>
+      <Link to="/app/updates?filter=ready" className="cx-btn" data-testid="chat-error-updates">{t('error.openUpdates')}</Link>
+      {phase === 'started' && <span className="text-note" role="status" data-testid="chat-error-update-started">{t('error.updateBackendStarted', { backend: row.name })}</span>}
+      {phase === 'failed' && <span className="text-note" role="alert" data-testid="chat-error-update-failed">{t('error.updateBackendFailed')}</span>}
+    </>
+  )
+}
+
+export function ErrorCard({ failure, isAdmin, kept, onRetry, canRetry, auto, onStopTrying }) {
   const { t } = useTranslation('chat')
   const view = failureView(t, failure, { isAdmin })
   // The detail is shown only when it says more than the reason does.
   const detail = view.detail && view.detail !== view.reason ? view.detail : ''
+  const interrupted = failure?.code === 'interrupted'
+  const phase = interrupted ? auto?.phase || 'idle' : 'idle'
+  const progress = phase === 'waiting' || phase === 'resuming' || phase === 'server' || phase === 'exhausted'
+    ? t(`error.resume.${phase}`, { seconds: auto.seconds, attempt: auto.attempt, max: auto.max })
+    : ''
   return (
-    <div className="cx-error" role="alert" data-testid="chat-error" data-code={failure?.code || undefined}>
+    <div className="cx-error" role="alert" data-testid="chat-error" data-code={failure?.code || undefined} data-phase={interrupted ? phase : undefined}>
       <Icon name="alert-circle" className="cx-error__icon" />
       <div className="cx-error__main">
-        <h3>{t('error.title')}</h3>
+        <h3>{interrupted ? t('error.titleInterrupted') : t('error.title')}</h3>
         <p data-testid="chat-error-reason">{view.reason}{kept ? ` ${t('error.kept')}` : ''}</p>
         {view.hint && <p className="text-note" data-testid="chat-error-hint">{view.hint}</p>}
+        {progress && <p className="text-note" role="status" data-testid="chat-error-resume">{progress}</p>}
         <div className="cx-error__acts">
-          <button type="button" className="cx-btn cx-btn--primary" onClick={onRetry} disabled={!canRetry}>
+          <button type="button" className="cx-btn cx-btn--primary" onClick={onRetry} disabled={!canRetry || phase === 'resuming'}>
             {t('error.retry')}
           </button>
+          {phase === 'waiting' && (
+            <button type="button" className="cx-btn" onClick={onStopTrying} data-testid="chat-error-stop">
+              {t('error.resume.stop')}
+            </button>
+          )}
+          {view.outdatedBackend && isAdmin && <OutdatedBackendAction backend={view.outdatedBackend} />}
           {view.backendsLink && (
             <Link to="/app/backends" className="cx-btn" data-testid="chat-error-backends">
               {t('error.openBackends')}
@@ -64,6 +118,21 @@ export function ErrorCard({ failure, isAdmin, kept, onRetry, canRetry }) {
   )
 }
 
+// Who is the line above a reply: whether the model is loaded and its name.
+// With an identity (the name or the picture of persona.json) it shows the
+// assistant first and the model after it, smaller.
+function Who({ model, warm, identity }) {
+  const named = identity && (identity.name || identity.avatar)
+  return (
+    <div className="cx-who">
+      <span className={`home-dot${warm ? '' : ' home-dot--cold'}`} aria-hidden="true" />
+      {named && <AssistantAvatar avatar={identity.avatar} name={identity.name} size="xs" testId="chat-assistant-avatar" />}
+      {named && identity.name && <b className="cx-who__name" data-testid="chat-assistant-name">{identity.name}</b>}
+      {model && (named ? <span className="cx-who__model">{model}</span> : <b>{model}</b>)}
+    </div>
+  )
+}
+
 // One message. The reader's messages are raised blocks on the right, the
 // model's are plain prose with its name above. Actions show on hover, on focus
 // and on the last message; the message itself takes focus so the arrow keys and
@@ -71,7 +140,7 @@ export function ErrorCard({ failure, isAdmin, kept, onRetry, canRetry }) {
 // replaces your message and runs the chat again from it, Regenerate answers the
 // last message again, and Branch copies the chat up to the message into a new one.
 function ChatMessage({
-  msg, isLast, model, warm, busy, activityItems, proposalItems, actions, conversationId, canRegenerate, proposalTick,
+  msg, isLast, model, warm, busy, activityItems, proposalItems, actions, conversationId, canRegenerate, proposalTick, identity, files, onOpenFile,
 }) {
   const { t } = useTranslation('chat')
   const isUser = msg.role === 'user'
@@ -80,6 +149,21 @@ function ChatMessage({
   // old message holds in its text: the files show as chips.
   const { text, attachments } = useMemo(() => messageParts(msg), [msg])
   const index = msg.seq
+  // A message that was not sent leaves by folding its height and the gap and
+  // margin it takes to nothing while it fades, so what is above it moves gradually and
+  // the thread does not jump when the row goes.
+  const rowRef = useRef(null)
+  useLayoutEffect(() => {
+    const el = rowRef.current
+    if (!msg.failed || !el) return
+    const gap = parseFloat(getComputedStyle(el.parentElement).rowGap) || 0
+    el.style.height = `${el.offsetHeight}px`
+    el.style.overflow = 'hidden'
+    void el.offsetHeight // the start of the transition
+    el.style.height = '0px'
+    el.style.marginBottom = `-${gap}px`
+    el.style.marginTop = '0px' // the space a reply above leaves before a message of yours
+  }, [msg.failed])
   // The draft of an edit of your message, or null.
   const [draft, setDraft] = useState(null)
   const saveEdit = () => {
@@ -90,7 +174,7 @@ function ChatMessage({
 
   const html = useMemo(() => {
     if (isUser || !text) return ''
-    return renderMarkdown(text)
+    return renderMarkdown(spaceSafeLinks(text))
   }, [isUser, text])
 
   const onKeyDown = (e) => {
@@ -104,7 +188,7 @@ function ChatMessage({
     } else if (e.key === 'e' && isUser && !busy) {
       e.preventDefault()
       setDraft(text)
-    } else if (e.key === 'b' && !busy) {
+    } else if (e.key === 'b' && !busy && !actions.forkBlocked) {
       e.preventDefault()
       actions.fork(index)
     } else if (e.key === 'r' && canRegenerate) {
@@ -116,22 +200,21 @@ function ChatMessage({
   return (
     <article
       className={`cx-msg cx-msg--${isUser ? 'user' : 'model'}`}
+      ref={rowRef}
       data-testid="chat-message"
       data-role={msg.role}
       data-index={index}
       data-last={isLast || undefined}
       data-handoff={msg.handoff || undefined}
+      data-settled={msg.settled || undefined}
+      data-sending={msg.sending || undefined}
+      data-failed={msg.failed || undefined}
       tabIndex={0}
       onKeyDown={onKeyDown}
-      aria-label={isUser ? t('message.you') : (model || t('message.assistant'))}
+      aria-label={isUser ? t('message.you') : (identity?.name || model || t('message.assistant'))}
     >
-      {isAssistant && (
-        <div className="cx-who">
-          <span className={`home-dot${warm ? '' : ' home-dot--cold'}`} aria-hidden="true" />
-          {model && <b>{model}</b>}
-        </div>
-      )}
-      {activityItems && <ActivityGroup items={activityItems} id={`cx-act-${index}`} withProposals={false} />}
+      {isAssistant && <Who model={model} warm={warm} identity={identity} />}
+      {activityItems && <ActivityGroup items={activityItems} id={`cx-act-${index}`} withProposals={false} failedHint={msg.failedCalls} />}
 
       {isUser && draft !== null ? (
         <div className="cx-bubble cx-bubble--edit" data-testid="message-edit">
@@ -155,6 +238,7 @@ function ChatMessage({
         </div>
       ) : isUser ? (
         <>
+          {msg.sender && <SenderLine sender={msg.sender} at={msg.at} />}
           {msg.loop && (
             <span className="cx-msg__loop" data-testid="message-loop-label">
               <Icon name="repeat" /> {t('message.loopRun', { run: msg.loop.run })}
@@ -169,7 +253,7 @@ function ChatMessage({
           )}
         </>
       ) : (
-        text && <Prose html={html} />
+        text && <Prose html={html} files={files} onOpenFile={onOpenFile} />
       )}
 
       {(proposalItems ?? activityItems) && <ActivityProposals items={proposalItems ?? activityItems} proposalTick={proposalTick} />}
@@ -178,6 +262,7 @@ function ChatMessage({
         <button type="button" className="cx-icobtn" onClick={() => actions.copy(text)} title={t('actions.copy')} aria-label={t('actions.copy')}>
           <Icon name="copy" />
         </button>
+        {isAssistant && !busy && <ReadAloudButton id={`${conversationId || 'draft'}:${index}`} text={text} />}
         {isUser && !busy && draft === null && (
           <button type="button" className="cx-icobtn" onClick={() => setDraft(text)} title={t('actions.editMessage')} aria-label={t('actions.editMessage')}>
             <Icon name="pencil" />
@@ -189,7 +274,7 @@ function ChatMessage({
           </button>
         )}
         {!busy && (
-          <button type="button" className="cx-icobtn" onClick={() => actions.fork(index)} title={t('actions.branch')} aria-label={t('actions.branch')}>
+          <button type="button" className="cx-icobtn" onClick={() => actions.fork(index)} disabled={Boolean(actions.forkBlocked)} title={actions.forkBlocked || t('actions.branch')} aria-label={t('actions.branch')}>
             <Icon name="git-branch" />
           </button>
         )}
@@ -220,20 +305,28 @@ export function ProposalsRow({ items, proposalTick }) {
   )
 }
 
-// The reply while it is still coming: the activity line, the prose so far with a
-// caret at its end, and, before anything has arrived, whatever the page says
+// A piece of the live turn's prose. Before a tool call follows it, it is the
+// answer; once one does, it is a note, and the same element changes its style.
+// eslint-disable-next-line no-unused-vars
+function LiveText({ text, note, files, onOpenFile }) {
+  return (
+    <li className={`cx-note${note ? '' : ' cx-note--answer'}`} data-testid={note ? 'chat-note' : 'chat-answer'}>
+      <StreamingMarkdown text={text} className={note ? '' : 'cx-prose--live'} files={files} onOpenFile={onOpenFile} />
+    </li>
+  )
+}
+
+// The reply while it is still coming, in the order it happened (see
+// StreamingFlow): thoughts, the notes the model said before its calls, the
+// calls, and the answer. Before anything has arrived, whatever the page says
 // the model is waiting for (a load card, or quiet dots).
-export function StreamingTurn({ model, warm, content, reasoning, toolCalls, waiting }) {
-  const html = useMemo(() => (content ? renderMarkdown(content) : ''), [content])
-  const idle = !content && !reasoning && toolCalls.length === 0
+export function StreamingTurn({ model, warm, live, waiting, identity, files, onOpenFile }) {
+  const idle = liveSteps(live).steps.length === 0 && !live.text
+  const renderText = ({ key, text, note }) => <LiveText key={key} text={text} note={note} files={files} onOpenFile={onOpenFile} />
   return (
     <article className="cx-msg cx-msg--model" data-testid="chat-streaming" aria-busy="true">
-      <div className="cx-who">
-        <span className={`home-dot${warm ? '' : ' home-dot--cold'}`} aria-hidden="true" />
-        {model && <b>{model}</b>}
-      </div>
-      <StreamingActivity reasoning={reasoning} toolCalls={toolCalls} hasResponse={!!content} />
-      {content && <Prose html={html} className="cx-prose--live" />}
+      <Who model={model} warm={warm} identity={identity} />
+      <StreamingFlow live={live} renderText={renderText} />
       {idle && waiting}
     </article>
   )

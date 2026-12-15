@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -13,6 +15,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/http/auth"
 	"github.com/mudler/LocalAI/core/http/endpoints/localai"
 	"github.com/mudler/LocalAI/core/schema"
@@ -82,7 +85,7 @@ var _ = Describe("ModelLoadCancelEndpoint", func() {
 	}
 	serve := func(known func(string) bool) *echo.Echo {
 		e := echo.New()
-		e.POST("/api/models/:id/load-cancel", localai.ModelLoadCancelEndpoint(service, known))
+		e.POST("/api/models/:id/load-cancel", localai.ModelLoadCancelEndpoint(nil, service, known))
 		return e
 	}
 	post := func(e *echo.Echo, model, body string) *httptest.ResponseRecorder {
@@ -93,8 +96,15 @@ var _ = Describe("ModelLoadCancelEndpoint", func() {
 		return rec
 	}
 	cancelBody := func(jobID string) string { return `{"job_id":"` + jobID + `"}` }
+	placedOn := func(model, nodeID, nodeName string) *nodes.ModelLoadJob {
+		job, claimed, err := registry.ClaimLoadJobOn(ctx, model, nodeID, "frontend-a")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(claimed).To(BeTrue())
+		Expect(registry.UpdateLoadJob(ctx, job.Ref(), nodes.LoadJobUpdate{State: nodes.LoadJobStateLoading, NodeID: nodeID, NodeName: nodeName})).To(Succeed())
+		return job
+	}
 	placed := func(model string) *nodes.ModelLoadJob {
-		job, claimed, err := registry.ClaimLoadJob(ctx, model, "frontend-a")
+		job, claimed, err := registry.ClaimLoadJobOn(ctx, model, node.ID, "frontend-a")
 		Expect(err).ToNot(HaveOccurred())
 		Expect(claimed).To(BeTrue())
 		Expect(registry.UpdateLoadJob(ctx, job.Ref(), nodes.LoadJobUpdate{State: nodes.LoadJobStateLoading, NodeID: node.ID, NodeName: node.Name})).To(Succeed())
@@ -109,7 +119,80 @@ var _ = Describe("ModelLoadCancelEndpoint", func() {
 		}
 	})
 
-	It("answers the whole matrix: stopped, stopping, gone, unknown, conflict", func() {
+	It("cancels the load of the target when asked by an alias", func() {
+		dir := GinkgoT().TempDir()
+		for name, yaml := range map[string]string{
+			"big-model": "name: big-model\nbackend: llama-cpp\n",
+			"big-alias": "name: big-alias\nalias: big-model\n",
+		} {
+			Expect(os.WriteFile(filepath.Join(dir, name+".yaml"), []byte(yaml), 0o600)).To(Succeed())
+		}
+		loader := config.NewModelConfigLoader(dir)
+		Expect(loader.LoadModelConfigsFromPath(dir)).To(Succeed())
+		e := echo.New()
+		e.POST("/api/models/:id/load-cancel", localai.ModelLoadCancelEndpoint(loader, service, known))
+		job := placed("big-model")
+
+		rec := post(e, "big-alias", cancelBody(job.Generation))
+
+		Expect(rec.Code).To(Equal(http.StatusOK))
+		var body schema.ModelLoadCancelResponse
+		Expect(json.Unmarshal(rec.Body.Bytes(), &body)).To(Succeed())
+		Expect(body.State).To(Equal("stopped"))
+		Expect(body.Model).To(Equal("big-alias"))
+		Expect(sender.stops).To(HaveLen(1))
+		Expect(sender.stops[0].ModelName).To(Equal("big-model"))
+		current, err := registry.GetLoadJob(ctx, "big-model")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(current.CancelRequested).To(BeTrue())
+	})
+
+	// Inference strips ":latest" before it looks the model up.
+	It("cancels the load when the name carries the :latest tag", func() {
+		e := serve(func(id string) bool { return id == "m" })
+		job := placed("m")
+
+		rec := post(e, "m:latest", cancelBody(job.Generation))
+
+		Expect(rec.Code).To(Equal(http.StatusOK))
+		var body schema.ModelLoadCancelResponse
+		Expect(json.Unmarshal(rec.Body.Bytes(), &body)).To(Succeed())
+		Expect(body.State).To(Equal("stopped"))
+		// An attempt that is gone still names a known model.
+		Expect(post(e, "m:latest", cancelBody("no-such-job")).Code).To(Equal(http.StatusOK))
+	})
+
+	It("cancels the load of a failover chain's target", func() {
+		dir := GinkgoT().TempDir()
+		for name, yaml := range map[string]string{
+			"first":  "name: first\nbackend: llama-cpp\n",
+			"second": "name: second\nbackend: llama-cpp\n",
+			"chain":  "name: chain\nfailover:\n  targets:\n    - model: first\n    - model: second\n",
+		} {
+			Expect(os.WriteFile(filepath.Join(dir, name+".yaml"), []byte(yaml), 0o600)).To(Succeed())
+		}
+		loader := config.NewModelConfigLoader(dir)
+		Expect(loader.LoadModelConfigsFromPath(dir)).To(Succeed())
+		e := echo.New()
+		e.POST("/api/models/:id/load-cancel", localai.ModelLoadCancelEndpoint(loader, service, known))
+		other := placed("first")
+		job := placed("second")
+
+		rec := post(e, "chain", cancelBody(job.Generation))
+
+		Expect(rec.Code).To(Equal(http.StatusOK))
+		var body schema.ModelLoadCancelResponse
+		Expect(json.Unmarshal(rec.Body.Bytes(), &body)).To(Succeed())
+		Expect(body.State).To(Equal("stopped"))
+		Expect(sender.stops).To(HaveLen(1))
+		Expect(sender.stops[0].ModelName).To(Equal("second"))
+		// The load of the other target is left alone.
+		current, err := registry.GetLoadJobByRef(ctx, other.Ref())
+		Expect(err).ToNot(HaveOccurred())
+		Expect(current.CancelRequested).To(BeFalse())
+	})
+
+	It("answers the matrix: stopped, gone, unknown", func() {
 		e := serve(func(id string) bool { return id != "unknown" })
 		job := placed("m")
 
@@ -126,11 +209,15 @@ var _ = Describe("ModelLoadCancelEndpoint", func() {
 		Expect(current.CancelRequested).To(BeTrue())
 		Expect(current.State).To(Equal(nodes.LoadJobStateFailed))
 
-		// A different generation is current: 409 with its id.
+		// An attempt that is gone: 200 gone, even while another attempt of
+		// the model runs. That one may load on another node; it did not
+		// replace the attempt named. (409 is for an attempt that another
+		// one replaced on its node during the cancel; the nodes package
+		// covers that race.)
 		rec = post(e, "m", cancelBody("not-the-current-one"))
-		Expect(rec.Code).To(Equal(http.StatusConflict))
+		Expect(rec.Code).To(Equal(http.StatusOK))
 		Expect(json.Unmarshal(rec.Body.Bytes(), &body)).To(Succeed())
-		Expect(body.CurrentJobID).To(Equal(job.Generation))
+		Expect(body.State).To(Equal("gone"))
 
 		// No load at all: 200 gone for a known model, 404 for an unknown one.
 		rec = post(e, "idle", cancelBody("x"))
@@ -141,7 +228,7 @@ var _ = Describe("ModelLoadCancelEndpoint", func() {
 
 		// A server that is not distributed has no loads to cancel.
 		plain := echo.New()
-		plain.POST("/api/models/:id/load-cancel", localai.ModelLoadCancelEndpoint(func() *nodes.LoadCancelService { return nil }, known))
+		plain.POST("/api/models/:id/load-cancel", localai.ModelLoadCancelEndpoint(nil, func() *nodes.LoadCancelService { return nil }, known))
 		Expect(post(plain, "m", cancelBody("x")).Code).To(Equal(http.StatusNotFound))
 	})
 
@@ -175,7 +262,7 @@ var _ = Describe("ModelLoadCancelEndpoint", func() {
 	})
 
 	It("cancels a staging load that has no node yet, without sending a stop", func() {
-		job, _, err := registry.ClaimLoadJob(ctx, "staging", "frontend-a")
+		job, _, err := registry.ClaimLoadJobOn(ctx, "staging", "", "frontend-a")
 		Expect(err).ToNot(HaveOccurred())
 
 		rec := post(serve(known), "staging", cancelBody(job.Generation))
@@ -201,7 +288,7 @@ var _ = Describe("ModelLoadCancelEndpoint", func() {
 					return next(c)
 				}
 			})
-			e.POST("/api/models/:id/load-cancel", localai.ModelLoadCancelEndpoint(service, known), auth.RequireAdmin())
+			e.POST("/api/models/:id/load-cancel", localai.ModelLoadCancelEndpoint(nil, service, known), auth.RequireAdmin())
 			Expect(post(e, "m", `{}`).Code).To(Equal(tc.code), tc.role)
 		}
 		for _, entry := range auth.RouteFeatureRegistry {
@@ -213,8 +300,7 @@ var _ = Describe("ModelLoadCancelEndpoint", func() {
 		It("cancels the in-flight load and still unloads the loaded replica", func() {
 			job := placed("both")
 			Expect(registry.SetNodeModel(ctx, node.ID, "both", 1, "loaded", "10.0.0.1:9001", 0)).To(Succeed())
-			other := placed("elsewhere")
-			Expect(registry.UpdateLoadJob(ctx, other.Ref(), nodes.LoadJobUpdate{NodeID: "another-node", NodeName: "n2"})).To(Succeed())
+			placedOn("elsewhere", "another-node", "n2")
 
 			e := echo.New()
 			e.POST("/api/nodes/:id/models/unload", localai.UnloadModelOnNodeEndpoint(sender, registry))
@@ -267,7 +353,7 @@ var _ = Describe("ModelLoadStatusEndpoint activity", func() {
 		Expect(err).ToNot(HaveOccurred())
 		ctx := context.Background()
 		e := echo.New()
-		e.GET("/api/models/:id/load-status", localai.ModelLoadStatusEndpoint(func() nodes.LoadJobStore { return registry }))
+		e.GET("/api/models/:id/load-status", localai.ModelLoadStatusEndpoint(nil, nil, func() nodes.LoadJobStore { return registry }, nil))
 		get := func(model string) (int, schema.ModelLoadingStatus) {
 			rec := httptest.NewRecorder()
 			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/models/"+model+"/load-status", nil))
@@ -276,7 +362,7 @@ var _ = Describe("ModelLoadStatusEndpoint activity", func() {
 			return rec.Code, status
 		}
 
-		job, _, err := registry.ClaimLoadJob(ctx, "m", "frontend-a")
+		job, _, err := registry.ClaimLoadJobOn(ctx, "m", "", "frontend-a")
 		Expect(err).ToNot(HaveOccurred())
 		code, status := get("m")
 		Expect(code).To(Equal(http.StatusOK))
@@ -298,7 +384,7 @@ var _ = Describe("ModelLoadStatusEndpoint activity", func() {
 
 	It("fails closed with 503 when the job table cannot be read", func() {
 		e := echo.New()
-		e.GET("/api/models/:id/load-status", localai.ModelLoadStatusEndpoint(func() nodes.LoadJobStore { return brokenStore{} }))
+		e.GET("/api/models/:id/load-status", localai.ModelLoadStatusEndpoint(nil, nil, func() nodes.LoadJobStore { return brokenStore{} }, nil))
 		rec := httptest.NewRecorder()
 		e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/models/m/load-status", nil))
 		Expect(rec.Code).To(Equal(http.StatusServiceUnavailable))
@@ -308,6 +394,6 @@ var _ = Describe("ModelLoadStatusEndpoint activity", func() {
 // brokenStore fails every read, like a database that is down.
 type brokenStore struct{ nodes.LoadJobStore }
 
-func (brokenStore) GetLoadJob(context.Context, string) (*nodes.ModelLoadJob, error) {
+func (brokenStore) ListLoadJobs(context.Context, string) ([]nodes.ModelLoadJob, error) {
 	return nil, errors.New("database unreachable")
 }

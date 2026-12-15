@@ -20,18 +20,18 @@
     "workspace": "工作区"
   },
   "operate": {
-    "inference": "Inference",
-    "cluster": "Cluster",
-    "observability": "Observability",
-    "access": "Access",
-    "system": "System",
-    "activity": "Activity",
+    "inference": "推理",
+    "cluster": "集群",
+    "observability": "可观测性",
+    "access": "访问控制",
+    "system": "系统",
+    "activity": "活动",
     "runtime": "运行时",
     "administration": "管理"
   },
   "items": {
     "home": "首页",
-    "models": "Models",
+    "models": "模型",
     "chat": "聊天",
     "fineTune": "微调（实验性）",
     "quantize": "量化（实验性）",
@@ -42,39 +42,42 @@
     "audioTransform": "音频变换",
     "faceRecognition": "人脸识别",
     "voiceRecognition": "语音识别",
+    "projects": "项目",
     "agents": "智能体",
     "skills": "技能",
-    "memory": "记忆库",
+    "memory": "知识库",
     "mcpJobs": "MCP CI 任务",
     "usage": "用量",
     "users": "用户",
+    "middleware": "中间件",
     "backends": "后端",
+    "voiceLibrary": "声音库",
     "traces": "追踪",
-    "nodes": "节点",
-    "scheduling": "调度",
-    "swarm": "Swarm",
+    "nodes": "工作节点",
+    "scheduling": "部署",
+    "swarm": "集群",
     "system": "系统",
     "settings": "设置",
     "api": "API",
-    "middleware": "Middleware",
     "activity": "活动",
     "overview": "概览",
     "thisMachine": "本机",
     "failover": "故障转移",
-    "p2p": "P2P",
-    "addons": "附加组件",
-    "voiceLibrary": "Voice Library",
-    "logs": "Logs",
-    "trafficModels": "Models",
-    "gpuHost": "GPU and host",
+    "logs": "日志",
+    "p2p": "共享",
+    "trafficModels": "模型",
+    "gpuHost": "GPU 与主机",
     "prometheus": "Prometheus",
+    "addons": "附加组件",
     "chats": "聊天会话",
     "files": "文件",
     "triggers": "触发器",
-    "mcpConnectors": "MCP 连接器",
+    "connections": "连接",
     "chatsAdmin": "所有用户的聊天",
     "pages": "页面",
-    "allChats": "全部对话"
+    "allChats": "全部对话",
+    "inbox": "通知",
+    "apiKeys": "API 密钥"
   },
   "footer": {
     "github": "GitHub",
@@ -85,8 +88,8 @@
   "console": {
     "automation": "自动化",
     "training": "训练",
-    "expandNavigation": "Expand {{section}} navigation",
-    "collapseNavigation": "Collapse {{section}} navigation"
+    "expandNavigation": "展开{{section}}导航",
+    "collapseNavigation": "收起{{section}}导航"
   },
   "hub": {
     "status": "状态",
@@ -101,7 +104,6 @@
       "agents": "创建并运行使用你的模型和工具的智能体。",
       "skills": "智能体可按需加载的可复用指令。",
       "memory": "智能体可以搜索的文档集合。",
-      "jobs": "智能体为你执行的定时任务和一次性任务。",
       "fineTune": "用你自己的数据训练模型。",
       "quantize": "压缩模型，使其能在更小的硬件上运行。",
       "import": "从文件、URL 或 Hugging Face 仓库添加模型。",
@@ -110,7 +112,8 @@
       "addons": "安装附加组件并打开它们提供的应用。",
       "triggers": "按计划或在文件到达时自动开始对话。"
     },
-    "operateSupporting": "此服务器上运行的内容、使用情况和配置。"
+    "operateSupporting": "此服务器上运行的内容、使用情况和配置。",
+    "updates": "更新"
   },
   "pinnedPages": "已固定的页面",
   "new": "新",
@@ -119,5 +122,64 @@
   "untitledChat": "未命名对话",
   "chatRunning": "进行中",
   "automatedWaiting": "等待你处理的自动聊天：{{count}}",
-  "automatedRunning": "运行中的自动聊天：{{count}}"
+  "automatedRunning": "运行中的自动聊天：{{count}}",
+  "inboxUnread_one": "通知，{{count}} 条未读",
+  "inboxUnread_other": "通知，{{count}} 条未读",
+  "inboxWaiting_one": "{{count}} 项更改等待你确认",
+  "inboxWaiting_other": "{{count}} 项更改等待你确认",
+  "inboxArrived": "新通知：{{title}}",
+  "inboxArrivedMany_one": "{{count}} 条新通知",
+  "inboxArrivedMany_other": "{{count}} 条新通知",
+  "updatesBadge_one": "{{count}} 项更新需要你处理",
+  "updatesBadge_other": "{{count}} 项更新需要你处理",
+  "inboxOps_one": "{{count}} 个操作进行中",
+  "inboxOps_other": "{{count}} 个操作进行中",
+  "inboxOpsFailed_one": "{{count}} 个操作失败",
+  "inboxOpsFailed_other": "{{count}} 个操作失败",
+  "inboxOpsFailedAnnounce": "有操作失败。请在通知的“活动”标签页中查看。",
+  "activityEntry": "活动",
+  "navLinkExternal": "确认后在新标签页中打开 {{site}}",
+  "navLinkAsk": "打开此链接？",
+  "startPage": "起始页",
+  "admin": {
+    "nav": {
+      "overview": "概览",
+      "apiReference": "API 参考",
+      "back": "返回 {{name}}",
+      "search": "搜索",
+      "label": "管理",
+      "crumbs": "面包屑导航"
+    },
+    "groups": {
+      "machine": "本机",
+      "cluster": "集群",
+      "runtime": "模型与运行时",
+      "access": "访问"
+    },
+    "palette": {
+      "label": "搜索管理页面",
+      "input": "搜索页面、用户、工作节点和设置",
+      "placeholder": "页面、用户、工作节点、设置",
+      "results": "结果",
+      "none": "没有与“{{query}}”匹配的内容。",
+      "move": "移动",
+      "open": "打开",
+      "kinds": {
+        "page": "页面",
+        "setting": "设置",
+        "worker": "工作节点",
+        "person": "用户"
+      }
+    },
+    "filters": {
+      "label": "筛选",
+      "active": "已设置 {{count}} 项",
+      "sort": "排序"
+    }
+  },
+  "groups": {
+    "workspace": "工作区",
+    "build": "构建",
+    "recent": "最近"
+  }
 }

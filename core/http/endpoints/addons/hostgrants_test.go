@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/labstack/echo/v4"
+	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/http/auth"
 	managerpkg "github.com/mudler/LocalAI/core/services/addons"
 	"github.com/mudler/LocalAI/core/services/addons/gateway"
@@ -36,6 +37,12 @@ func (m *hgManager) PreviewHostAccess(context.Context, string, string, string) (
 func (m *hgManager) SubmitWithApproval(_ context.Context, _ contract.Actor, cmd managerpkg.LifecycleCommand, ap gateway.HostApproval) (managerpkg.OperationStatus, error) {
 	m.submitted = append(m.submitted, ap)
 	return managerpkg.OperationStatus{OperationID: cmd.OperationID, AddonID: cmd.AddonID, Phase: "completed"}, nil
+}
+
+func (m *hgManager) PreviewMove(ctx context.Context, sourceID, addonID, version string) (gateway.ReleaseAccess, error) {
+	r, err := m.PreviewHostAccess(ctx, sourceID, addonID, version)
+	r.Move = &managerpkg.MovePreview{PreviousReceipt: "previous-1"}
+	return r, err
 }
 
 // registerHostGrants registers the routes as routes/addons.go does, over a
@@ -239,6 +246,28 @@ var _ = Describe("host access routes", func() {
 		Expect(errType(out)).To(Equal("approval_stale"))
 	})
 
+	It("takes a move only from the person's tab, confirmed for both packages", func() {
+		code, prev := asHuman(req{"POST", "/api/addons/host-grants/preview", `{"sourceId":"team","addonId":"newone","version":"1.0.0","move":true}`, ""})
+		Expect(code).To(Equal(200))
+		Expect(prev["move"]).To(HaveKeyWithValue("previousReceipt", "previous-1"))
+		body := `{"operationId":"m1","action":"upgrade","sourceId":"team","addonId":"newone","version":"1.0.0","approve":{"digest":"sha256:aa","ops":["workspace.materialize"],"revision":0,"nonce":"` + prev["nonce"].(string) + `"},"move":{"previousReceipt":"previous-1","confirm":true}}`
+		q := req{"POST", "/api/addons/host-grants/install", body, "newone@sha256:aa@previous-1"}
+		// A key, a bearer token and a tool call name no browser tab.
+		code, out := do(q, func(r *http.Request) { browser(r, q.op); r.Header.Set("Authorization", "Bearer k") })
+		Expect(code).To(Equal(403))
+		Expect(errType(out)).To(Equal("not_human_surface"))
+		code, _ = do(q, func(r *http.Request) { r.Header.Set(ConfirmHeader, q.op) })
+		Expect(code).To(Equal(403))
+		// The confirmation of a plain install does not cover a move.
+		code, out = asHuman(req{q.method, q.path, q.body, "newone@sha256:aa"})
+		Expect(code).To(Equal(403))
+		Expect(errType(out)).To(Equal("not_human_surface"))
+		Expect(mgr.submitted).To(BeEmpty())
+		code, _ = asHuman(q)
+		Expect(code).To(Equal(200))
+		Expect(mgr.submitted).To(HaveLen(1))
+	})
+
 	It("needs the typed text for the blanket, and a human surface for a deny, but not for its dry run", func() {
 		q := req{"PUT", "/api/addons/host-grants/blanket", `{"operationId":"b1","revision":0,"mode":"any","confirm":"yes"}`, "blanket"}
 		code, out := asHuman(q)
@@ -258,3 +287,60 @@ func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+var _ = Describe("humanSurface with the launcher's token cookie", func() {
+	const key = "launcher-generated-key"
+	// serve runs one request through the auth middleware with the key
+	// configured as a legacy key and reports what humanSurface says.
+	serve := func(mode string, mutate func(*http.Request)) bool {
+		e := echo.New()
+		e.Use(auth.Middleware(nil, &config.ApplicationConfig{ApiKeys: []string{key}}))
+		var ok bool
+		e.POST("/x", func(c echo.Context) error {
+			ok = humanSurface(c, settings{mode: mode}, contract.Actor{CredentialID: auth.AddonLocalOwnerID}, "op1")
+			return c.NoContent(200)
+		})
+		r := httptest.NewRequest("POST", "/x", nil)
+		r.Host = "192.0.2.10:8080"
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set("Sec-Fetch-Dest", "empty")
+		r.Header.Set("Sec-Fetch-Mode", "cors")
+		r.Header.Set(ConfirmHeader, "op1")
+		mutate(r)
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, r)
+		Expect(w.Code).To(Equal(200))
+		return ok
+	}
+	cookie := func(v string) func(*http.Request) {
+		return func(r *http.Request) { r.AddCookie(&http.Cookie{Name: "token", Value: v}) }
+	}
+
+	It("accepts the key in the cookie on a same-origin fetch in local-owner mode", func() {
+		Expect(serve(auth.AddonModeLocalOwner, cookie(key))).To(BeTrue())
+	})
+	It("refuses the same key in an Authorization header", func() {
+		Expect(serve(auth.AddonModeLocalOwner, func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+key) })).To(BeFalse())
+	})
+	It("refuses the cookie together with an Authorization header", func() {
+		Expect(serve(auth.AddonModeLocalOwner, func(r *http.Request) { cookie(key)(r); r.Header.Set("Authorization", "Bearer "+key) })).To(BeFalse())
+	})
+	It("refuses the cookie on a cross-site request", func() {
+		Expect(serve(auth.AddonModeLocalOwner, func(r *http.Request) { cookie(key)(r); r.Header.Set("Sec-Fetch-Site", "cross-site") })).To(BeFalse())
+	})
+	It("refuses the cookie without the confirm header", func() {
+		Expect(serve(auth.AddonModeLocalOwner, func(r *http.Request) { cookie(key)(r); r.Header.Del(ConfirmHeader) })).To(BeFalse())
+	})
+	It("refuses the cookie on a tool call", func() {
+		Expect(serve(auth.AddonModeLocalOwner, func(r *http.Request) { cookie(key)(r); r.Header.Set("X-LocalAI-Tool-Call", "1") })).To(BeFalse())
+	})
+	It("refuses a cookie that is not a configured key", func() {
+		Expect(serve(auth.AddonModeLocalOwner, func(r *http.Request) {
+			cookie("something-else")(r)
+			r.Header.Set("X-Api-Key", key) // keeps the request authenticated
+		})).To(BeFalse())
+	})
+	It("refuses the cookie in named-user mode", func() {
+		Expect(serve(auth.AddonModeNamedUser, cookie(key))).To(BeFalse())
+	})
+})

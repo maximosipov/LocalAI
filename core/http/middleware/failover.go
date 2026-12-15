@@ -3,6 +3,7 @@ package middleware
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/services/failover"
+	"github.com/mudler/LocalAI/pkg/distributedhdr"
 )
 
 const (
@@ -44,6 +46,10 @@ func (re *RequestExtractor) resolveFailover(c echo.Context, requested string, ch
 		if err != nil {
 			return nil, err
 		}
+		// The request holds a place in the target's in-flight count, which
+		// least busy reads, until the server is done with it: streaming
+		// included, and whichever target the retries end on.
+		context.AfterFunc(c.Request().Context(), att.Release)
 		st = &failoverState{attempt: att}
 		c.Set(ContextKeyFailoverAttempt, st)
 	}
@@ -127,7 +133,15 @@ func (re *RequestExtractor) failoverRetry(h echo.HandlerFunc) echo.HandlerFunc {
 		}
 		tracing := re.applicationConfig != nil && re.applicationConfig.EnableTracing
 		for {
-			w := &failoverWriter{ResponseWriter: orig, active: active}
+			dst := orig
+			if distributedhdr.Holder(req.Context()) != nil {
+				// The outer header writer owns the request slot. Leave it empty:
+				// only the attempt whose bytes reach dst may disclose its worker.
+				holder := distributedhdr.NewHolder()
+				c.SetRequest(req.WithContext(distributedhdr.WithHolder(req.Context(), holder)))
+				dst = &nodeHeaderWriter{ResponseWriter: orig, resolve: func() string { return distributedhdr.Load(holder) }}
+			}
+			w := &failoverWriter{ResponseWriter: dst, active: active}
 			resp.Writer = w
 			c.Set(ContextKeyAdmissionRejected, nil)
 			err := h(c)

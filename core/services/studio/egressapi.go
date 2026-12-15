@@ -20,9 +20,10 @@ var (
 	ErrEgressPreset = errors.New("studio: the network preset must be off, registries or all")
 	// ErrEgressAboveCeiling means the preset is wider than the administrator
 	// allows.
-	ErrEgressAboveCeiling = errors.New("studio: the network preset is above the limit an administrator set")
-	// ErrEgressNoRule means the chat has no rule for that host and port.
-	ErrEgressNoRule = errors.New("studio: the chat has no network rule for this host and port")
+	ErrEgressAboveCeiling    = errors.New("studio: the network preset is above the limit an administrator set")
+	ErrDestinationNotGranted = errors.New("not a granted destination")
+	ErrEgressRulesFull       = egress.ErrRulesFull
+	ErrEgressNoRule          = errors.New("studio: the chat has no network rule for this host and port")
 )
 
 // The reasons the network settings do not apply to a chat.
@@ -50,9 +51,10 @@ type EgressView struct {
 	Network    *AddonNetwork
 	Registries []egress.Registry
 	// AllowedHosts is the administrator's always-allowed list, canonical.
-	AllowedHosts []string
-	Rules        []EgressRuleView
-	Cards        []egress.Card
+	AllowedHosts        []string
+	AllowedDestinations []string
+	Rules               []EgressRuleView
+	Cards               []egress.Card
 	// CardAbove holds the IDs of the pending cards whose host the ceiling does
 	// not admit: no answer can make them work.
 	CardAbove map[string]bool
@@ -80,7 +82,7 @@ func (s *Service) Egress(ctx context.Context, user, conv string) (EgressView, er
 	ctx, closeScope := s.executionScope(ctx, principal(user), conv)
 	defer closeScope()
 	p := principal(user)
-	rec, err := s.d.Store.GetChat(ctx, p, conv)
+	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil {
 		return EgressView{}, err
 	}
@@ -117,6 +119,13 @@ func (s *Service) Egress(ctx context.Context, user, conv string) (EgressView, er
 		v.Preset = egress.PresetOff
 	}
 	cmds, err := s.CommandRunner(ctx, p, conv)
+	s.fillEgressApplies(ctx, p, cmds, err, &v, set)
+	return v, nil
+}
+
+// fillEgressApplies sets whether the network settings apply to the commands
+// of a chat, and which add-on draws the network row, from the commands state.
+func (s *Service) fillEgressApplies(ctx context.Context, p string, cmds Commands, err error, v *EgressView, set egress.Settings) {
 	switch {
 	case err != nil:
 		v.AppliesReason = EgressAppliesNone
@@ -133,12 +142,82 @@ func (s *Service) Egress(ctx context.Context, user, conv string) (EgressView, er
 		if c, ok := s.d.AddonTools.(AddonControls); ok && slices.Contains(c.Controls(ctx, p, cmds.Provider), contract.ControlNetworkPolicy) {
 			v.Addon = cmds.Provider
 			n := s.networkOf(ctx, p, cmds)
+			if n.ExactDestinations {
+				for _, dest := range set.AllowedDestinations[cmds.Provider] {
+					v.AllowedDestinations = append(v.AllowedDestinations, dest.String())
+				}
+			}
 			v.Network = &n
 		}
 	default:
 		v.AppliesReason = EgressAppliesNone
 	}
+}
+
+// DraftEgress returns the network a chat that does not exist yet would start
+// with: the instance default under the administrator's ceiling, and whether
+// the settings would apply to its commands. It is what Egress returns for the
+// new chat, without rules or cards, so the composer can offer the presets
+// before the first message. The model and the agent decide which add-on would
+// run the commands, as in DraftAddons.
+func (s *Service) DraftEgress(ctx context.Context, user, model, agentID string) (EgressView, error) {
+	p := principal(user)
+	rec, err := s.draftRecord(ctx, user, model, agentID)
+	if err != nil {
+		return EgressView{}, err
+	}
+	set, err := s.egressSettings(ctx)
+	if err != nil {
+		return EgressView{}, err
+	}
+	// The same start as Create: the instance default, or the network of the
+	// saved agent under the ceiling (the default for an agent of another person).
+	preset := set.DefaultPreset()
+	if agentID != "" {
+		if n := s.agentNetwork(ctx, rec); n != egress.PresetOff {
+			shared := false
+			if ag, aerr := s.chatAgent(ctx, p, agentID); aerr == nil {
+				shared = ag.Principal != p
+			}
+			preset = egress.Min(n, startLimit(set, shared))
+		}
+	}
+	v := EgressView{
+		Preset: preset, Ceiling: egress.Min(set.Ceiling, egress.PresetAll), Effective: egress.Min(preset, set.Ceiling),
+		Registries: registriesView(set), AllowedHosts: set.AllowedHostList(), Rules: []EgressRuleView{}, Cards: []egress.Card{},
+	}
+	ctx, closeScope := s.executionScope(ctx, p, rec.ID)
+	defer closeScope()
+	cmds, cerr := s.commandsFor(ctx, p, rec)
+	s.fillEgressApplies(ctx, p, cmds, cerr, &v, set)
 	return v, nil
+}
+
+// DenyDestination adds only a deny rule. Membership is checked against the owner policy,
+// never against a list supplied by the UI. Removing this rule restores normal policy.
+func (s *Service) DenyDestination(ctx context.Context, user, conv, host string, port int, provider string) error {
+	p := principal(user)
+	rec, err := s.getChatEffective(ctx, p, conv)
+	if err != nil {
+		return err
+	}
+	if rec.Kind == session.KindSubAgent {
+		return ErrSubAgentReadOnly
+	}
+	set, err := s.egressSettings(ctx)
+	if err != nil {
+		return err
+	}
+	if !contract.ValidAddonID(provider) || !slices.Contains(set.AllowedDestinations[provider], egress.AllowedHost{Host: host, Port: port}) {
+		return ErrDestinationNotGranted
+	}
+	err = s.d.Store.UpdateEgress(ctx, p, conv, func(st *egress.ChatState) error {
+		return st.PutRule(egress.Rule{Host: host, Port: port, DestinationDeny: true, Provider: provider, By: p, At: s.now().UTC()})
+	})
+	if err == nil {
+		s.publishEgress(p, conv, "")
+	}
+	return err
 }
 
 // SetEgressPreset sets the preset of a chat. A preset above the ceiling is
@@ -148,7 +227,7 @@ func (s *Service) SetEgressPreset(ctx context.Context, user, conv string, preset
 	if !preset.Valid() {
 		return ErrEgressPreset
 	}
-	rec, err := s.d.Store.GetChat(ctx, p, conv)
+	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil {
 		return err
 	}
@@ -164,6 +243,7 @@ func (s *Service) SetEgressPreset(ctx context.Context, user, conv string, preset
 	}
 	if err := s.d.Store.UpdateEgress(ctx, p, conv, func(st *egress.ChatState) error {
 		st.Preset = preset
+		st.ExplicitOff = preset == egress.PresetOff
 		return nil
 	}); err != nil {
 		return err
@@ -173,11 +253,11 @@ func (s *Service) SetEgressPreset(ctx context.Context, user, conv string, preset
 }
 
 // DeleteEgressRule removes the allow or deny rule of a host and port.
-func (s *Service) DeleteEgressRule(ctx context.Context, user, conv, host string, port int) error {
+func (s *Service) DeleteEgressRule(ctx context.Context, user, conv, host string, port int, provider string) error {
 	p := principal(user)
 	host = canonicalHost(host)
 	err := s.d.Store.UpdateEgress(ctx, p, conv, func(st *egress.ChatState) error {
-		if !st.DeleteRule(host, port) {
+		if !st.DeleteRule(host, port, provider) {
 			return ErrEgressNoRule
 		}
 		return nil
@@ -199,12 +279,22 @@ func (s *Service) publishEgress(p, conv, card string) {
 	s.bus.Publish(key(p, conv), ev)
 }
 
+// Do not look up a manifest on the ordinary egress path. A declaration is only
+// relevant when the owner has separately granted this provider an endpoint.
+func (s *Service) supportsDestinations(ctx context.Context, user, provider string, set egress.Settings) bool {
+	if provider == "" || len(set.AllowedDestinations[provider]) == 0 {
+		return false
+	}
+	return s.networkOf(ctx, user, Commands{Provider: provider}).ExactDestinations
+}
+
 // networkOf is the network of the add-on that runs the commands in cmds: what
 // the add-on declares, else the title of its commands tool.
 func (s *Service) networkOf(ctx context.Context, user string, cmds Commands) AddonNetwork {
 	n := AddonNetwork{Title: cmds.Title}
 	if b, ok := s.d.AddonTools.(AddonNetworks); ok {
 		if d, ok := b.Network(ctx, user, cmds.Provider); ok {
+			n.ExactDestinations = d.ExactDestinations
 			n.Presets = d.Presets
 			if d.Title != "" {
 				n.Title = d.Title

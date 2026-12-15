@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/mudler/LocalAI/core/services/workerctl"
+	"github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/xlog"
 )
 
@@ -40,7 +41,7 @@ func (s *backendSupervisor) runningModels() []workerctl.RunningModelInfo {
 
 	running := make([]workerctl.RunningModelInfo, 0, len(s.processes))
 	for key, bp := range s.processes {
-		if bp == nil || bp.stopping || bp.proc == nil || !bp.proc.IsAlive() {
+		if bp == nil || bp.stopping || bp.proc == nil || !model.ProcessAlive(bp.proc) {
 			continue
 		}
 		modelID, replicaIndex, ok := parseProcessKey(key)
@@ -57,6 +58,25 @@ func (s *backendSupervisor) runningModels() []workerctl.RunningModelInfo {
 		})
 	}
 	return running
+}
+
+// holdsModel reports that the worker has a backend process or a load for a
+// model, in any state. Its files must stay: the process may be loading them,
+// hold them, or serve a request from them.
+func (s *backendSupervisor) holdsModel(model string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key := range s.processes {
+		if id, _, ok := parseProcessKey(key); key == model || (ok && id == model) {
+			return true
+		}
+	}
+	for _, op := range s.operations {
+		if id, _, ok := parseProcessKey(op.processKey); op.processKey == model || (ok && id == model) {
+			return true
+		}
+	}
+	return false
 }
 
 // modelsRunning answers a models.running request with this worker's live

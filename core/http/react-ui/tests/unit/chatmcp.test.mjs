@@ -141,6 +141,12 @@ test('chat MCP: a test result becomes a state, and a 401 asks for sign-in', () =
   assert.deepEqual(checkRecord(c, { ok: true, tools: ['b'] }).tools, [{ name: 'b', description: '' }])
   assert.equal(connectorState(c, checkRecord(c, { ok: false, error: 'the server answered 503' })), 'error')
   assert.equal(connectorState(c, checkRecord(c, { ok: false, error: 'the server answered 401 Unauthorized' })), 'auth')
+  // The output of a command that failed stays apart from the error, and a good test has none.
+  const failed = checkRecord(c, { ok: false, error: 'startup failed: EOF', output: 'fatal: no key' })
+  assert.equal(failed.error, 'startup failed: EOF')
+  assert.equal(failed.output, 'fatal: no key')
+  assert.equal(checkRecord(c, { ok: false, error: 'x' }).output, '')
+  assert.equal(ok.output, '')
   assert.equal(isAuthError('invalid_token'), true)
   assert.equal(isAuthError('connection refused'), false)
   assert.equal(sentence('the server answered 503'), 'The server answered 503.')
@@ -189,6 +195,16 @@ test('chat MCP: the edit form starts with empty secrets, and only a real change 
   assert.equal(formFingerprint({ ...f, headers: [{ name: '', value: '' }] }), start, 'an empty row is no change')
   assert.notEqual(formFingerprint({ ...f, name: 'Other' }), start)
   assert.notEqual(formFingerprint({ ...f, token: 'x' }), start)
+})
+
+test('chat MCP: the agents-only mark is sent on every write, read back by the edit form and counts as a change', () => {
+  assert.equal(mcpPayload({ ...emptyMCP(), name: 'Docs', url: 'https://x.example' }).agents_only, false, 'a new connector is offered to every chat')
+  assert.equal(mcpPayload({ ...emptyMCP(), name: 'Docs', url: 'https://x.example', agents_only: true }).agents_only, true)
+  assert.equal(mcpPayload({ ...emptyMCP(), transport: 'stdio', name: 'Files', command: 'npx', agents_only: true }).agents_only, true)
+  // A replace without the mark would clear it, so the edit form must carry the stored value.
+  const f = formOf({ id: 'c1', name: 'Docs', transport: 'http', url: 'https://x.example', agents_only: true })
+  assert.equal(mcpPayload(f).agents_only, true)
+  assert.notEqual(formFingerprint({ ...f, agents_only: false }), formFingerprint(f))
 })
 
 test('tools counts: an add-on that waits for a connection is not counted as on', () => {

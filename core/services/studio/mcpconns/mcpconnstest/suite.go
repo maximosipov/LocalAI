@@ -69,6 +69,22 @@ func Run(newStore NewStore) {
 		Expect(got.Command).To(BeEmpty())
 		Expect(got.Args).To(BeEmpty())
 	})
+	It("round-trips the agents-only mark", func() {
+		s := newStore()
+		a := conn("c1", "u1", "Finance")
+		a.AgentsOnly = true
+		Expect(s.Put(ctx, a)).To(Succeed())
+		got, err := s.Get(ctx, "c1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.AgentsOnly).To(BeTrue(), "Get lost the agents-only mark")
+		l, _ := s.List(ctx, "u1")
+		Expect(l).To(HaveLen(1))
+		Expect(l[0].AgentsOnly).To(BeTrue(), "List lost the agents-only mark")
+		a.AgentsOnly = false
+		Expect(s.Put(ctx, a)).To(Succeed())
+		got, _ = s.Get(ctx, "c1")
+		Expect(got.AgentsOnly).To(BeFalse(), "the mark could not be cleared")
+	})
 	It("keeps a name unique per owner", func() {
 		s := newStore()
 		_ = s.Put(ctx, conn("a", "u1", "Same"))
@@ -88,6 +104,32 @@ func Run(newStore NewStore) {
 		again, _ := s.Get(ctx, "c1")
 		Expect(again.Secrets[0]).To(Equal(byte('s')), "a caller changed the stored connector")
 		Expect(again.Args[0]).To(Equal("a"), "a caller changed the stored connector")
+	})
+	It("keeps the plugin that owns a connector and lists the connectors of an install", func() {
+		s := newStore()
+		a := conn("p1", "u1", "fmt:docs")
+		a.PluginInstallID, a.PluginServer, a.PluginDigest, a.PluginRevision = "in-1", "docs", "sha256:abc", "r1"
+		Expect(s.Put(ctx, a)).To(Succeed())
+		b := conn("p2", "u2", "fmt:docs")
+		b.PluginInstallID, b.PluginServer = "in-1", "docs"
+		Expect(s.Put(ctx, b)).To(Succeed())
+		Expect(s.Put(ctx, conn("own", "u1", "Mine"))).To(Succeed())
+		got, err := s.Get(ctx, "p1")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.PluginInstallID).To(Equal("in-1"))
+		Expect(got.PluginServer).To(Equal("docs"))
+		Expect(got.PluginRevision).To(Equal("r1"))
+		Expect(got.PluginDigest).To(Equal("sha256:abc"))
+		list, err := s.ListPlugin(ctx, "in-1")
+		Expect(err).NotTo(HaveOccurred())
+		var ids []string
+		for _, c := range list {
+			ids = append(ids, c.ID)
+		}
+		Expect(ids).To(ConsistOf("p1", "p2"))
+		none, err := s.ListPlugin(ctx, "in-2")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(none).To(BeEmpty())
 	})
 	It("deletes a connector", func() {
 		s := newStore()

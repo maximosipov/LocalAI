@@ -6,16 +6,18 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/mudler/LocalAI/core/services/messaging"
 	"github.com/mudler/LocalAI/core/services/nodes"
 	"github.com/mudler/LocalAI/core/services/studio/session"
 	"github.com/mudler/LocalAI/core/services/workerctl"
 )
 
 // ChatWorkers hands the start of an unattended run to a chat worker, a process
-// that runs turns and serves no one at the keyboard. A start that no worker can
-// take returns an error that wraps nodes.ErrNoRoute. Any other error leaves it
-// unknown whether the turn started. A worker's refusal comes back in the
-// reply's Error with a nil error.
+// that runs turns and serves no one at the keyboard. A start that no worker
+// listens for returns an error that wraps nodes.ErrNoRoute, and a start that
+// reached no worker returns one that wraps messaging.ErrNotDelivered (see
+// notStarted). Any other error leaves it unknown whether the turn started. A
+// worker's refusal comes back in the reply's Error with a nil error.
 type ChatWorkers interface {
 	StartChat(ctx context.Context, req workerctl.ChatStartRequest) (*workerctl.ChatStartReply, error)
 }
@@ -37,26 +39,41 @@ var ErrWorkerFull = errors.New("studio: the chat worker runs as many turns as it
 // here. A message with files is sent here too: the files are saved before the
 // turn starts, and they would have to cross the bus.
 func (s *Service) SendBackground(ctx context.Context, user, conv, text string, up []session.Upload) (SendResult, error) {
-	if s.d.Workers == nil || len(up) > 0 {
+	// An incognito chat lives in the memory of this process: no worker has it.
+	if s.d.Workers == nil || len(up) > 0 || s.incognito.Level(conv).Incognito() {
 		return s.SendWithFiles(ctx, user, conv, text, up)
 	}
 	req := workerctl.ChatStartRequest{Principal: principal(user), ChatID: conv, Text: text}
 	if g, ok := turnGrantFrom(ctx); ok {
 		req.Grant = g.wire()
 	}
+	if w, ok := turnWhoFrom(ctx); ok {
+		req.Sender = senderWire(w.Sender)
+	}
+	req.NoWait = noWait(ctx)
 	reply, err := s.d.Workers.StartChat(ctx, req)
 	switch {
-	case errors.Is(err, nodes.ErrNoRoute):
+	case notStarted(err):
 		s.log.Info("studio: no chat worker took the start, running it here", "chat", conv)
 		return s.SendWithFiles(ctx, user, conv, text, nil)
 	case err != nil:
 		// The worker may have started the turn: running it here as well could
 		// deliver the message twice.
 		return SendResult{}, fmt.Errorf("studio: start the turn on a chat worker: %w", err)
+	case reply.Busy:
+		return SendResult{}, &AgentBusyError{Text: reply.Error}
 	case reply.Error != "":
 		return SendResult{}, fmt.Errorf("%w: %s", ErrWorkerRefused, reply.Error)
 	}
-	return SendResult{Started: reply.Started, PendingID: reply.PendingID}, nil
+	return SendResult{Started: reply.Started, PendingID: reply.PendingID, Waiting: reply.Waiting}, nil
+}
+
+// notStarted reports whether a start failed in a way that proves no worker
+// started the turn, so that this process may run it: no worker listens, or the
+// start reached none (no worker could be reached, or the carrier carries no
+// starts).
+func notStarted(err error) bool {
+	return errors.Is(err, nodes.ErrNoRoute) || errors.Is(err, messaging.ErrNotDelivered)
 }
 
 // ServeStart runs a start that a frontend sent to this chat worker. The turn
@@ -70,21 +87,36 @@ func (s *Service) ServeStart(ctx context.Context, req workerctl.ChatStartRequest
 		s.admit.Lock()
 		defer s.admit.Unlock()
 		if err := s.checkWorkerRoom(ctx, req.Principal, req.ChatID); err != nil {
-			return workerctl.ChatStartReply{Error: err.Error()}
+			return workerctl.ChatStartReply{Error: err.Error(), Full: errors.Is(err, ErrWorkerFull)}
 		}
 	}
 	if req.Grant != nil {
 		// The frontend already narrowed the grant to the senders of the turn.
 		s.access.set(req.ChatID, grantOf(req.Grant))
 	}
-	res, err := s.SendWithFiles(ctx, req.Principal, req.ChatID, req.Text, nil)
+	if req.Sender != nil {
+		ctx = withTurnWho(ctx, turnWho{Sender: senderOf(req.Sender)})
+	}
+	if req.NoWait {
+		ctx = withNoWait(ctx)
+	}
+	var res SendResult
+	var err error
+	if req.Resume {
+		res, err = s.ResumeInterrupted(ctx, req.Principal, req.ChatID)
+	} else {
+		res, err = s.SendWithFiles(ctx, req.Principal, req.ChatID, req.Text, nil)
+	}
+	if busy := (*AgentBusyError)(nil); errors.As(err, &busy) {
+		return workerctl.ChatStartReply{Error: busy.Text, Busy: true}
+	}
 	if err != nil {
 		return workerctl.ChatStartReply{Error: err.Error()}
 	}
 	if res.Started {
 		s.limitWorkerRun(ctx, req.Principal, req.ChatID)
 	}
-	return workerctl.ChatStartReply{Started: res.Started, PendingID: res.PendingID}
+	return workerctl.ChatStartReply{Started: res.Started, PendingID: res.PendingID, Waiting: res.Waiting}
 }
 
 // checkWorkerRoom returns ErrWorkerFull when this chat worker runs
@@ -119,7 +151,7 @@ func (s *Service) limitWorkerRun(ctx context.Context, p, conv string) {
 	if s.d.RunLimit == nil {
 		return
 	}
-	rec, err := s.d.Store.GetChat(ctx, p, conv)
+	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil {
 		return
 	}

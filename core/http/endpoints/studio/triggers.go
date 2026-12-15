@@ -2,7 +2,10 @@ package studio
 
 import (
 	"context"
+	"fmt"
+	"github.com/mudler/LocalAI/core/services/addons/gateway"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -10,6 +13,7 @@ import (
 	"github.com/mudler/LocalAI/core/schema"
 	studiosvc "github.com/mudler/LocalAI/core/services/studio"
 	"github.com/mudler/LocalAI/core/services/studio/triggers"
+	"github.com/mudler/LocalAI/core/services/studio/workflows/fields"
 )
 
 func (h *Handlers) triggerHost(c echo.Context) (*studiosvc.Triggers, bool) {
@@ -33,19 +37,47 @@ func runOut(host *studiosvc.Triggers, user string, r triggers.Run) schema.ChatsT
 		Due: r.Due.UTC(), Started: utcPtr(r.Started), Ended: utcPtr(r.Ended), Tokens: r.Tokens}
 }
 
+// runOutWaiting is runOut with the place of a run that waits for a free run of
+// the trigger's agent.
+func runOutWaiting(ctx context.Context, host *studiosvc.Triggers, user string, r triggers.Run) schema.ChatsTriggerRun {
+	out := runOut(host, user, r)
+	if r.Status == triggers.StatusRunning && r.ChatID != "" {
+		out.Waiting = waitOut(host.RunWait(ctx, user, r.ChatID))
+	}
+	return out
+}
+
 // costRuns is how many recent runs the average cost of a trigger reads.
 const costRuns = 10
 
 func triggerOut(ctx context.Context, host *studiosvc.Triggers, t triggers.Trigger, withLast bool) schema.ChatsTrigger {
 	out := schema.ChatsTrigger{ID: t.ID, Name: t.Name, Prompt: t.Prompt, Kind: string(t.Kind), Schedule: t.Schedule, TimeZone: t.TZ,
-		Folder: host.RelFolder(t), QuietSeconds: int(t.Quiet / time.Second), DailyCap: t.CapOrDefault(), Enabled: t.Enabled,
+		Folder: host.RelFolder(t), QuietSeconds: int(t.Quiet / time.Second), DailyCap: host.DailyCapOf(t), RunLimit: runLimitOut(t.RunLimit), EffectiveRunLimit: host.RunLimitText(t), Enabled: t.Enabled,
 		AgentID: t.AgentID, Model: t.Model, SourceChatID: t.SourceChatID, Summary: host.Summary(t),
 		Plan: schema.ChatsTriggerPlan{Reads: t.Reads, Writes: t.Writes, Widget: t.Widget},
 		Cost: schema.ChatsTriggerCost{EstimatedTokens: t.EstTokens, MaxRunsPerDay: host.MaxRunsPerDay(t), Remote: host.RemoteModel(t.Model)},
 		Acts: t.Acts}
 	av := host.ActsView(ctx, t)
 	out.ActsHeld, out.ReadOnly, out.ReadOnlyWhy = av.Held, av.ReadOnly, av.Why
-	if t.Kind == triggers.KindFile {
+	if t.Route.Auto {
+		out.Binding = t.Route.Binding
+	}
+	d := host.DeliveryOf(ctx, t)
+	out.Delivery = schema.ChatsTriggerDelivery{Target: d.Target, ChannelLabel: d.ChannelLabel, ConnectionName: d.ConnectionName, InThread: d.InThread, Mode: d.Mode,
+		ChannelRef: d.ChannelRef, ChatRef: d.ChatRef, ConnectionID: d.ConnectionID, ConnectionKind: d.ConnectionKind,
+		ConnectionKindTitle: d.ConnectionKindTitle, ConnectionAddon: d.ConnectionAddon, State: d.State}
+	if t.Kind == triggers.KindEvent {
+		out.Source, out.EventType, out.Matches = t.Source, t.EventType, t.Matches
+		if !t.Proposed {
+			out.HookPath = hookPath(t.ID)
+		}
+	}
+	out.Watch = watchRuleOut(t.Watch)
+	out.Conditions, out.Setup = t.Conditions, t.Setup
+	for _, f := range t.Fields {
+		out.Fields = append(out.Fields, schema.ChatsDataField{Path: f.Path, Type: string(f.Type), Required: f.Required})
+	}
+	if t.Kind == triggers.KindFile || t.Kind == triggers.KindEvent {
 		out.MinGapSeconds = int(t.GapOrDefault() / time.Second)
 	}
 	if next, ok := host.NextRun(t); ok {
@@ -73,10 +105,26 @@ func triggerOut(ctx context.Context, host *studiosvc.Triggers, t triggers.Trigge
 	return out
 }
 
-func triggerIn(req schema.ChatsTriggerWrite) studiosvc.TriggerInput {
+// hookPath is the path of the public hook of an event trigger, as the router
+// registers it. The page adds the address of the server.
+func hookPath(id string) string { return "/api/chats/triggers/" + id + "/hook" }
+
+func triggerIn(req schema.ChatsTriggerWrite) (studiosvc.TriggerInput, error) {
+	runLimit, err := studiosvc.ParseRunLimit(req.RunLimit)
+	if err != nil {
+		return studiosvc.TriggerInput{}, fmt.Errorf("%w: %v", studiosvc.ErrBadTrigger, err)
+	}
 	in := studiosvc.TriggerInput{Name: req.Name, Prompt: req.Prompt, Kind: triggers.Kind(req.Kind), Schedule: req.Schedule, TZ: req.TimeZone,
-		Folder: req.Folder, Quiet: time.Duration(req.QuietSeconds) * time.Second, DailyCap: req.DailyCap,
-		AgentID: req.AgentID, Model: req.Model, SourceChatID: req.SourceChatID, Enabled: req.Enabled}
+		Folder: req.Folder, Quiet: time.Duration(req.QuietSeconds) * time.Second, DailyCap: req.DailyCap, RunLimit: runLimit,
+		AgentID: req.AgentID, Model: req.Model, SourceChatID: req.SourceChatID, Enabled: req.Enabled,
+		Source: req.Source, EventType: req.EventType, Matches: req.Matches, Watch: watchRuleIn(req.Watch),
+		Conditions: req.Conditions, Setup: req.Setup, Secret: req.Secret}
+	if req.Fields != nil {
+		in.Fields = make([]triggers.DataField, len(req.Fields))
+		for i, f := range req.Fields {
+			in.Fields[i] = triggers.DataField{Field: fields.Field{Path: f.Path, Type: fields.Type(f.Type)}, Required: f.Required}
+		}
+	}
 	in.MinGap, in.EstTokens = time.Duration(req.MinGapSeconds)*time.Second, req.EstimatedTokens
 	if req.Acts != nil {
 		in.Acts = req.Acts
@@ -84,11 +132,22 @@ func triggerIn(req schema.ChatsTriggerWrite) studiosvc.TriggerInput {
 	if req.Plan != nil {
 		in.Reads, in.Writes, in.Widget = req.Plan.Reads, req.Plan.Writes, req.Plan.Widget
 	}
-	return in
+	for _, c := range req.Clear {
+		if !slices.Contains([]string{studiosvc.ClearReads, studiosvc.ClearWrites, studiosvc.ClearWidget, studiosvc.ClearMinGap}, c) {
+			return in, fmt.Errorf("%w: clear takes reads, writes, widget and min_gap_seconds, not %q", studiosvc.ErrBadTrigger, c)
+		}
+	}
+	in.Clear = req.Clear
+	if d := req.Delivery; d != nil {
+		in.Delivery = &studiosvc.DeliveryPatch{Target: d.Target, Mode: d.Mode, Channel: d.Channel, Connection: d.Connection}
+	}
+	return in, nil
 }
 
 var triggerRules = []errRule{
+	fixed(http.StatusServiceUnavailable, typeServerError, "the add-ons cannot be checked now; try again later", gateway.ErrUnavailable),
 	fixed(http.StatusNotFound, typeNotFound, "trigger not found", triggers.ErrNotFound),
+	fixed(http.StatusConflict, typeConflict, "the reminder changed meanwhile; try again", triggers.ErrConflict),
 	verbatim(http.StatusBadRequest, typeInvalid, studiosvc.ErrBadTrigger.Error()+": ", studiosvc.ErrBadTrigger),
 	verbatim(http.StatusConflict, typeConflict, "", studiosvc.ErrTooManyTriggers, studiosvc.ErrTooManyProposals),
 	verbatim(http.StatusConflict, typeConflict, "studio: ", studiosvc.ErrTooManyChanges, studiosvc.ErrChangeStale),
@@ -96,6 +155,8 @@ var triggerRules = []errRule{
 	verbatim(http.StatusConflict, typeConflict, "studio: ", studiosvc.ErrProposalAnswered, studiosvc.ErrProposalExpired),
 	verbatim(http.StatusConflict, typeTriggersOff, "", studiosvc.ErrTriggersOff),
 	fixed(http.StatusServiceUnavailable, typeServerError, "the server is shutting down", studiosvc.ErrTriggersClosed),
+	fixed(http.StatusConflict, typeConflict, "this event needs a connection and cannot be described yet", studiosvc.ErrDescribeUnavailable),
+	fixed(http.StatusServiceUnavailable, typeServerError, "the add-on did not answer", studiosvc.ErrAddonUnavailable, gateway.ErrUnavailable),
 }
 
 // failTrigger maps the errors of the trigger service.
@@ -125,10 +186,10 @@ func (h *Handlers) ListTriggers(c echo.Context) error {
 
 // CreateTrigger creates a trigger.
 // @Summary Create a trigger.
-// @Description kind is schedule (schedule: "daily 08:00", "weekdays 09:30", "weekly mon,thu 09:30", "monthly 15 08:00", "once 2026-12-24 18:00" or five cron fields; time_zone: an IANA name) or file (folder: a path inside your files). It runs nothing for the time before it was saved. At most 50 triggers.
+// @Description kind is schedule (schedule: "daily 08:00", "weekdays 09:30", "weekly mon,thu 09:30", "monthly 15 08:00", "once 2026-12-24 18:00" or five cron fields; time_zone: an IANA name), file (folder: a path inside your files) or event (source: the sender name; event_type and matches narrow the events it takes). It runs nothing for the time before it was saved. At most 50 triggers. The response to an event trigger has secret, the key that signs its events: it is shown here and when you rotate it, and never again. hook_path is where the events go. delivery sets where the runs report (the Inbox when left out): a channel of one of your connections, from GET /api/chats/triggers/destinations.
 // @Tags chats
 // @Param request body schema.ChatsTriggerWrite true "the trigger"
-// @Success 201 {object} schema.ChatsTrigger "The trigger"
+// @Success 201 {object} schema.ChatsTriggerCreated "The trigger, with its secret when it is an event trigger"
 // @Failure 400 {object} schema.ErrorResponse "The request is not valid"
 // @Router /api/chats/triggers [post]
 func (h *Handlers) CreateTrigger(c echo.Context) error {
@@ -140,11 +201,79 @@ func (h *Handlers) CreateTrigger(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return fail(c, http.StatusBadRequest, "invalid_request_error", "the body is not valid JSON")
 	}
-	t, err := host.CreateTrigger(c.Request().Context(), userID(c), triggerIn(req))
+	in, err := triggerIn(req)
 	if err != nil {
 		return failTrigger(c, err)
 	}
-	return c.JSON(http.StatusCreated, triggerOut(c.Request().Context(), host, t, false))
+	t, err := host.CreateTrigger(c.Request().Context(), userID(c), in)
+	if err != nil {
+		return failTrigger(c, err)
+	}
+	if t.Secret != "" {
+		c.Response().Header().Set("Cache-Control", "no-store")
+	}
+	out := schema.ChatsTriggerCreated{ChatsTrigger: triggerOut(c.Request().Context(), host, t, false), Secret: t.Secret}
+	return c.JSON(http.StatusCreated, out)
+}
+
+// TriggerDestinations lists where a trigger can report.
+// @Summary List where a trigger can report.
+// @Description Your messaging connections, with the channels you approved for each one that can receive the report of a trigger now. Pass agent_id, the agent the trigger runs as, because the permission to write in channels can depend on it. Pass trigger, the id of the trigger you edit, to mark the channel it reports to now (current); a trigger that a chat of a messaging app proposed lists only its own connection, with from_chat set. Use an id from here in delivery on POST or PUT /api/chats/triggers. No credential or sender is listed.
+// @Tags chats
+// @Param agent_id query string false "the agent the trigger runs as"
+// @Param trigger query string false "the id of the trigger you edit"
+// @Success 200 {object} schema.ChatsTriggerDestinations "Your connections as places for reports"
+// @Failure 404 {object} schema.ErrorResponse "No such trigger"
+// @Router /api/chats/triggers/destinations [get]
+func (h *Handlers) TriggerDestinations(c echo.Context) error {
+	host, ok := h.triggerHost(c)
+	if !ok {
+		return nil
+	}
+	d, err := host.Destinations(c.Request().Context(), userID(c), c.QueryParam("agent_id"), c.QueryParam("trigger"))
+	if err != nil {
+		return failTrigger(c, err)
+	}
+	out := schema.ChatsTriggerDestinations{Connections: make([]schema.ChatsTriggerDestination, 0, len(d.Connections)), FromChat: d.FromChat, ConnectorsOff: d.ConnectorsOff}
+	for _, x := range d.Connections {
+		row := schema.ChatsTriggerDestination{ID: x.ID, Kind: x.Kind, KindTitle: x.KindTitle, Addon: x.Addon, Name: x.Name, Enabled: x.Enabled,
+			CanReceiveReports: x.CanReceiveReports, TalkbackAllowed: x.TalkbackAllowed, Reason: x.Reason,
+			Channels: make([]schema.ChatsTriggerDestinationChannel, 0, len(x.Channels))}
+		for _, ch := range x.Channels {
+			row.Channels = append(row.Channels, schema.ChatsTriggerDestinationChannel{ID: ch.ID, Label: ch.Label, Current: ch.Current})
+		}
+		out.Connections = append(out.Connections, row)
+	}
+	return c.JSON(http.StatusOK, out)
+}
+
+// RotateTriggerSecret makes a new secret for an event trigger.
+// @Summary Make a new secret for an event trigger.
+// @Description Returns the new secret once. The old secret stops working at once, so update the sender before the next event. Send {"secret": "..."} (16 to 255 printable characters) to use a secret from the sender. 400 when the trigger is not an event trigger.
+// @Tags chats
+// @Param id path string true "the trigger's id"
+// @Param request body schema.ChatsTriggerSecretWrite false "a secret from the sender"
+// @Success 200 {object} schema.ChatsTriggerSecret "The new secret"
+// @Failure 400 {object} schema.ErrorResponse "The trigger is not an event trigger"
+// @Failure 404 {object} schema.ErrorResponse "No such trigger"
+// @Router /api/chats/triggers/{id}/secret [post]
+func (h *Handlers) RotateTriggerSecret(c echo.Context) error {
+	host, ok := h.triggerHost(c)
+	if !ok {
+		return nil
+	}
+	var req schema.ChatsTriggerSecretWrite
+	if c.Request().ContentLength != 0 {
+		if err := c.Bind(&req); err != nil {
+			return fail(c, http.StatusBadRequest, "invalid_request_error", "the body is not valid JSON")
+		}
+	}
+	secret, err := host.RotateSecret(c.Request().Context(), userID(c), c.Param("id"), req.Secret)
+	if err != nil {
+		return failTrigger(c, err)
+	}
+	c.Response().Header().Set("Cache-Control", "no-store")
+	return c.JSON(http.StatusOK, schema.ChatsTriggerSecret{Secret: secret})
 }
 
 // GetTrigger reads a trigger.
@@ -167,7 +296,7 @@ func (h *Handlers) GetTrigger(c echo.Context) error {
 
 // UpdateTrigger replaces a trigger.
 // @Summary Replace a trigger.
-// @Description The body replaces every field. A change of when it runs, or switching it on, means it runs nothing for the time before the change.
+// @Description The body replaces every field, except delivery: leave it out to keep where the trigger reports, or send it to move the reports (target inbox clears a channel). A new place is checked as on create; the same place with another mode is not checked again. A change of when it runs, or switching it on, means it runs nothing for the time before the change.
 // @Tags chats
 // @Param id path string true "the trigger's id"
 // @Param request body schema.ChatsTriggerWrite true "the trigger"
@@ -183,7 +312,11 @@ func (h *Handlers) UpdateTrigger(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return fail(c, http.StatusBadRequest, "invalid_request_error", "the body is not valid JSON")
 	}
-	t, err := host.UpdateTrigger(c.Request().Context(), userID(c), c.Param("id"), triggerIn(req))
+	in, err := triggerIn(req)
+	if err != nil {
+		return failTrigger(c, err)
+	}
+	t, err := host.UpdateTrigger(c.Request().Context(), userID(c), c.Param("id"), in)
 	if err != nil {
 		return failTrigger(c, err)
 	}
@@ -273,7 +406,7 @@ func (h *Handlers) TriggerRuns(c echo.Context) error {
 	}
 	out := schema.ChatsTriggerRunList{Runs: make([]schema.ChatsTriggerRun, 0, len(runs))}
 	for _, r := range runs {
-		out.Runs = append(out.Runs, runOut(host, userID(c), r))
+		out.Runs = append(out.Runs, runOutWaiting(c.Request().Context(), host, userID(c), r))
 	}
 	return c.JSON(http.StatusOK, out)
 }
@@ -333,11 +466,11 @@ func (h *Handlers) ListTriggerProposals(c echo.Context) error {
 
 // ConfirmTriggerProposal confirms a proposal.
 // @Summary Confirm a trigger proposal.
-// @Description Turns the proposal into a trigger that is on. time_zone is used when the proposal names none.
+// @Description Turns the proposal into a trigger that is on. time_zone is used when the proposal names none. For an event trigger the response has secret, the key that signs its events: it is shown here and when you rotate it, and never again; hook_path is where the events go.
 // @Tags chats
 // @Param id path string true "the proposal's id"
 // @Param request body schema.ChatsTriggerConfirm false "the time zone of the person confirming"
-// @Success 200 {object} schema.ChatsTrigger "The trigger"
+// @Success 200 {object} schema.ChatsTriggerCreated "The trigger, with its secret when it is an event trigger"
 // @Router /api/chats/triggers/proposals/{id}/confirm [post]
 func (h *Handlers) ConfirmTriggerProposal(c echo.Context) error {
 	host, ok := h.triggerHost(c)
@@ -350,7 +483,10 @@ func (h *Handlers) ConfirmTriggerProposal(c echo.Context) error {
 	if err != nil {
 		return failTrigger(c, err)
 	}
-	return c.JSON(http.StatusOK, triggerOut(c.Request().Context(), host, t, true))
+	if t.Secret != "" {
+		c.Response().Header().Set("Cache-Control", "no-store")
+	}
+	return c.JSON(http.StatusOK, schema.ChatsTriggerCreated{ChatsTrigger: triggerOut(c.Request().Context(), host, t, true), Secret: t.Secret})
 }
 
 // EditTriggerProposal changes a proposal.
@@ -370,7 +506,11 @@ func (h *Handlers) EditTriggerProposal(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return fail(c, http.StatusBadRequest, "invalid_request_error", "the body is not valid JSON")
 	}
-	t, err := host.EditProposal(c.Request().Context(), userID(c), c.Param("id"), triggerIn(req))
+	in, err := triggerIn(req)
+	if err != nil {
+		return failTrigger(c, err)
+	}
+	t, err := host.EditProposal(c.Request().Context(), userID(c), c.Param("id"), in)
 	if err != nil {
 		return failTrigger(c, err)
 	}
@@ -469,6 +609,17 @@ func changeOut(ctx context.Context, host *studiosvc.Triggers, v studiosvc.Change
 		r := runOut(host, v.Before.Owner, *v.LastRun)
 		out.LastRun = &r
 	}
+	if rc := v.Reminder; rc != nil {
+		out.Reminder = &schema.ChatsReminderChange{WatchID: rc.WatchID, WatchName: rc.WatchName, WatchZone: rc.WatchZone, Title: rc.Title}
+		if rc.Before != nil {
+			b := reminderOut(*rc.Before)
+			out.Reminder.Before = &b
+		}
+		if rc.After != nil {
+			a := reminderOut(*rc.After)
+			out.Reminder.After = &a
+		}
+	}
 	return out
 }
 
@@ -545,4 +696,12 @@ func (h *Handlers) UndoTriggerChange(c echo.Context) error {
 		return failTrigger(c, err)
 	}
 	return h.GetTriggerChange(c)
+}
+
+// runLimitOut is a run limit as the text of the API: empty for the default.
+func runLimitOut(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	return triggers.ShortDuration(d)
 }

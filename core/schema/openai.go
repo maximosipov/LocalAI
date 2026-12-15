@@ -24,10 +24,20 @@ type InputTokensDetails struct {
 	ImageTokens int `json:"image_tokens"`
 }
 
+// PromptTokensDetails is the OpenAI chat/completions usage breakdown for
+// prompt tokens. cached_tokens is the number of prompt tokens served from
+// the backend KV/prompt cache (llama.cpp timings.cache_n).
+type PromptTokensDetails struct {
+	CachedTokens int `json:"cached_tokens"`
+}
+
 type OpenAIUsage struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	TotalTokens      int `json:"total_tokens"`
+	// PromptTokensDetails is omitted when the backend reports no cache hit
+	// so uncached responses keep the historical usage shape.
+	PromptTokensDetails *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
 	// Fields for image generation API compatibility
 	InputTokens        int                 `json:"input_tokens,omitempty"`
 	OutputTokens       int                 `json:"output_tokens,omitempty"`
@@ -100,6 +110,10 @@ type OpenAIResponse struct {
 	// (continuedev/continue, Kilo Code, Roo Code, etc.).
 	Usage    *OpenAIUsage    `json:"usage,omitempty"`
 	Metadata json.RawMessage `json:"metadata,omitempty" swaggertype:"object"`
+
+	// ServiceTier is the service tier the request was served with, set on
+	// the chat and text completion responses.
+	ServiceTier string `json:"service_tier,omitempty"`
 }
 
 // StreamOptions mirrors OpenAI's `stream_options` request field. The only
@@ -240,6 +254,13 @@ type OpenAIRequest struct {
 	// StreamOptions opts into OpenAI streaming extensions, e.g. include_usage.
 	StreamOptions *StreamOptions `json:"stream_options,omitempty" yaml:"stream_options,omitempty"`
 
+	// ServiceTier is the OpenAI service tier of the request: auto, default,
+	// flex or priority. It sets the priority class the backend serves the
+	// request with (core/priority); a caller who is not an administrator
+	// cannot raise it above default. After the request is read it holds the
+	// tier that applied.
+	ServiceTier string `json:"service_tier,omitempty"`
+
 	// Image (not supported by OpenAI)
 	Quality string `json:"quality,omitempty"`
 	Step    int    `json:"step,omitempty"`
@@ -288,6 +309,9 @@ type ModelCapabilities struct {
 	// Capabilities are canonical usecase strings (e.g. chat, vision, transcript,
 	// tts, embeddings, image, video) plus the modifiers "tools" and "thinking".
 	Capabilities []string `json:"capabilities"`
+	// Description is the short text the model's configuration carries, when it
+	// has one. It never includes paths or settings.
+	Description string `json:"description,omitempty"`
 	// InputModalities is the subset of {text,image,audio,video} the model accepts.
 	InputModalities []string `json:"input_modalities"`
 	// OutputModalities is the subset of {text,image,audio,video} the model produces.

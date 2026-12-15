@@ -146,7 +146,7 @@ var errEgressCardsFull = errors.New("studio: the chat has as many network cards 
 // (or refused), the request is decided again with the stored state, which now
 // holds the rule or the grant; done is false while the card waits.
 func (s *Service) cardVerdict(ctx context.Context, owner session.ChatRecord, id, op string, r egress.Request) (egress.Verdict, bool, error) {
-	rec, err := s.d.Store.GetChat(ctx, owner.Principal, owner.ID)
+	rec, err := s.getChatEffective(ctx, owner.Principal, owner.ID)
 	if err != nil {
 		return egress.Verdict{}, false, nil
 	}
@@ -174,6 +174,7 @@ func (s *Service) cardVerdict(ctx context.Context, owner session.ChatRecord, id,
 		return egress.Verdict{Action: egress.Block, Reason: egress.ReasonNoAnswer}, true, nil
 	}
 	pol.chat.Attended = false // decided by the answer: no second card
+	r.ExactDestinations = s.supportsDestinations(ctx, rec.Principal, r.AddonID, set)
 	v := egress.Decide(set, pol.chat, r, egress.BuiltinRegistries())
 	if v.Action != egress.Allow && c.State == egress.CardDenied {
 		v.Reason = egress.ReasonDenied
@@ -249,12 +250,11 @@ func (s *Service) EgressDecide(ctx context.Context, user, conv, id, decision str
 			// Any call of the chat may take it in the next ten minutes; the
 			// first that does keeps it for the rest of that command.
 			st.AddGrant(egress.Grant{Host: c.Host, Port: c.Port, Admin: admin, Expires: now.Add(egress.LateOnce)}, now)
-		case EgressChat:
-			c.State = egress.CardChat
-			st.PutRule(egress.Rule{Host: c.Host, Port: c.Port, Allow: true, By: p, Admin: admin, At: now, Card: c.ID})
-		case EgressDeny:
-			c.State = egress.CardDenied
-			st.PutRule(egress.Rule{Host: c.Host, Port: c.Port, Allow: false, By: p, Admin: admin, At: now, Card: c.ID})
+		case EgressChat, EgressDeny:
+			if err := st.PutRule(egress.Rule{Host: c.Host, Port: c.Port, Allow: decision == EgressChat, By: p, Admin: admin, At: now, Card: c.ID}); err != nil {
+				return err
+			}
+			c.State = answerState(decision)
 		}
 		st.PutCard(c)
 		return nil
@@ -290,7 +290,7 @@ func answerState(decision string) string {
 }
 
 func (s *Service) egressCard(ctx context.Context, p, conv, id string) (egress.Card, bool) {
-	rec, err := s.d.Store.GetChat(ctx, p, conv)
+	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil {
 		return egress.Card{}, false
 	}
@@ -303,7 +303,7 @@ func (s *Service) egressCard(ctx context.Context, p, conv, id string) (egress.Ca
 // that asked, the first tool line that ended after it was asked, so a reload
 // draws it under that line.
 func (s *Service) settleEgressCards(ctx context.Context, p, conv string, since time.Time) {
-	rec, err := s.d.Store.GetChat(ctx, p, conv)
+	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil || len(rec.Egress.Cards) == 0 {
 		return
 	}

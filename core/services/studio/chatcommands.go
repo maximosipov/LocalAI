@@ -36,10 +36,14 @@ var (
 // Command is the slash command a message is sent with: at most one of Skill
 // and Agent is set.
 type Command struct {
-	// Skill is the name of a skill of the chat.
+	// Skill is the name of a skill of the chat, or of a plugin command
+	// ("<plugin>:<command>").
 	Skill string
 	// Agent is the id or the name of one of the user's saved agents.
 	Agent string
+	// Args are the arguments typed after a plugin command or skill, as
+	// typed. Empty: the text of the message.
+	Args string
 }
 
 func (c Command) empty() bool { return c.Skill == "" && c.Agent == "" }
@@ -54,7 +58,11 @@ func (s *Service) commandMessage(ctx context.Context, p string, rec session.Chat
 	case cmd.Skill != "" && cmd.Agent != "":
 		return "", nil, fmt.Errorf("%w: a message takes a skill or an agent, not both", ErrBadCommand)
 	case cmd.Skill != "":
-		return s.skillDirective(ctx, p, rec, cmd.Skill, strings.TrimSpace(text) == "")
+		args := cmd.Args
+		if args == "" {
+			args = text
+		}
+		return s.slashDirective(ctx, p, rec, cmd.Skill, args, strings.TrimSpace(text) == "")
 	default:
 		if strings.TrimSpace(text) == "" {
 			return "", nil, fmt.Errorf("%w: write the task for the agent after its name", ErrBadCommand)
@@ -71,7 +79,7 @@ func (s *Service) chatSkills(ctx context.Context, p string, rec session.ChatReco
 		return nil, nil
 	}
 	sc := s.scopeOf(ctx, rec)
-	skip := skillOff(rec.SkillsOff)
+	skip := skillOff(s.skillsOffOf(ctx, rec, sc))
 	command, err := s.addonCommandDescriptor(ctx, p, rec, sc)
 	if err != nil {
 		return nil, err
@@ -80,8 +88,11 @@ func (s *Service) chatSkills(ctx context.Context, p string, rec session.ChatReco
 	if err != nil {
 		return nil, err
 	}
-	list, _, err := skills.Resolve(ctx, s.d.Files.Store(), s.d.Files.Actor(p), s.d.Files.SkillRoots(p, ad.roots()...), ad.options(skills.Options{
-		Off:    func(sk skills.Skill) bool { return skip(sk) || (sc != nil && !sc.skills[sk.Name]) },
+	pluginRoots, _ := s.pluginSkillRoots(ctx, p, rec, sc)
+	list, _, err := s.d.Files.ResolveSkills(ctx, p, s.d.Files.SkillRoots(p, slices.Concat(ad.roots(), pluginRoots, s.projectSkillRoots(ctx, p, rec))...), ad.options(skills.Options{
+		Off: func(sk skills.Skill) bool {
+			return skip(sk) || (sc != nil && !sc.skills[sk.Name] && !sc.hostGrants(sk) && sk.Layer != skills.LayerProject && sk.Layer != skills.LayerPlugin)
+		},
 		Logger: s.log,
 	}))
 	if err != nil {
@@ -101,6 +112,15 @@ func (s *Service) chatSkills(ctx context.Context, p string, rec session.ChatReco
 // model gets the text the file tools would give it whether or not it has a
 // tool to load skills.
 func (s *Service) skillDirective(ctx context.Context, p string, rec session.ChatRecord, name string, noTask bool) (string, *session.Invocation, error) {
+	return s.slashDirective(ctx, p, rec, name, "", noTask)
+}
+
+// slashDirective is skillDirective for a name typed after /, with the
+// arguments typed after it: a skill of the chat, else a command of a plugin
+// that contributes to the chat. A skill and a command of one name: the skill
+// serves, as in the plugin format. An unknown name is ErrBadCommand with the
+// names the chat has.
+func (s *Service) slashDirective(ctx context.Context, p string, rec session.ChatRecord, name, args string, noTask bool) (string, *session.Invocation, error) {
 	list, err := s.chatSkills(ctx, p, rec)
 	if err != nil {
 		return "", nil, err
@@ -108,12 +128,24 @@ func (s *Service) skillDirective(ctx context.Context, p string, rec session.Chat
 	var found *skills.Skill
 	names := make([]string, 0, len(list))
 	for i := range list {
+		if list[i].NoMenu && list[i].Name != name {
+			continue // not offered after /
+		}
 		names = append(names, list[i].Name)
 		if list[i].Name == name {
 			found = &list[i]
 		}
 	}
 	if found == nil {
+		cmds := s.pluginCommands(ctx, p, rec)
+		for _, pc := range cmds {
+			if pc.name == name {
+				return s.pluginCommandDirective(ctx, p, rec, pc, args, noTask)
+			}
+		}
+		for _, pc := range cmds {
+			names = append(names, pc.name)
+		}
 		slices.Sort(names)
 		if len(names) == 0 {
 			return "", nil, fmt.Errorf("%w: no skill %q in this chat; it has no skills", ErrBadCommand, name)
@@ -121,7 +153,10 @@ func (s *Service) skillDirective(ctx context.Context, p string, rec session.Chat
 		if len(names) > maxListedNames {
 			names = append(names[:maxListedNames], "…")
 		}
-		return "", nil, fmt.Errorf("%w: no skill %q in this chat; its skills are: %s", ErrBadCommand, name, strings.Join(names, ", "))
+		return "", nil, fmt.Errorf("%w: no skill %q in this chat; its skills and commands are: %s", ErrBadCommand, name, strings.Join(names, ", "))
+	}
+	if found.NoMenu {
+		return "", nil, fmt.Errorf("%w: the skill %q is not started with /; the model uses it when a task needs it", ErrBadCommand, name)
 	}
 	if slices.Contains(found.Requires, skills.RequireExec) {
 		c, err := s.commandsFor(ctx, p, rec)
@@ -135,6 +170,12 @@ func (s *Service) skillDirective(ctx context.Context, p string, rec session.Chat
 	body, err := s.d.Files.ReadSkillFile(ctx, p, found.Path)
 	if err != nil {
 		return "", nil, fmt.Errorf("studio: read the skill %q: %w", name, err)
+	}
+	if found.Layer == skills.LayerPlugin {
+		var serr error
+		if body, serr = s.renderPluginSkill(ctx, p, rec, *found, body, args); serr != nil {
+			return "", nil, serr
+		}
 	}
 	return skillDirectiveText(found.Name, found.GuestPath, body, noTask), &session.Invocation{Kind: session.InvokeSkill, Name: found.Name}, nil
 }
@@ -187,7 +228,7 @@ func (s *Service) SendCommand(ctx context.Context, user, conv, text string, up [
 		return s.SendWithFiles(ctx, user, conv, text, up)
 	}
 	p := principal(user)
-	rec, err := s.d.Store.GetChat(ctx, p, conv)
+	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil {
 		return SendResult{}, err
 	}
@@ -219,7 +260,7 @@ func isThread(entries []session.Entry) bool {
 // any frontend while it changes what the model sees. It is ErrChatBusy while a
 // turn runs. Messages that arrived meanwhile start a turn after it.
 func (s *Service) contextCommand(ctx context.Context, p, conv string, fn func(rec session.ChatRecord, entries []session.Entry) error) error {
-	rec, err := s.d.Store.GetChat(ctx, p, conv)
+	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil {
 		return err
 	}
@@ -240,7 +281,7 @@ func (s *Service) contextCommand(ctx context.Context, p, conv string, fn func(re
 		return err
 	}
 	// Read again under the claim: another frontend may have changed the chat.
-	rec, err = s.d.Store.GetChat(ctx, p, conv)
+	rec, err = s.getChatEffective(ctx, p, conv)
 	var entries []session.Entry
 	if err == nil {
 		entries, err = s.d.Store.Entries(ctx, conv, 0, 0)

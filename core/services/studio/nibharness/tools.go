@@ -4,46 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/mudler/cogito"
+	"github.com/mudler/nib/chat"
+
 	"github.com/mudler/LocalAI/core/services/studio/session"
+	"github.com/mudler/LocalAI/pkg/addons/contract"
 )
-
-// nibBuiltin are the names of nib's own tools. nib turns a built-in on when its
-// name is in the allowlist, and the allowlist also has to name the host tools so
-// that they pass nib's filter. A host tool with a built-in's name would
-// therefore switch the built-in on too: the model would get two tools of one
-// name, and nib's would answer the call. Such a host tool is offered to the
-// model as "studio_<name>" instead (see wireName), and called by its own name.
-var nibBuiltin = map[string]bool{
-	"spawn_agent": true, "check_agent": true, "get_agent_result": true, "send_agent_message": true,
-	"ask_user": true, "agent_logs": true, "schedule_wakeup": true,
-	"cron": true, "cron_list": true, "cron_delete": true, "cron_pause": true, "cron_resume": true, "cron_trigger": true,
-	"read_image": true, "transcribe_audio": true, "read_video": true,
-	"memory": true, "index": true, "repo_map": true, "tree": true, "lsp": true, "todo_write": true,
-}
-
-// wireNamePrefix marks a host tool whose name nib uses for a built-in.
-const wireNamePrefix = "studio_"
-
-// wireName is the name of a host tool as nib and the model see it.
-func wireName(name string) string {
-	if nibBuiltin[name] {
-		return wireNamePrefix + name
-	}
-	return name
-}
-
-// hostName is the inverse of wireName, for the events of a finished call.
-func hostName(wire string) string {
-	if orig := wire[min(len(wireNamePrefix), len(wire)):]; strings.HasPrefix(wire, wireNamePrefix) && nibBuiltin[orig] {
-		return orig
-	}
-	return wire
-}
 
 // toolServer serves the session's tools over an in-memory MCP transport.
 type toolServer struct {
@@ -54,31 +24,108 @@ type toolServer struct {
 }
 
 // newToolServer returns the server, the client side transport for nib, and
-// the tool names for nib's BuiltinTools list.
-func newToolServer(tools []session.Tool) (*toolServer, mcp.Transport, []string, error) {
+// nothing else: the tools pass through chat.HostTransport.
+func newToolServer(tools []session.Tool, withProgress func(context.Context, func(*contract.ToolProgress)) context.Context, emit func(session.Event)) (*toolServer, mcp.Transport, error) {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "session-tools", Version: "v1"}, nil)
-	names := make([]string, 0, len(tools))
 	for _, tl := range tools {
 		if tl.Name == "" || tl.Run == nil {
-			return nil, nil, nil, fmt.Errorf("nib: tool %q is not complete", tl.Name)
+			return nil, nil, fmt.Errorf("nib: tool %q is not complete", tl.Name)
 		}
 		var schema map[string]any
 		if err := json.Unmarshal(tl.Schema, &schema); err != nil {
-			return nil, nil, nil, fmt.Errorf("nib: tool %q: bad schema: %w", tl.Name, err)
+			return nil, nil, fmt.Errorf("nib: tool %q: bad schema: %w", tl.Name, err)
 		}
+		schema = normalizeObjectSchemas(schema)
 		run := tl.Run
-		srv.AddTool(&mcp.Tool{Name: wireName(tl.Name), Description: tl.Description, InputSchema: schema},
+		srv.AddTool(&mcp.Tool{Name: tl.Name, Description: tl.Description, InputSchema: schema},
 			func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				// Cogito sets this metadata from ToolChoice.ID on tools/call. Never
+				// infer it from model arguments or from the most recent tool_start.
+				if id, _ := req.Params.Meta[cogito.MCPToolCallIDMetaKey].(string); id != "" && withProgress != nil && emit != nil {
+					ctx = withProgress(ctx, func(p *contract.ToolProgress) {
+						var progress *session.ToolProgress
+						if p != nil {
+							progress = &session.ToolProgress{Message: p.Message, Percent: p.Percent}
+						}
+						emit(session.NewToolProgress(id, progress))
+					})
+				}
 				out, err := run(ctx, req.Params.Arguments)
 				if err != nil {
 					return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil
 				}
 				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out}}}, nil
 			})
-		names = append(names, wireName(tl.Name))
 	}
 	srvT, cliT := mcp.NewInMemoryTransports()
-	return &toolServer{srv: srv, t: srvT}, cliT, names, nil
+	return &toolServer{srv: srv, t: srvT}, chat.HostTransport(cliT), nil
+}
+
+// normalizeObjectSchemas makes a tool schema acceptable to upstream model
+// providers whose validator requires every object schema to carry a
+// "required" array (an empty one is valid JSON Schema). Providers that
+// validate against a metaschema treat a missing "required" key as null and
+// reject the whole tool list, so fill it in recursively.
+//
+// The walk follows only the keywords that hold subschemas. A generic walk
+// over every map would treat the "properties" map (property name to schema)
+// as a schema, so a property named "properties" or "required" would get a
+// bogus "required" key or lose its own schema. Values under "enum", "const",
+// "default" and "examples" are data and stay as they are.
+func normalizeObjectSchemas(node any) map[string]any {
+	m, ok := node.(map[string]any)
+	if !ok {
+		return nil
+	}
+	for _, kw := range schemaMapKeywords {
+		if named, ok := m[kw].(map[string]any); ok {
+			for _, sub := range named {
+				normalizeSubschema(sub)
+			}
+		}
+	}
+	for _, kw := range schemaKeywords {
+		if sub, ok := m[kw]; ok {
+			normalizeSubschema(sub)
+		}
+	}
+	_, hasProperties := m["properties"]
+	required, ok := m["required"]
+	if !ok {
+		if hasProperties || m["type"] == "object" {
+			m["required"] = []any{}
+		}
+		return m
+	}
+	if _, isList := required.([]any); !isList {
+		m["required"] = []any{}
+	}
+	return m
+}
+
+// schemaMapKeywords hold a map from a name to a subschema.
+var schemaMapKeywords = []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+
+// schemaKeywords hold one subschema or a list of subschemas.
+var schemaKeywords = []string{
+	"items", "prefixItems", "additionalItems", "additionalProperties",
+	"unevaluatedItems", "unevaluatedProperties", "contains", "propertyNames",
+	"not", "if", "then", "else", "allOf", "anyOf", "oneOf",
+}
+
+// normalizeSubschema normalizes a subschema in place. A boolean schema or
+// any other non-object value is left alone.
+func normalizeSubschema(v any) {
+	switch vv := v.(type) {
+	case map[string]any:
+		normalizeObjectSchemas(vv)
+	case []any:
+		for _, item := range vv {
+			if child, ok := item.(map[string]any); ok {
+				normalizeObjectSchemas(child)
+			}
+		}
+	}
 }
 
 func (s *toolServer) start(ctx context.Context) {

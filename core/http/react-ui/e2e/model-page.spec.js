@@ -1,5 +1,5 @@
 import { test, expect } from './coverage-fixtures.js'
-import { mockLedger, mockPlacement, GALLERY, GB } from './ledger-fixtures.js'
+import { mockLedger, mockPlacement, GALLERY, GB, openFilters } from './ledger-fixtures.js'
 
 // A model at its own address: /app/models/<id>. Opened from Explore and from
 // Installed, with tabs, a walker over the list it came from, Back that finds
@@ -159,9 +159,15 @@ test.describe('Model page - walking and going back', () => {
     await expect(rows(page).first()).toBeVisible({ timeout: 15_000 })
     await page.getByTestId('models-search').fill('qwen3')
     await expect(rows(page).first()).toBeVisible()
+    // The use cases are in the Filters popover; the chip under the toolbar
+    // shows the one that is on.
+    await openFilters(page)
     const facet = page.locator('.ledger-facets').getByRole('button', { name: /^Chat/ })
     await facet.click()
     await expect(facet).toHaveAttribute('aria-pressed', 'true')
+    await page.keyboard.press('Escape')
+    const chip = page.getByTestId('active-filter-facet-chat')
+    await expect(chip).toBeVisible()
     // qwen3 as chat: the 4B, 8B, 14B (its Q4 build is folded into it), 30B, the
     // coder and the 32B.
     await expect(rows(page)).toHaveCount(6)
@@ -172,7 +178,7 @@ test.describe('Model page - walking and going back', () => {
     await expect(name(page)).toHaveText(target)
     await page.keyboard.press('Escape')
     await expect(page.getByTestId('models-search')).toHaveValue('qwen3')
-    await expect(facet).toHaveAttribute('aria-pressed', 'true')
+    await expect(chip).toBeVisible()
     await expect(rows(page)).toHaveCount(before)
     await expect(page.locator(`[data-entity="${target}"]`)).toHaveAttribute('data-selected', 'true')
     await page.locator(`[data-entity="${target}"] [data-row-open]`).click()
@@ -192,7 +198,9 @@ test.describe('Model page - walking and going back', () => {
     await page.keyboard.press('Escape')
     await expect(page).toHaveURL(/view=installed&state=running/)
     await expect(installedRows(page)).toHaveCount(2)
-    await expect(page.getByRole('tab', { name: /^Running/ })).toHaveAttribute('aria-selected', 'true')
+    await expect(page.getByTestId('active-filter-state-running')).toBeVisible()
+    await openFilters(page)
+    await expect(page.getByTestId('ledger-states').getByRole('button', { name: /^Running/ })).toHaveAttribute('aria-pressed', 'true')
   })
 
   test('coming back does not read the gallery again', async ({ page }) => {
@@ -271,21 +279,21 @@ test.describe('Model page - an Explore model', () => {
   })
 
   test('the answer strip gives fit, what it does and what installing leaves', async ({ page }) => {
-    await openFromExplore(page, 'qwen3-32b-instruct')
+    await openFromExplore(page, 'qwen3-4b-instruct')
     await expect(page.getByTestId('answer-fit')).toContainText('Fits in GPU')
-    await expect(page.getByTestId('answer-fit')).toContainText('at 8K context')
-    await expect(page.getByTestId('answer-does')).toContainText('chat')
+    await expect(page.getByTestId('answer-fit')).toContainText('at 32K context')
+    await expect(page.getByTestId('answer-does')).toContainText(/chat/i)
     await expect(page.getByTestId('answer-state')).toContainText('Leaves')
   })
 
   test('the overview lists backend, licence, max context, tags and links, and a memory bar', async ({ page }) => {
-    await openFromExplore(page, 'qwen3-32b-instruct')
+    await openFromExplore(page, 'qwen3-14b-instruct')
     const about = page.locator('.modelpage-about')
     await expect(about).toContainText('llama-cpp')
     await expect(about).toContainText('apache-2.0')
     await expect(about).toContainText('Max context')
     await expect(about).toContainText('128K tokens')
-    await expect(about.getByRole('link', { name: /huggingface\.co\/example\/qwen3-32b-instruct/ })).toHaveAttribute('target', '_blank')
+    await expect(about.getByRole('link', { name: /huggingface\.co\/example\/qwen3-14b-instruct/ })).toHaveAttribute('target', '_blank')
     await expect(page.getByTestId('glance-bar')).toBeVisible()
     await expect(page.getByTestId('model-page-glance')).toContainText('free after')
   })
@@ -316,13 +324,13 @@ test.describe('Model page - an Explore model', () => {
   })
 
   test('Fit and memory says it in words, moves with the context size and draws the memory by context', async ({ page }) => {
-    await openFromExplore(page, 'qwen3-32b-instruct')
+    await openFromExplore(page, 'qwen3-14b-instruct')
     await page.keyboard.press('2')
     const banner = page.getByTestId('fit-banner')
     await expect(banner).toContainText('Fits in GPU')
     await expect(page.getByTestId('fit-bar')).toBeVisible()
     await expect(page.getByTestId('vram-chart')).toBeVisible()
-    await expect(page.getByTestId('vram-bar-8192')).toHaveAttribute('data-selected', 'true')
+    await expect(page.getByTestId('vram-bar-32768')).toHaveAttribute('data-selected', 'true')
     await page.getByTestId('fit-context-262144').click()
     await expect(banner).not.toContainText('Fits in GPU')
     await expect(banner).toContainText('256K')

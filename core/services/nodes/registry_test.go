@@ -527,6 +527,152 @@ var _ = Describe("NodeRegistry", func() {
 		})
 	})
 
+	withWeight := func(n *BackendNode, w int) *BackendNode {
+		n.Weight = w
+		return n
+	}
+
+	Describe("node weight", func() {
+		ctx := context.Background()
+		register := func(name, addr string, weight int) *BackendNode {
+			n := makeNode(name, addr, 8_000_000_000)
+			n.Weight = weight
+			Expect(registry.Register(ctx, n, true)).To(Succeed())
+			return n
+		}
+		load := func(n *BackendNode, model string, inFlight int) {
+			Expect(registry.SetNodeModel(ctx, n.ID, model, 0, "loaded", "", 0)).To(Succeed())
+			for i := 0; i < inFlight; i++ {
+				Expect(registry.IncrementInFlight(ctx, n.ID, model, 0)).To(Succeed())
+			}
+		}
+
+		It("defaults an unset or invalid weight to 100", func() {
+			unset := register("weight-unset", "10.0.1.1:50051", 0)
+			neg := register("weight-neg", "10.0.1.2:50051", -5)
+			for _, id := range []string{unset.ID, neg.ID} {
+				got, err := registry.Get(ctx, id)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(got.Weight).To(Equal(DefaultNodeWeight))
+			}
+		})
+
+		It("stores the operator weight and updates it on re-registration", func() {
+			n := register("weight-rereg", "10.0.1.3:50051", 300)
+			got, err := registry.Get(ctx, n.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(got.Weight).To(Equal(300))
+
+			Expect(registry.Register(ctx, withWeight(makeNode("weight-rereg", "10.0.1.3:50051", 8_000_000_000), 50), true)).To(Succeed())
+			got, err = registry.Get(ctx, n.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(got.Weight).To(Equal(50))
+		})
+
+		It("reports the node weight in LoadedReplicaStats", func() {
+			a := register("weight-stats-a", "10.0.1.4:50051", 300)
+			b := register("weight-stats-b", "10.0.1.5:50051", 100)
+			load(a, "weight-stats-model", 0)
+			load(b, "weight-stats-model", 0)
+			stats, err := registry.LoadedReplicaStats(ctx, "weight-stats-model", nil)
+			Expect(err).ToNot(HaveOccurred())
+			byNode := map[string]int{}
+			for _, s := range stats {
+				byNode[s.NodeID] = s.Weight
+			}
+			Expect(byNode).To(Equal(map[string]int{a.ID: 300, b.ID: 100}))
+		})
+
+		It("keeps an admin-set weight across worker re-registration until reset", func() {
+			n := register("weight-admin", "10.0.1.20:50051", 100)
+			Expect(registry.SetNodeWeight(ctx, n.ID, 400)).To(Succeed())
+
+			Expect(registry.Register(ctx, withWeight(makeNode("weight-admin", "10.0.1.20:50051", 8_000_000_000), 50), true)).To(Succeed())
+			got, err := registry.Get(ctx, n.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(got.Weight).To(Equal(400))
+			Expect(got.WeightManuallySet).To(BeTrue())
+
+			Expect(registry.ResetNodeWeight(ctx, n.ID)).To(Succeed())
+			got, err = registry.Get(ctx, n.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(got.Weight).To(Equal(DefaultNodeWeight))
+			Expect(got.WeightManuallySet).To(BeFalse())
+
+			Expect(registry.Register(ctx, withWeight(makeNode("weight-admin", "10.0.1.20:50051", 8_000_000_000), 50), true)).To(Succeed())
+			got, err = registry.Get(ctx, n.ID)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(got.Weight).To(Equal(50))
+		})
+
+		It("rejects a weight below 1 and an unknown node", func() {
+			n := register("weight-bad", "10.0.1.21:50051", 100)
+			Expect(registry.SetNodeWeight(ctx, n.ID, 0)).ToNot(Succeed())
+			Expect(registry.SetNodeWeight(ctx, "no-such-node", 10)).ToNot(Succeed())
+			Expect(registry.ResetNodeWeight(ctx, "no-such-node")).ToNot(Succeed())
+		})
+
+		It("applies an admin weight change to the very next pick", func() {
+			a := register("weight-hot-a", "10.0.1.22:50051", 100)
+			b := register("weight-hot-b", "10.0.1.23:50051", 100)
+			load(a, "weight-hot-model", 1)
+			load(b, "weight-hot-model", 1)
+			Expect(registry.SetNodeWeight(ctx, a.ID, 500)).To(Succeed())
+			stats, err := registry.LoadedReplicaStats(ctx, "weight-hot-model", nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(PickBestReplica(stats).NodeID).To(Equal(a.ID))
+			node, _, err := registry.FindAndLockNodeWithModel(ctx, "weight-hot-model", nil, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(node.ID).To(Equal(a.ID))
+
+			Expect(registry.SetNodeWeight(ctx, b.ID, 5000)).To(Succeed())
+			stats, err = registry.LoadedReplicaStats(ctx, "weight-hot-model", nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(PickBestReplica(stats).NodeID).To(Equal(b.ID))
+		})
+
+		It("warm path picks the lowest in_flight/weight and agrees with PickBestReplica", func() {
+			heavy := register("weight-warm-heavy", "10.0.1.6:50051", 300)
+			light := register("weight-warm-light", "10.0.1.7:50051", 100)
+			load(heavy, "weight-warm-model", 2) // 3/300
+			load(light, "weight-warm-model", 1) // 2/100: heavy still less loaded
+
+			stats, err := registry.LoadedReplicaStats(ctx, "weight-warm-model", nil)
+			Expect(err).ToNot(HaveOccurred())
+			goPick := PickBestReplica(stats)
+			Expect(goPick).ToNot(BeNil())
+			Expect(goPick.NodeID).To(Equal(heavy.ID))
+
+			node, _, err := registry.FindAndLockNodeWithModel(ctx, "weight-warm-model", nil, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(node.ID).To(Equal(heavy.ID))
+		})
+
+		It("warm path keeps plain least in_flight when weights are equal", func() {
+			a := register("weight-eq-a", "10.0.1.8:50051", 100)
+			b := register("weight-eq-b", "10.0.1.9:50051", 100)
+			load(a, "weight-eq-model", 3)
+			load(b, "weight-eq-model", 1)
+			node, _, err := registry.FindAndLockNodeWithModel(ctx, "weight-eq-model", nil, nil)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(node.ID).To(Equal(b.ID))
+		})
+
+		It("cold placement prefers the heaviest idle node, then weighted least-loaded", func() {
+			light := register("weight-cold-light", "10.0.1.10:50051", 100)
+			heavy := register("weight-cold-heavy", "10.0.1.11:50051", 300)
+			got, err := registry.FindIdleNodeFromSet(ctx, []string{light.ID, heavy.ID})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(got.ID).To(Equal(heavy.ID))
+
+			load(light, "weight-cold-model", 1) // 2/100
+			load(heavy, "weight-cold-model", 4) // 5/300 still lower
+			ll, err := registry.FindLeastLoadedNodeFromSet(ctx, []string{light.ID, heavy.ID})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(ll.ID).To(Equal(heavy.ID))
+		})
+	})
+
 	Describe("LoadedReplicaStats", func() {
 		var n1, n2, n3 *BackendNode
 
@@ -634,7 +780,7 @@ var _ = Describe("NodeRegistry", func() {
 			Expect(fetched.Status).To(Equal(StatusPending))
 		})
 
-		It("distinguishes a missing node from an expected-status mismatch", func() {
+		It("reports a missing node and drains a node that became unhealthy at once", func() {
 			err := registry.MarkDraining(context.Background(), "missing")
 			Expect(errors.Is(err, ErrNodeNotFound)).To(BeTrue())
 
@@ -647,19 +793,20 @@ var _ = Describe("NodeRegistry", func() {
 			removedHooks := 0
 			registry.AddReplicaRemovedHook(func(string, string, int) { removedHooks++ })
 
-			// Simulate a health update landing after the caller observed healthy
-			// but before its conditional drain reaches persistence.
+			// A health update lands after the caller observed healthy. The node
+			// is not reachable any more, so the drain removes its replicas at
+			// once instead of waiting for them.
 			Expect(registry.MarkUnhealthy(context.Background(), node.ID)).To(Succeed())
 
 			err = registry.MarkDraining(context.Background(), node.ID)
-			Expect(errors.Is(err, ErrNodeStatusConflict)).To(BeTrue())
+			Expect(err).ToNot(HaveOccurred())
 			fetched, getErr := registry.Get(context.Background(), node.ID)
 			Expect(getErr).ToNot(HaveOccurred())
-			Expect(fetched.Status).To(Equal(StatusUnhealthy))
+			Expect(fetched.Status).To(Equal(StatusDraining))
 			models, modelsErr := registry.GetNodeModels(context.Background(), node.ID)
 			Expect(modelsErr).ToNot(HaveOccurred())
-			Expect(models).To(HaveLen(1))
-			Expect(removedHooks).To(BeZero())
+			Expect(models).To(BeEmpty())
+			Expect(removedHooks).To(Equal(1))
 		})
 	})
 
@@ -761,6 +908,32 @@ var _ = Describe("NodeRegistry", func() {
 		It("returns an error for an unknown node", func() {
 			_, err := registry.GetWithExtras(context.Background(), "does-not-exist")
 			Expect(err).To(HaveOccurred())
+		})
+	})
+
+	Describe("LabelValuesOfHealthy", func() {
+		It("returns the distinct values of a label on the healthy nodes of one type that match the selector", func() {
+			ctx := context.Background()
+			add := func(name, nodeType string, labels map[string]string) *BackendNode {
+				GinkgoHelper()
+				n := makeNode(name, "", 0)
+				n.NodeType = nodeType
+				Expect(registry.Register(ctx, n, true)).To(Succeed())
+				Expect(registry.SetNodeLabels(ctx, n.ID, labels)).To(Succeed())
+				return n
+			}
+			add("lv-a", NodeTypeAgent, map[string]string{"role": "w", "inst": "r1"})
+			add("lv-b", NodeTypeAgent, map[string]string{"role": "w", "inst": "r1"})
+			add("lv-c", NodeTypeAgent, map[string]string{"role": "w", "inst": "r2"})
+			add("lv-d", NodeTypeAgent, map[string]string{"role": "other", "inst": "r3"})
+			add("lv-e", NodeTypeBackend, map[string]string{"role": "w", "inst": "r4"})
+			add("lv-f", NodeTypeAgent, map[string]string{"role": "w", "inst": ""})
+			off := add("lv-g", NodeTypeAgent, map[string]string{"role": "w", "inst": "r5"})
+			Expect(registry.MarkOffline(ctx, off.ID)).To(Succeed())
+
+			values, err := registry.LabelValuesOfHealthy(ctx, NodeTypeAgent, map[string]string{"role": "w"}, "inst")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(values).To(ConsistOf("r1", "r2"))
 		})
 	})
 
@@ -1909,5 +2082,51 @@ var _ = Describe("ModelScheduling spread + seeding", func() {
 
 		n, _ := registry.GetModelScheduling(context.Background(), "n")
 		Expect(n.SpreadAll).To(BeTrue())
+	})
+})
+
+var _ = Describe("NodeRegistry carrier attachment", func() {
+	var (
+		db       *gorm.DB
+		registry *NodeRegistry
+	)
+
+	BeforeEach(func() {
+		db = testutil.SetupTestDB()
+		var err error
+		registry, err = NewNodeRegistry(db)
+		Expect(err).ToNot(HaveOccurred())
+	})
+
+	It("stores no attachment for a node that reports none", func() {
+		node := &BackendNode{Name: "plain", NodeType: NodeTypeBackend, Address: "10.0.0.3:50051"}
+		Expect(registry.Register(context.Background(), node, true)).To(Succeed())
+
+		var got BackendNode
+		Expect(db.First(&got, "id = ?", node.ID).Error).To(Succeed())
+		Expect(got.Attached).To(BeEmpty())
+	})
+
+	It("keeps the attachment a node reported", func() {
+		node := &BackendNode{Name: "dual", NodeType: NodeTypeBackend, Address: "10.0.0.4:50051", Attached: "nats,tunnel"}
+		Expect(registry.Register(context.Background(), node, true)).To(Succeed())
+
+		var got BackendNode
+		Expect(db.First(&got, "id = ?", node.ID).Error).To(Succeed())
+		Expect(got.Attached).To(Equal("nats,tunnel"))
+	})
+
+	It("drops the attached_epoch column of the old change of carrier and keeps the rows", func() {
+		Expect(db.Exec(`ALTER TABLE backend_nodes ADD COLUMN attached_epoch bigint DEFAULT 0`).Error).To(Succeed())
+		Expect(db.Migrator().HasColumn(&BackendNode{}, "attached_epoch")).To(BeTrue())
+		node := &BackendNode{Name: "old", NodeType: NodeTypeBackend, Address: "10.0.0.5:50051", Attached: "nats"}
+		Expect(registry.Register(context.Background(), node, true)).To(Succeed())
+
+		_, err := NewNodeRegistry(db)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(db.Migrator().HasColumn(&BackendNode{}, "attached_epoch")).To(BeFalse())
+		var got BackendNode
+		Expect(db.First(&got, "id = ?", node.ID).Error).To(Succeed())
+		Expect(got.Attached).To(Equal("nats"))
 	})
 })

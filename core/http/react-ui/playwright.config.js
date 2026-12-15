@@ -13,11 +13,12 @@ export default defineConfig({
   // spec, which changes the fixture's grants, from
   // playwright.shared-folders.config.js.
   testIgnore: [
+    '**/trusted-publishers-real.spec.js',
     '**/addons-foundation.spec.js', '**/addons-gallery.spec.js',
     '**/addons-recovery.spec.js', '**/addons-runtime.spec.js', '**/addons-slots.spec.js',
     '**/addons-upgrade.spec.js', '**/tables-acceptance.spec.js', '**/tables-artifacts.spec.js',
     '**/tables-ui.spec.js', '**/library-sources.spec.js', '**/shared-pages-real.spec.js',
-    '**/shared-folders-real.spec.js',
+    '**/shared-folders-real.spec.js', '**/page-share-real.spec.js',
   ],
   globalSetup: './e2e/global-setup.js',
   timeout: 30_000,

@@ -1,14 +1,17 @@
 /* eslint-disable no-unused-vars -- components used only inside JSX look unused to this config, which has no eslint-plugin-react */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Trans, useTranslation } from 'react-i18next'
-import { Link, useOutletContext, useSearchParams } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
+import { useOutletContext, useSearchParams } from 'react-router-dom'
 import ConfirmDialog from '../components/ConfirmDialog'
+import ConnectionsTabs from '../components/connectors/ConnectionsTabs'
 import { Button, Callout, EmptyState, LoadError, PageHeader, PaneLayout, SearchField, Segmented, SkeletonRows } from '../components/ui'
 import ConnectorRow from '../components/mcp/ConnectorRow'
 import ConnectorDetails from '../components/mcp/ConnectorDetails'
 import ConnectorSheet from '../components/mcp/ConnectorSheet'
 import { useAuth } from '../context/AuthContext'
 import { chatMCPConnectorsApi } from '../utils/api'
+import { pluginsApi } from '../utils/pluginsClient'
+import { pluginNames } from '../utils/chatPlugins'
 import {
   STATE_FILTERS, browserImportBody, checkRecord, connectorState, currentCheck, dropCheck, emptyMCP, filterConnectors,
   forgetBrowserServers, formOf, mcpPayload, mcpTarget, readBrowserServers, readChecks, writeChecks,
@@ -17,7 +20,7 @@ import '../components/addons/addons.css'
 import '../components/mcp/mcp.css'
 
 const storage = () => { try { return window.localStorage } catch { return null } }
-const DOCS = 'https://localai.io/features/chats-connectors/#mcp-servers'
+const DOCS = 'https://localai.io/docs/features/chats-connectors/mcp-servers/'
 // The search and the filter show from this many connectors: below it the list
 // fits on one screen and the toolbar is noise.
 const TOOLBAR_FROM = 4
@@ -31,7 +34,7 @@ function ImportBanner({ servers, busy, onImport, t }) {
       role="note"
       icon="import"
       actions={(
-        <Button variant="primary" size="sm" icon="import" busy={busy} onClick={onImport}>
+        <Button size="sm" icon="import" busy={busy} onClick={onImport}>
           {busy ? t('mcpPage.import.busy') : servers.length === 1 ? t('mcpPage.import.buttonOne') : t('mcpPage.import.button', { count: servers.length })}
         </Button>
       )}
@@ -98,6 +101,17 @@ export default function ChatMCPConnectors() {
   }, [fail])
 
   useEffect(() => { load() }, [load])
+
+  // The names of the plugins that own connectors, for their read-only rows.
+  // Best effort: a row without a name shows the plugin's server name.
+  const [plugins, setPlugins] = useState({})
+  const hasPluginRows = (items || []).some((c) => c.plugin_install)
+  useEffect(() => {
+    if (!hasPluginRows || !hasFeature('plugins')) return undefined
+    const ctl = new AbortController()
+    pluginsApi.installs({}, ctl.signal).then((list) => setPlugins(pluginNames(list))).catch(() => {})
+    return () => ctl.abort()
+  }, [hasPluginRows, hasFeature])
 
   // The last test of each connector stays in this browser, so a returning
   // person sees the last known state with its time.
@@ -205,7 +219,7 @@ export default function ChatMCPConnectors() {
   function closeDetail() {
     const id = detailId
     setParams(prev => { const out = new URLSearchParams(prev); out.delete('detail'); return out }, { replace: true })
-    requestAnimationFrame(() => document.querySelector(`[data-testid="mcp-row"][data-id="${CSS.escape(id)}"] .ad-tile__open`)?.focus())
+    requestAnimationFrame(() => document.querySelector(`[data-testid="mcp-row"][data-id="${CSS.escape(id)}"] .ao-tile__open`)?.focus())
   }
 
   const importAll = async () => {
@@ -240,19 +254,16 @@ export default function ChatMCPConnectors() {
   const empty = items !== null && items.length === 0 && !loadError
   const detail = (items || []).find(c => c.id === detailId) || null
   const header = (
+    <>
     <PageHeader
-      title={t('mcpPage.title')}
-      supporting={(
-        <>
-          {t('mcpPage.supporting')}
-          {/* Telegram and Slack bots were next to MCP servers once: say where they went. */}
-          {hasFeature('connectors') && <> <span className="ad-family"><Trans t={t} i18nKey="mcpPage.family" components={{ go: <Link to="/app/chats/connectors" /> }} /></span></>}
-        </>
-      )}
+      title={t('connectorsPage.title')}
+      supporting={t('mcpPage.supporting')}
       actions={!empty && !forbidden && !loadError ? (
         <Button variant="primary" icon="plus" disabled={loading} onClick={openAdd} data-testid="mcp-add">{t('mcpPage.add')}</Button>
       ) : null}
     />
+    <ConnectionsTabs current="mcp" />
+    </>
   )
 
   if (forbidden) {
@@ -301,7 +312,7 @@ export default function ChatMCPConnectors() {
         <PaneLayout className="mcp-layout">
           <div className="mcp-list-col">
             {items.length >= TOOLBAR_FROM && (
-              <div className="ad-toolbar mcp-toolbar" data-testid="mcp-toolbar">
+              <div className="ao-toolbar mcp-toolbar" data-testid="mcp-toolbar">
                 <SearchField
                   value={query} onChange={setQuery} label={t('mcpPage.toolbar.search')} testId="mcp-search"
                   onKeyDown={(e) => { if (e.key === 'Escape' && query) { e.preventDefault(); setQuery('') } }}
@@ -327,7 +338,7 @@ export default function ChatMCPConnectors() {
                   actions={<Button size="sm" variant="ghost" onClick={() => setFilter('all')}>{t('mcpPage.filter.showAll')}</Button>} />
               )
             ) : (
-              <ul className="ad-tiles mcp-list" aria-label={t('mcpPage.title')}>
+              <ul className="ao-tiles mcp-list" aria-label={t('mcpPage.title')}>
                 {view.rows.map(c => (
                   <ConnectorRow
                     key={c.id}
@@ -343,6 +354,7 @@ export default function ChatMCPConnectors() {
                     onEdit={openEdit}
                     onReauth={openReauth}
                     onRemove={setToRemove}
+                    pluginName={plugins[c.plugin_install] || ''}
                   />
                 ))}
               </ul>
@@ -362,6 +374,7 @@ export default function ChatMCPConnectors() {
               onEdit={openEdit}
               onReauth={openReauth}
               onRemove={setToRemove}
+              pluginName={plugins[detail.plugin_install] || ''}
             />
           )}
         </PaneLayout>

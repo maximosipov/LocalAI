@@ -1,17 +1,18 @@
 import { useAuth } from '../context/AuthContext'
 import { useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { backendsApi, modelsApi, nodesApi } from '../utils/api'
+import { backendsApi, modelsApi, nodesApi, operationsApi } from '../utils/api'
 import { addonsApi } from '../utils/addonsClient'
 import { addonUpgrades } from '../utils/addonUpgrades'
 import { upgradeFailureWords } from '../components/addons/updateReview'
 import { useOperations } from './useOperations'
+import { canRetryOp } from '../utils/opsActivity'
 
-// Retry only ever means "install this again". A failed deletion would need the
-// delete endpoint and a staging operation is driven by the router rather than
-// by a user action, so neither is retryable.
+// Retry means "do this again": install, or upgrade for an upgrade. A failed
+// deletion would need the delete endpoint and a staging operation is driven by
+// the router rather than by a user action, so neither is retryable.
 export function isRetryable(op) {
-  return Boolean(op?.error) && !op.isDeletion && op.taskType !== 'staging'
+  return canRetryOp(op)
 }
 
 // What a failed operation offers: install again, or let it go. Shared by the
@@ -34,6 +35,22 @@ export function useOperationActions(addToast) {
       if (!out.ok && out.outcome !== 'cancelled') addToast?.(t('activity.retryFailed', { message: upgradeFailureWords(out.message, ta) }), 'error')
       return
     }
+    // A model install is replayed by the server from the request stored with
+    // the operation, so a URL or URI import (whose name no gallery has) and a
+    // pinned variant come back exactly as asked. The server retires the failed
+    // entry itself. Only an op with no stored request (404) falls through to
+    // installing by name below.
+    if (!op.isBackend && !op.nodeID && op.taskType !== 'upgrade' && op.jobID) {
+      try {
+        await operationsApi.retry(op.jobID)
+        return
+      } catch (err) {
+        if (err.status !== 404) {
+          addToast?.(t('activity.retryFailed', { message: err.message }), 'error')
+          return
+        }
+      }
+    }
     // Dismiss before reinstalling, never after: the reinstall reuses the same
     // opcache key, and overwriting a failed entry in place skips recordTerminal
     // so the failure would never reach the record. Dismissing first is what
@@ -49,7 +66,12 @@ export function useOperationActions(addToast) {
     // had their prefix removed server side, so fullName is the bare slug there.
     const target = op.fullName || op.id
     try {
-      if (op.nodeID) {
+      if (op.taskType === 'upgrade' && op.isBackend) {
+        // An upgrade is not an install of an installed backend: the install
+        // endpoints leave it as it is. Each scope has its own upgrade call.
+        if (op.nodeID) await nodesApi.upgradeBackend(op.nodeID, target)
+        else await backendsApi.upgrade(target)
+      } else if (op.nodeID) {
         await nodesApi.installBackend(op.nodeID, target)
       } else if (op.isBackend) {
         await backendsApi.install(target)

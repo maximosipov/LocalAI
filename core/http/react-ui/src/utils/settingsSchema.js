@@ -18,20 +18,21 @@
 //            compares with the built-in default, not with the startup value.
 //   apply    'live'    the save handler applies it at once
 //                      (core/http/endpoints/localai/settings.go)
-//             'restart' the setting is read at start (docs/content/features/
+//             'restart' the setting is read at start (docs/content/administration/
 //                      runtime-settings.md, the page's own hint)
 //             none      the code does not say, so the page says nothing
 //   note     what applying does, only where the handler says it
 
 export const GROUPS = [
-  { id: 'memory', label: 'Memory and models', hint: 'When models stop, what gets evicted, GPU budget', icon: 'memory' },
+  { id: 'memory', label: 'Models in memory', hint: 'When models stop, what gets evicted, GPU budget', icon: 'memory' },
+  { id: 'storage', label: 'Storage', hint: 'What is on disk, and what is deleted when a limit is passed', icon: 'hard-drive', i18n: 'storage.group' },
   { id: 'speed', label: 'Speed and defaults', hint: 'Threads, context window, downloads', icon: 'gauge' },
-  { id: 'backends', label: 'Backends and galleries', hint: 'Upgrades, gallery sources, start-up loading', icon: 'boxes' },
+  { id: 'backends', label: 'Backends and galleries', hint: 'Updates, gallery sources, start-up loading', icon: 'boxes' },
   { id: 'access', label: 'Access and security', hint: 'Cross-origin rules, CSRF, legacy API keys', icon: 'shield' },
-  { id: 'debug', label: 'Debugging and traces', hint: 'Verbose logs, request traces, backend output', icon: 'bug' },
-  { id: 'agents', label: 'Chats and collections', hint: 'Chat media models, collections, assistant, stored responses', icon: 'robot' },
+  { id: 'debug', label: 'Debugging and traces', hint: 'Verbose logs, request traces, backend output, worker history', icon: 'bug' },
+  { id: 'agents', label: 'Chats and collections', hint: 'Chat media models, collections, stored responses', icon: 'robot' },
   { id: 'tools', label: 'Tools', hint: 'Built-in chat tools, commands on this machine, add-ons that replace them', icon: 'wrench' },
-  { id: 'swarm', label: 'Swarm and sharing', hint: 'Peer-to-peer network, scheduling checks', icon: 'network' },
+  { id: 'swarm', label: 'Swarm and sharing', hint: 'Scheduling checks of distributed mode', icon: 'network' },
   { id: 'look', label: 'Look and feel', hint: 'Instance name, tagline, logos', icon: 'palette' },
 ]
 
@@ -45,24 +46,23 @@ export const OLD_SECTIONS = {
   performance: 'Performance',
   tracing: 'Tracing',
   api: 'API & CORS',
-  p2p: 'P2P Network',
   galleries: 'Galleries',
   apikeys: 'API Keys',
   chats: 'Chats',
   collections: 'Collections',
-  assistant: 'LocalAI Assistant',
   distributed: 'Distributed',
   responses: 'Open Responses',
 }
 
 const AGENT_RESTART = { apply: 'restart' }
 const WATCHDOG_LIVE = { apply: 'live', note: 'The watchdog restarts with the new values.' }
+const PROMPT_CACHE_LIVE = { apply: 'live', note: 'The janitor uses it at its next sweep; a model gets it when it next loads.' }
 
 // One row per real setting. `kind` picks the control:
 //   bool, text, int, duration, percent, select, model, json, lines, hosts, token,
 //   asset (the three branding images, saved at once by their own endpoint).
 export const FIELDS = [
-  // ---- Memory and models ---------------------------------------------------
+  // ---- Models in memory ---------------------------------------------------
   { key: 'watchdog_enabled', group: 'memory', was: 'watchdog', kind: 'bool', label: 'Watchdog', composite: true,
     desc: 'Automatically monitor and manage backend processes. Switches the idle and busy checks together.',
     default: false, ...WATCHDOG_LIVE },
@@ -101,30 +101,104 @@ export const FIELDS = [
     min: 50, max: 100, fallback: 0.8, default: 0.95, ...WATCHDOG_LIVE, needs: 'memory_reclaimer_enabled' },
   { key: 'max_active_backends', group: 'memory', was: 'backends', kind: 'int', label: 'Models kept loaded',
     desc: 'Maximum models to keep loaded at once. 0 means no limit, 1 keeps a single model.',
+    extra: (settings) => (settings.memory_scope === 'cluster' ? 'In distributed mode this is the limit of each worker node.' : null),
     placeholder: '0', default: 0, min: 0, ...WATCHDOG_LIVE },
+  { key: 'model_swap', group: 'memory', was: 'backends', kind: 'bool', label: 'Swap models when memory is full',
+    desc: 'When a node has no room for a model, unload the least recently used idle model to make room. When off, the request waits, then gets a 503 with Retry-After.',
+    default: true, apply: 'live' },
+  { key: 'distributed_memory_eviction', group: 'memory', kind: 'bool', label: 'Unload idle models to make room for new ones', tag: 'Cluster',
+    desc: 'When a node is full, LocalAI unloads models that are idle to make room for the one that was asked for. A model that is in use is never unloaded. The next request for an unloaded model loads it again, which takes a moment. The order and the limits follow your Models kept loaded settings in this section. A node can allow or forbid this for itself.',
+    extra: (settings) => (settings.memory_scope === 'cluster' ? null : 'Applies only in distributed mode.'),
+    default: false, apply: 'live' },
   { key: 'vram_budget', group: 'memory', was: 'performance', kind: 'text', label: 'GPU memory budget',
     desc: 'Cap the VRAM used for model allocation on this node. A percentage (80%) or an amount (12GB). Empty uses all detected VRAM.',
+    extra: (settings) => (settings.memory_scope === 'cluster' ? 'In distributed mode the budget applies on each worker node that sets none of its own.' : null),
     placeholder: 'e.g. 80% or 12GB', default: '', apply: 'live' },
+
+  // Disk tier of the llama.cpp prompt cache (core/config/prompt_cache.go,
+  // defaults from the prompt-cache flags in core/cli/run.go). The status and
+  // the Clear button are PromptCacheStatus, drawn in this group.
+  { key: 'prompt_cache_disk', group: 'memory', block: 'promptCache', kind: 'bool', label: 'Keep long prompts on disk',
+    desc: 'Keep the prompt cache of long llama.cpp prompts on disk, so a model reload does not compute them again. Each user has a separate cache. The files hold prompt text: treat them like stored chats.',
+    default: true, ...PROMPT_CACHE_LIVE },
+  { key: 'prompt_cache_disk_ttl', group: 'memory', block: 'promptCache', kind: 'duration', label: 'Keep entries for',
+    desc: 'How long an entry is kept after its last use, for example 168h (7 days).',
+    placeholder: '168h', default: '168h', ...PROMPT_CACHE_LIVE, needs: 'prompt_cache_disk' },
+  { key: 'prompt_cache_disk_shared', group: 'memory', block: 'promptCache', kind: 'bool', label: 'Share the cache between users',
+    desc: 'All users read and write one cache. Turn on only when every user may see the prompts of the others.',
+    default: false, ...PROMPT_CACHE_LIVE, needs: 'prompt_cache_disk' },
+  { key: 'prompt_cache_disk_max_size_mib', group: 'memory', block: 'promptCache', advanced: true, kind: 'int', label: 'Size cap (MiB)',
+    desc: 'Most disk the cache of this node may use. 0 is automatic: the smaller of 20 GiB and a tenth of the free disk at start.',
+    placeholder: '0', default: 0, min: 0, ...PROMPT_CACHE_LIVE },
+  { key: 'prompt_cache_disk_user_quota_mib', group: 'memory', block: 'promptCache', advanced: true, kind: 'int', label: 'Quota per user (MiB)',
+    desc: 'Most disk one user may use. 0 is automatic: an equal share of the cap when there is more than one user. -1 is no quota.',
+    placeholder: '0', default: 0, min: -1, ...PROMPT_CACHE_LIVE },
+  { key: 'prompt_cache_disk_min_tokens', group: 'memory', block: 'promptCache', advanced: true, kind: 'int', label: 'Shortest prompt kept (tokens)',
+    desc: 'A shorter prompt is never written to disk: it is faster to compute it again.',
+    placeholder: '1024', default: 1024, min: 1, ...PROMPT_CACHE_LIVE },
+  { key: 'prompt_cache_disk_low_free_mib', group: 'memory', block: 'promptCache', advanced: true, kind: 'int', label: 'Low free space (MiB)',
+    desc: 'Under this free disk the cache stops writing and deletes its oldest entries. 0 is automatic: the larger of 15% of the disk and 10 GiB.',
+    placeholder: '0', default: 0, min: 0, ...PROMPT_CACHE_LIVE },
+  { key: 'prompt_cache_disk_critical_free_mib', group: 'memory', block: 'promptCache', advanced: true, kind: 'int', label: 'Critical free space (MiB)',
+    desc: 'Under this free disk the cache turns off until the free space is above the low mark again. 0 is automatic: 5% of the disk.',
+    placeholder: '0', default: 0, min: 0, ...PROMPT_CACHE_LIVE },
+
+  // ---- Storage --------------------------------------------------------------
+  // Storage reclaim (core/config/reclaim.go, docs/content/administration/
+  // storage-reclaim.md). The words are translated: `i18n` names the entry
+  // under admin:storage.fields, and label and desc are the English of it.
+  // `check` names the rule of utils/storageReclaim.js. The staging settings
+  // and the policy are not here: a frontend has no staged files to delete,
+  // and lru is the only policy.
+  { key: 'reclaim_models_enabled', group: 'storage', category: 'models', kind: 'bool', i18n: 'modelsEnabled', label: 'Delete unused models',
+    desc: 'Delete the least recently used models when a limit is passed. Loaded, pinned and downloading models are never deleted.',
+    default: false, apply: 'live' },
+  { key: 'reclaim_models_max_size', group: 'storage', category: 'models', kind: 'text', mono: true, check: 'size', i18n: 'modelsMaxSize', placeholderKey: 'noLimit', label: 'Maximum model size',
+    desc: 'The most space models may use, such as 200GB or 500GiB. Empty means no limit.',
+    default: '', apply: 'live', needs: 'reclaim_models_enabled' },
+  { key: 'reclaim_models_min_free', group: 'storage', category: 'models', kind: 'text', mono: true, check: 'minFree', i18n: 'modelsMinFree', label: 'Free space to keep for models',
+    desc: 'Free space to keep on the models disk: a percentage or an amount. Empty is the default, 10%. 0 switches it off.',
+    placeholder: '10%', default: '10%', emptyIsDefault: true, apply: 'live', needs: 'reclaim_models_enabled' },
+  { key: 'reclaim_models_ttl', group: 'storage', category: 'models', kind: 'text', mono: true, check: 'ttl', i18n: 'modelsTtl', placeholderKey: 'never', label: 'Delete models unused for',
+    desc: 'Such as 30d. Empty means models never expire. The shortest value is 1h.',
+    default: '', apply: 'live', needs: 'reclaim_models_enabled' },
+  { key: 'reclaim_outputs_enabled', group: 'storage', category: 'outputs', kind: 'bool', i18n: 'outputsEnabled', label: 'Delete old generated files',
+    desc: 'Speech audio, images, video and 3D files. A deleted file is gone: its URL returns 404. Files changed in the last 10 minutes are kept.',
+    default: false, apply: 'live' },
+  { key: 'reclaim_outputs_ttl', group: 'storage', category: 'outputs', kind: 'text', mono: true, check: 'ttl', i18n: 'outputsTtl', label: 'Delete generated files after',
+    desc: 'Set it longer than your longest generation. Empty is the default, 7d. 0 switches it off, and the shortest value is 1h.',
+    placeholder: '7d', default: '7d', emptyIsDefault: true, apply: 'live', needs: 'reclaim_outputs_enabled' },
+  { key: 'reclaim_outputs_max_size', group: 'storage', category: 'outputs', kind: 'text', mono: true, check: 'size', i18n: 'outputsMaxSize', placeholderKey: 'noLimit', label: 'Maximum size of generated files',
+    desc: 'Empty means no limit. All users share this space.',
+    default: '', apply: 'live', needs: 'reclaim_outputs_enabled' },
+  { key: 'reclaim_outputs_min_free', group: 'storage', category: 'outputs', kind: 'text', mono: true, check: 'minFree', i18n: 'outputsMinFree', placeholderKey: 'noFloor', label: 'Free space to keep for generated files',
+    desc: 'A percentage or an amount. Empty means no floor.',
+    default: '', apply: 'live', needs: 'reclaim_outputs_enabled' },
+  { key: 'reclaim_interval', group: 'storage', kind: 'duration', check: 'interval', i18n: 'interval', label: 'Check storage limits every',
+    desc: 'How often the limits are checked. At least 10s.',
+    placeholder: '10m', default: '10m', apply: 'live' },
 
   // ---- Speed and defaults --------------------------------------------------
   { key: 'threads', group: 'speed', was: 'performance', kind: 'int', label: 'Default threads',
     desc: 'CPU threads for inference. 0 means auto-detect.', placeholder: '0', min: 0 },
   { key: 'context_size', group: 'speed', was: 'performance', kind: 'int', label: 'Default context size',
-    desc: 'Context window size for models that do not set their own.', placeholder: '2048', min: 0 },
+    desc: 'Context window size for models that do not set their own. Leave it empty for automatic: LocalAI picks the window from the model and the memory of this machine.', placeholder: 'Automatic', min: 0 },
   { key: 'artifact_download_concurrency', group: 'speed', was: 'performance', kind: 'int', label: 'Artifact Download Concurrency',
     desc: 'Maximum artifact files downloaded at once. 1 downloads one after the other.', default: 1, min: 1 },
-  { key: 'max_concurrent_backend_operations', group: 'backends', was: 'backends', kind: 'int', label: 'Concurrent backend operations',
-    desc: 'Backend installs, upgrades and deletes that run at once. 1 runs them one after the other. Operations on the same backend never overlap.', default: 1, min: 1 },
   { key: 'f16', group: 'speed', was: 'performance', kind: 'bool', label: 'F16 precision',
     desc: 'Use 16-bit floating point for reduced memory use.', default: false },
 
   // ---- Backends and galleries ----------------------------------------------
+  { key: 'max_concurrent_backend_operations', group: 'backends', was: 'backends', kind: 'int', label: 'Concurrent backend operations',
+    desc: 'How many backend installs, upgrades and deletes run at once. The default is 2; 1 runs them one after the other. Operations on the same backend never overlap.', default: 2, min: 1 },
+  { key: 'max_concurrent_model_operations', group: 'backends', was: 'backends', kind: 'int', label: 'Concurrent model operations',
+    desc: 'How many model installs, upgrades and deletes run at once. The default is 2; 1 runs them one after the other. Operations on the same model never overlap.', default: 2, min: 1 },
   { key: 'official_libraries', group: 'backends', was: 'backends', kind: 'bool', label: 'Use official libraries',
     desc: 'Read the default library sources of add-ons, backends and models. Off hides them from search and from the model and backend lists; they stay on the Libraries tab, shown as off, and come back when this is on. Libraries you added are not affected.', default: true },
-  { key: 'auto_upgrade_backends', group: 'backends', was: 'backends', kind: 'bool', label: 'Upgrade backends automatically',
-    desc: 'Upgrade backends when a new version is found.', default: false },
-  { key: 'auto_upgrade_addons', group: 'backends', was: 'backends', kind: 'bool', label: 'Upgrade add-ons automatically',
-    desc: 'Upgrade installed add-ons when their library lists a newer version. Each upgrade runs the same checks as an upgrade you start by hand, including the backup.', default: false },
+  { key: 'auto_upgrade_backends', group: 'backends', was: 'backends', kind: 'bool', label: 'Update backends automatically',
+    desc: 'Update backends when a new version is found.', default: false },
+  { key: 'auto_upgrade_addons', group: 'addons', was: 'backends', kind: 'bool', label: 'Update add-ons automatically',
+    desc: 'Update installed add-ons when their library lists a newer version. Each update runs the same checks as an update you start by hand, including the backup.', default: false },
   { key: 'prefer_development_backends', group: 'backends', was: 'backends', kind: 'bool', label: 'Prefer development backends',
     desc: 'Show development backend versions first in the backends gallery.', default: false },
   { key: 'autoload_galleries', group: 'backends', was: 'galleries', kind: 'bool', label: 'Load and pre-warm galleries on boot',
@@ -152,8 +226,14 @@ export const FIELDS = [
   { key: 'csrf', group: 'access', was: 'api', kind: 'bool', label: 'CSRF protection', inverted: true,
     desc: 'Block forged cross-site browser requests. Requests that carry an API key are exempt.', default: true },
   { key: 'api_keys', group: 'access', was: 'apikeys', kind: 'lines', label: 'Shared API keys', sensitive: true, apply: 'live',
-    desc: 'Keys that any client may use, one per line or separated by commas. Keys set in the environment stay and cannot be removed here. Per-user keys live under Users and keys.',
+    desc: 'Keys that any client may use, one per line or separated by commas. Keys set in the environment stay and cannot be removed here. Per-user keys live under Access, API keys.',
     placeholder: 'sk-key-1\nsk-key-2' },
+  { key: 'incognito', group: 'access', was: 'chats', kind: 'select', options: ['allow', 'forbid'], label: 'Incognito chats',
+    desc: 'Let people start incognito chats in the web UI. allow: the chat page shows the incognito switch. forbid: the switch is hidden and the server refuses incognito requests. API keys never get incognito.',
+    default: 'allow', fallback: 'allow', emptyIsDefault: true, apply: 'live' },
+  { key: 'incognito_max_level', group: 'access', was: 'chats', kind: 'select', options: ['memory-off', 'zero-retention'], label: 'Highest incognito level',
+    desc: 'memory-off: an incognito chat does not read or write memory, and logs and traces stay as normal. zero-retention: also nothing of the chat is kept on the server, only usage counters. Pick memory-off when you need audit logs.',
+    default: 'zero-retention', fallback: 'zero-retention', emptyIsDefault: true, apply: 'live' },
   { key: 'mcp_connectors_allow_private', group: 'access', was: 'chats', kind: 'bool', label: 'MCP connectors may reach private networks',
     desc: 'Let the MCP servers that users add as connectors in the chats use addresses on private networks: this machine, link-local, private ranges and cloud metadata. Off, a connector can only reach public hosts, and every connection and redirect is checked at connect time. Turn it on only if your users are trusted: a connector can then probe your internal network through this server.',
     default: false, fallback: false, apply: 'live' },
@@ -161,6 +241,12 @@ export const FIELDS = [
   // ---- Debugging and traces ------------------------------------------------
   { key: 'debug', group: 'debug', was: 'performance', kind: 'bool', label: 'Verbose debug logging',
     desc: 'Write verbose debug logs.', default: false },
+  { key: 'worker_history_retention_days', group: 'debug', was: 'tracing', kind: 'int', label: 'Worker history kept',
+    desc: 'How many days the 5-minute history of the workers (or of this machine) is kept, 1 to 90. The charts show up to 7 days.',
+    default: 7, fallback: 7, emptyIsDefault: true, min: 1, max: 90, unit: 'days', apply: 'live' },
+  { key: 'worker_history_daily_retention_days', group: 'debug', was: 'tracing', kind: 'int', label: 'Daily history kept',
+    desc: 'How many days the daily history is kept, 1 to 90.',
+    default: 90, fallback: 90, emptyIsDefault: true, min: 1, max: 90, unit: 'days', apply: 'live' },
   { key: 'enable_tracing', group: 'debug', was: 'tracing', kind: 'bool', label: 'Record API traces',
     desc: 'Keep API requests, responses and backend operations for the Traces page.', default: false },
   { key: 'tracing_max_items', group: 'debug', was: 'tracing', kind: 'int', label: 'Traces kept',
@@ -214,11 +300,29 @@ export const FIELDS = [
   { key: 'chats_web_fetch', group: 'tools', was: 'chats', kind: 'bool', label: 'Read web pages',
     desc: 'Offer the chats the built-in web_fetch, which reads a public web page or file by its address.',
     default: true, fallback: true, apply: 'live', custom: 'tools' },
+  // The Tools tab draws these switches on the rows of the two LocalAI groups.
+  { key: 'chats_localai_client', group: 'tools', was: 'chats', kind: 'bool', label: 'LocalAI client tools',
+    desc: 'Offer the chats the LocalAI client tools: images, speech, sound, video, embeddings, detection and more, run with the models installed here. Each user needs the permission of the feature, and each chat can switch the group off.',
+    default: true, fallback: true, apply: 'live', custom: 'tools' },
+  { key: 'chats_localai_admin', group: 'tools', was: 'chats', kind: 'bool', label: 'LocalAI admin tools',
+    desc: 'Offer the chats of administrators the LocalAI admin tools, which manage this server: models, backends, settings and the state. Each chat, or saved agent, must switch the group on; a sub-agent and a run that starts by itself never has it.',
+    default: true, fallback: true, apply: 'live', custom: 'tools' },
+  { key: 'chats_tool_search', group: 'tools', was: 'chats', kind: 'select', options: ['auto', 'on', 'off'], label: 'Load LocalAI tools on demand',
+    desc: 'The LocalAI client and admin tool groups, and the tools that an add-on marks as deferred, are large, and their schemas are sent to the model on every turn. auto: the chat sends three small tools (tool_search, tool_describe and tool_call) in their place when the schemas of a source would take a tenth or more of the model\'s context window; each source is decided on its own. on: always, and the tools of the user\'s MCP connectors load on demand too. off: never, the tools are always sent in full. The model finds and runs the tools with the same permissions as before.',
+    default: 'auto', fallback: 'auto', emptyIsDefault: true, apply: 'live' },
   // The Tools tab draws this switch on the list_agents row.
   { key: 'chats_saved_agents', group: 'tools', was: 'chats', kind: 'bool', label: 'Saved agents in chats',
     desc: 'Let a chat list the user\'s saved agents and start one as a sub-agent. Each chat must still switch it on in its Tools menu, and the user needs the agents feature.',
     default: true, fallback: true, apply: 'live', custom: 'tools' },
   // The work folder of each chat (read at each turn, so live).
+  // Plugins in the Claude Code plugin format: read by the Plugins service at
+  // each request. The bounds are MinPluginMaxBytes and MaxPluginMaxBytes.
+  { key: 'plugins_user_installs', group: 'tools', was: 'chats', kind: 'bool', label: 'Users install plugins for themselves',
+    desc: 'Let users who have the plugins feature install plugins that run no code for themselves, from the Plugins tab of the Add-ons page. Off, only administrators install plugins. A plugin that runs code is always installed by an administrator, for everyone.',
+    default: true, fallback: true, apply: 'live' },
+  { key: 'plugins_max_bytes', group: 'tools', was: 'chats', kind: 'int', label: 'Largest plugin (bytes)',
+    desc: 'The most bytes the files of one plugin may take, from 1048576 to 209715200. A plugin over it is refused when it is reviewed or installed.',
+    default: 20971520, fallback: 20971520, emptyIsDefault: true, min: 1048576, max: 209715200, unit: 'bytes', apply: 'live' },
   { key: 'chats_work_folder', group: 'tools', was: 'chats', kind: 'bool', label: 'Work folder for helper files',
     desc: 'Tell the chats to put the scripts, logs and drafts they make in a work folder of each chat (Chats/<chat>/work in the user\'s files), so they do not mix with the user\'s own files. The Files pane of a chat lists them apart in either case.',
     default: true, fallback: true, apply: 'live' },
@@ -230,6 +334,15 @@ export const FIELDS = [
   { key: 'chats_index_max_text_bytes', group: 'tools', was: 'chats', kind: 'int', label: 'Text kept per document',
     desc: 'The most text kept for one document, from 65536 to 16777216 bytes. Text past it is not searched; reading the document in a chat still reads past it.',
     default: 2097152, fallback: 2097152, emptyIsDefault: true, min: 65536, max: 16777216, unit: 'bytes', apply: 'live' },
+  { key: 'chats_extract_max_bytes', group: 'tools', was: 'chats', kind: 'int', label: 'Extract: most bytes per archive',
+    desc: 'The most data one archive may expand to when a user chooses Extract here on the Files page, counted on the bytes that are really read. From 1048576 to 68719476736 bytes. An archive over the limit is refused and nothing is written.',
+    default: 1073741824, fallback: 1073741824, emptyIsDefault: true, min: 1048576, max: 68719476736, unit: 'bytes', apply: 'live' },
+  { key: 'chats_extract_max_entries', group: 'tools', was: 'chats', kind: 'int', label: 'Extract: most entries per archive',
+    desc: 'The most files and folders one archive may have when a user chooses Extract here on the Files page, from 1 to 1000000. An archive over the limit is refused and nothing is written.',
+    default: 20000, fallback: 20000, emptyIsDefault: true, min: 1, max: 1000000, apply: 'live' },
+  { key: 'chats_extract_7z_rar', group: 'tools', was: 'chats', kind: 'bool', label: 'Extract: allow 7z and RAR',
+    desc: 'Let Extract here on the Files page open 7z and RAR archives. Their readers run inside the LocalAI server and cannot limit their own memory: a crafted file can make the server run out of memory. Turn this on only when you trust the users who can upload files. ZIP and TAR archives are always allowed.',
+    default: false, fallback: false, apply: 'live' },
   { key: 'chats_web_searxng_url', group: 'tools', was: 'chats', kind: 'text', label: 'SearXNG instance',
     desc: 'The address of your SearXNG instance (it must allow the JSON format). When it is set and the provider order is empty, web search uses SearXNG alone.',
     placeholder: 'https://searx.example.org', default: '', apply: 'live' },
@@ -248,25 +361,33 @@ export const FIELDS = [
   // stores '' (or 0) for a setting never set and reads it as the default, so
   // that value is not "changed" and a select or number shows the default.
   { key: 'chats_egress_ceiling', group: 'tools', was: 'chats', kind: 'select', options: ['off', 'registries', 'all'], label: 'Command network limit', fallback: 'off', emptyIsDefault: true,
-    desc: 'The widest network any chat\'s isolated commands may use: off, the package registries only, or every public host. A chat chooses up to this. Commands on this machine are not covered: they have the network of the server.',
+    desc: 'The widest network any chat\'s isolated commands may use: off, Custom (the package registries plus the extra registries and always allowed hosts below), or every public host. A chat chooses up to this. Commands on this machine are not covered: they have the network of the server.',
     default: 'off', apply: 'live' },
   { key: 'chats_egress_default', group: 'tools', was: 'chats', kind: 'select', options: ['off', 'registries', 'all'], label: 'Command network of a new chat', fallback: 'off', emptyIsDefault: true,
     desc: 'The network preset a new chat starts with, capped by the limit above.',
     default: 'off', apply: 'live' },
   { key: 'chats_egress_ports', group: 'tools', was: 'chats', kind: 'text', label: 'Command network ports', emptyIsDefault: true,
-    desc: 'The ports isolated commands may reach, comma separated. 22 and 25 are always refused.',
+    desc: 'The ports isolated commands may reach, comma separated. Ports 22 and 25 cannot be added here.',
     placeholder: '80,443', default: '80,443', apply: 'live' },
   { key: 'chats_egress_extra_registries', group: 'tools', was: 'chats', kind: 'text', label: 'Extra package registries',
-    desc: 'Exact host names added to the package registries list, comma separated, for example an internal mirror. They count as registries, so they need a chat on the Package registries choice (HTTPS only). To allow a host for any request, use Always allowed hosts. No patterns.',
+    desc: 'Exact host names added to the package registries list, comma separated, for example an internal mirror. They count as registries, so they need a chat on the Custom choice (HTTPS only), and chats see them in their Custom list. To allow a host for any request, use Always allowed hosts. No patterns.',
     placeholder: 'pypi.mirror.example.org', default: '', apply: 'live' },
+  { key: 'chats_egress_allowed_destinations', group: 'tools', kind: 'text', label: 'Allowed destinations',
+    desc: 'Enter each exact domain name or public IP address followed by a colon and a TCP port from 1 to 65535 (an IPv6 address goes in brackets: [2001:db8::7]:22). Separate entries with commas. Use the ASCII form (punycode) for international names. Each entry lets this provider connect through the proxy to that host and port, not just a particular operation, with no question asked, in any chat or run. Private addresses are never granted here. Leave empty to keep the usual network rules.',
+    placeholder: 'git.example.org:22, 203.0.113.7:8443', default: '', apply: 'live' },
   { key: 'chats_egress_allowed_hosts', group: 'tools', was: 'chats', kind: 'hosts', max: 64, label: 'Always allowed hosts',
-    desc: 'Exact hosts, *.domain (descendants only, not the apex), or * (public destinations only), optionally with :port. Wildcards obey the network ceiling, allowed ports and private-address guard even when private access is enabled. Extra package registries still require exact names. The owner validates every change.',
+    desc: 'Exact hosts, IP addresses, address ranges such as 203.0.113.0/24, *.domain (descendants only, not the apex), or * (public destinations only), optionally with :port. A listed host is allowed with no question, also in runs nobody watches. A range matches connections made to an IP address, not names that resolve into it. Wildcards obey the network ceiling, allowed ports and private-address guard even when private access is enabled. Extra package registries still require exact names. Chats on the Custom choice see this list. The owner validates every change.',
     placeholder: 'api.example.org', default: '', apply: 'live' },
   // The step limit of a chat turn (core/config/runtime_settings_registry.go;
   // read when a turn starts, so live). A model's agent.max_iterations wins.
   { key: 'chats_max_iterations', group: 'tools', was: 'chats', kind: 'int', label: 'Steps per chat turn',
     desc: 'How many rounds of tool calls the model may make in one turn before it must answer (1 to 500). A turn that reaches the limit shows as paused, with a Continue button. A model whose configuration sets agent.max_iterations uses its own limit.',
     placeholder: '40', default: 40, min: 1, max: 500, apply: 'live' },
+  // The most add-on tools one chat is offered (core/config/runtime_settings_registry.go;
+  // read at each discovery, so live). Each add-on is limited to 32 tools apart from this.
+  { key: 'chats_addon_tool_limit', group: 'tools', was: 'chats', kind: 'int', label: 'Add-on tools per chat',
+    desc: 'The most add-on tools one chat is offered, from 16 to 256. Tools that replace a built-in one, such as the shell, come first. Every tool is described to the model on every turn, so a higher limit costs model context and can make the model choose worse; raise it only if chats show that add-on tools are left out. An add-on can offer at most 32 tools whatever this says.',
+    placeholder: '64', default: 64, min: 16, max: 256, apply: 'live' },
   // The limits of a chat's goal (core/config/runtime_settings_registry.go;
   // read when a turn ends, so live).
   { key: 'chats_goal_max_turns', group: 'tools', was: 'chats', kind: 'int', label: 'Automatic turns per goal',
@@ -275,48 +396,82 @@ export const FIELDS = [
   { key: 'chats_goal_max_steps', group: 'tools', was: 'chats', kind: 'int', label: 'Steps per goal',
     desc: 'How many rounds of tool calls all the turns of one goal may make together before the goal pauses (1 to 10000).',
     placeholder: '400', default: 400, min: 1, max: 10000, apply: 'live' },
-  // The loops of the chats (core/config/runtime_settings_registry.go; read at
-  // each use, so live).
-  { key: 'chats_loop_min_interval', group: 'tools', was: 'chats', kind: 'duration', label: 'Shortest loop interval',
-    desc: 'How often a loop of a chat may run at most, for example 1m. It is also the shortest wait a loop that sets its own pace may ask for. From 30s to 24h.',
-    placeholder: '1m', default: '1m', apply: 'live' },
-  { key: 'chats_loop_max_runs', group: 'tools', was: 'chats', kind: 'int', label: 'Runs per loop',
-    desc: 'A loop ends by itself after this many runs (1 to 10000).',
-    placeholder: '100', default: 100, min: 1, max: 10000, apply: 'live' },
-  { key: 'chats_loop_max_per_chat', group: 'tools', was: 'chats', kind: 'int', label: 'Loops per chat',
-    desc: 'How many loops one chat may have at once (1 to 20). Loops that ended do not count.',
-    placeholder: '3', default: 3, min: 1, max: 20, apply: 'live' },
-  { key: 'chats_loop_max_per_user', group: 'tools', was: 'chats', kind: 'int', label: 'Loops per user',
-    desc: 'How many loops one user may have at once, over all their chats (1 to 200).',
-    placeholder: '10', default: 10, min: 1, max: 200, apply: 'live' },
-  { key: 'chats_loop_daily_runs', group: 'tools', was: 'chats', kind: 'int', label: 'Loop runs per day',
-    desc: 'How many loop runs one user may start in a day (UTC), over all their loops. After that the loops wait for the next day.',
-    placeholder: '200', default: 200, min: 1, max: 100000, apply: 'live' },
+  // The triggers of the chats (core/config/runtime_settings_registry.go; read
+  // at each use, so live).
+  { key: 'chats_trigger_run_limit', group: 'tools', was: 'chats', kind: 'duration', label: 'Trigger run time limit',
+    desc: 'The longest one run of a trigger may take, for example 15m. A run that takes longer is stopped and fails. From 1m to 24h.',
+    placeholder: '15m', default: '15m', apply: 'live' },
+  { key: 'chats_trigger_max_per_user', group: 'tools', was: 'chats', kind: 'int', label: 'Triggers per user',
+    desc: 'How many triggers one user may have at once (1 to 1000). A user who has more already keeps them but cannot add another.',
+    placeholder: '50', default: 50, min: 1, max: 1000, apply: 'live' },
+  { key: 'chats_trigger_max_daily_cap', group: 'tools', was: 'chats', kind: 'int', label: 'Highest daily limit of a trigger',
+    desc: 'The most runs a day that one trigger may be set to (1 to 1000). A trigger set higher runs at this limit.',
+    placeholder: '1000', default: 1000, min: 1, max: 1000, apply: 'live' },
+  // The agent runs of add-ons (core/config/runtime_settings_registry.go; read
+  // at each start, so live).
+  { key: 'chats_addon_runs_per_hour', group: 'tools', was: 'chats', kind: 'int', label: 'Add-on agent runs per hour',
+    desc: 'How many runs of agents one add-on may start in an hour for one person (1 to 1000). All the agents the person lets it run share this number. An agent has no hourly limit of its own. A run that waits counts when it starts.',
+    placeholder: '120', default: 120, min: 1, max: 1000, apply: 'live' },
+  { key: 'chats_agent_runs_at_once', group: 'tools', was: 'chats', kind: 'int', label: 'Agent runs at once',
+    desc: 'How many runs of agents may be going at the same time on this server, from chats, triggers and add-ons, for all people (1 to 1000). It is also the most that an agent can be set to in its own Runs at once. A further run waits until one ends.',
+    placeholder: '32', default: 32, min: 1, max: 1000, apply: 'live' },
+  { key: 'chats_addon_runs_at_once', group: 'tools', was: 'chats', kind: 'int', label: 'Add-on agent runs at once',
+    desc: 'How many runs of agents one add-on may have going at the same time for one person (1 to 32). It works inside Agent runs at once and inside the Runs at once of each agent: the lowest number decides. A further run waits until one ends.',
+    placeholder: '4', default: 4, min: 1, max: 32, apply: 'live' },
+  { key: 'chats_addon_tool_calls_per_hour', group: 'tools', was: 'chats', kind: 'int', label: 'Add-on tool calls per hour',
+    desc: 'How many reading tools one add-on may call directly in an hour for one person who lets it (1 to 10000).',
+    placeholder: '600', default: 600, min: 1, max: 10000, apply: 'live' },
+  { key: 'chats_addon_tool_calls_at_once', group: 'tools', was: 'chats', kind: 'int', label: 'Add-on tool calls at once',
+    desc: 'How many of those calls may be going at the same time (1 to 32). A further call is refused until one ends.',
+    placeholder: '4', default: 4, min: 1, max: 32, apply: 'live' },
+  // The approvals of the automations (core/config/runtime_settings_registry.go;
+  // read before each step of a run, so live).
+  { key: 'automations_skip_approvals', group: 'tools', was: 'chats', kind: 'bool', label: 'Automations run without approval',
+    desc: 'Let every automation send and delete without asking a person first. The steps that would ask run at once, each automation that would have asked says so, and each skipped approval is written to the log of its run. Off by default: keep it off unless nobody else uses this server.',
+    default: false, fallback: false, apply: 'live' },
   { key: 'chats_egress_audit_days', group: 'tools', was: 'chats', kind: 'int', label: 'Command audit retention',
     desc: 'How many days the audit of the network requests of isolated commands and the audit of the commands run on this machine keep a line, from 1 to 365.',
     default: 30, fallback: 30, emptyIsDefault: true, min: 1, max: 365, unit: 'days', apply: 'live' },
+  // The loops of the chats (core/config/runtime_settings_registry.go; read at
+  // each use, so live). Three limits show first; the rest sit under the
+  // block's Advanced disclosure (see layoutFields). Waits count as loops.
+  { key: 'chats_loop_min_interval', group: 'tools', was: 'chats', block: 'loops', kind: 'duration', label: 'Shortest interval',
+    desc: 'How often a loop may run at most, and how often a wait may check, for example 1m. It is also the shortest wait a loop that sets its own pace may ask for. From 30s to 24h.',
+    placeholder: '1m', default: '1m', apply: 'live' },
+  { key: 'chats_loop_daily_runs', group: 'tools', was: 'chats', block: 'loops', kind: 'int', label: 'Loop runs per day',
+    desc: 'How many loop runs one user may start in a day (UTC), over all their loops. The wake-up of a wait counts as a run. After that the loops wait for the next day.',
+    placeholder: '200', default: 200, min: 1, max: 100000, apply: 'live' },
+  { key: 'chats_loop_max_per_chat', group: 'tools', was: 'chats', block: 'loops', kind: 'int', label: 'Loops and waits per chat',
+    desc: 'How many loops and waits one chat may have at once (1 to 20). Waits count too. Loops and waits that ended do not count.',
+    placeholder: '3', default: 3, min: 1, max: 20, apply: 'live' },
+  { key: 'chats_loop_max_per_user', group: 'tools', was: 'chats', block: 'loops', advanced: true, kind: 'int', label: 'Loops and waits per user',
+    desc: 'How many loops and waits one user may have at once, over all their chats (1 to 200).',
+    placeholder: '10', default: 10, min: 1, max: 200, apply: 'live' },
+  { key: 'chats_loop_max_runs', group: 'tools', was: 'chats', block: 'loops', advanced: true, kind: 'int', label: 'Runs per loop',
+    desc: 'A loop ends by itself after this many runs (1 to 10000). In a chat of a messaging app, a trigger, a job or a page, a loop ends after a fifth of this, at least 1.',
+    extra: (settings) => {
+      const v = Number(getValue(FIELD_BY_KEY.chats_loop_max_runs, settings))
+      const n = v >= 1 ? v : 100
+      const times = (x) => (x === 1 ? 'once' : `${x} times`)
+      return `With ${n}: a loop in your own chat runs at most ${times(n)}, and in a chat of a messaging app, a trigger, a job or a page at most ${times(systemLoopRuns(n))}.`
+    },
+    placeholder: '100', default: 100, min: 1, max: 10000, apply: 'live' },
+  { key: 'chats_loop_daily_script_checks', group: 'tools', was: 'chats', block: 'loops', advanced: true, kind: 'int', label: 'Command checks per day',
+    desc: 'How many checks of waits that run a command one user may spend in a day (UTC), over all their waits (1 to 100000). A check runs the command and calls no model. When the budget is used up, the wait ends and the model is told.',
+    placeholder: '1500', default: 1500, min: 1, max: 100000, apply: 'live' },
   { key: 'chats_egress_allow_private', group: 'tools', was: 'chats', kind: 'bool', label: 'Isolated commands may reach private networks',
     desc: 'Let a host that an administrator allowed reach addresses inside your network. A preset alone never does; the metadata and server addresses stay refused.',
     default: false, fallback: false, apply: 'live', custom: 'tools' },
   { key: 'shared_pages_enabled', group: 'agents', was: 'chats', kind: 'bool', label: 'Shared pages',
     desc: 'Let users open the pages of the shared folders they have access to. Each user still allows each page before it runs. Turning it off stops open shared pages at their next action; the files are kept.',
     default: true, fallback: true, apply: 'live' },
-  { key: 'localai_assistant_enabled', group: 'agents', was: 'assistant', kind: 'bool', label: 'LocalAI Assistant',
-    desc: 'Let admins start a chat from the Home page that has the tools to manage this instance (install models and backends, change settings). Turning it off hides the entry and ends the tools in existing assistant chats.',
+  { key: 'home_page_area_enabled', group: 'agents', was: 'chats', kind: 'bool', label: 'Page area on Home',
+    desc: 'Let users show one of their pages below the composer on Home. Turning it off hides the area for everyone and says why there; the Home layouts and the pages are kept.',
     default: true, fallback: true, apply: 'live' },
   { key: 'open_responses_store_ttl', group: 'agents', was: 'responses', kind: 'duration', label: 'Response Store TTL', allowZero: true,
     desc: 'How long stored responses are kept, for example 1h or 30m. 0 means they never expire.', placeholder: '1h', default: '0', apply: 'live' },
 
   // ---- Swarm and sharing ---------------------------------------------------
-  { key: 'p2p_token', group: 'swarm', was: 'p2p', kind: 'token', label: 'P2P Token', sensitive: true, apply: 'live', default: '',
-    desc: 'Generate a new token or paste an existing one to join a network. An empty token stops P2P.',
-    note: 'The peer-to-peer stack restarts.' },
-  { key: 'p2p_network_id', group: 'swarm', was: 'p2p', kind: 'text', label: 'P2P Network ID',
-    desc: 'Network identifier for grouping instances.', placeholder: 'Network ID', default: '', apply: 'live',
-    note: 'The peer-to-peer stack restarts.' },
-  { key: 'federated', group: 'swarm', was: 'p2p', kind: 'bool', label: 'Federated Mode',
-    desc: 'Enable federated instance mode for load balancing.', default: false, apply: 'live',
-    note: 'The peer-to-peer stack restarts.' },
   { key: 'distributed_disk_headroom_check', group: 'swarm', was: 'distributed', kind: 'bool', label: 'Disk headroom check',
     desc: 'Reject worker nodes that lack free space for the model, at scheduling time instead of partway through staging. Free space is measured on each worker and compared with the model size plus a small margin. Off restores selection that ignores free disk; the check still runs and warns when it would have rejected every node.',
     default: true, fallback: true, apply: 'live' },
@@ -517,19 +672,74 @@ export function isChanged(field, s) {
 
 // ---- Search ------------------------------------------------------------------
 
-export function groupOf(id) { return GROUPS.find(g => g.id === id) }
+// The Add-ons group is not in GROUPS: the Settings page draws it after them,
+// and it holds the add-on settings (auto_upgrade_addons) that used to sit in
+// "Backends and galleries".
+export const ADDONS_GROUP_INFO = { id: 'addons', label: 'Add-ons', hint: 'Updates and limits that apply to add-ons' }
+export function groupOf(id) { return GROUPS.find(g => g.id === id) || (id === ADDONS_GROUP_INFO.id ? ADDONS_GROUP_INFO : undefined) }
 
 // Fields matching every word of the query, by name, description, wire key, the
 // group, the old section name, and the current value of a short text.
-export function searchFields(query, settings) {
+// The run limit of a loop in a chat of a messaging app, a trigger, a job or a
+// page: a fifth of chats_loop_max_runs, at least 1 (maxRunsFor in
+// core/services/studio/looptools.go).
+export function systemLoopRuns(maxRuns) {
+  const n = Number(maxRuns) || 0
+  return Math.max(1, Math.floor(n / 5))
+}
+
+// The blocks of related fields inside a group. A block has a heading, and
+// its advanced fields go in a disclosure right after its other fields.
+export const BLOCKS = {
+  loops: { label: 'Loops and waits', advanced: 'Advanced loop limits' },
+  promptCache: { label: 'Disk prompt cache', advanced: 'Advanced disk cache limits' },
+}
+
+// The order a group draws its fields in: each field as { field }, and after
+// the last plain field of a block, its advanced fields as
+// { block, advanced: [fields] }. A block with no plain field still gets its
+// disclosure, where its first field would be.
+export function layoutFields(fields) {
+  const out = []
+  const advancedOf = new Map()
+  for (const f of fields) {
+    if (f.block && f.advanced) {
+      if (!advancedOf.has(f.block)) advancedOf.set(f.block, [])
+      advancedOf.get(f.block).push(f)
+    }
+  }
+  const lastPlain = new Map()
+  fields.forEach((f, i) => { if (f.block && !f.advanced) lastPlain.set(f.block, i) })
+  const placed = new Set()
+  fields.forEach((f, i) => {
+    if (f.block && f.advanced) {
+      if (!lastPlain.has(f.block) && !placed.has(f.block)) {
+        out.push({ block: f.block, advanced: advancedOf.get(f.block) })
+        placed.add(f.block)
+      }
+      return
+    }
+    out.push({ field: f })
+    if (f.block && lastPlain.get(f.block) === i && advancedOf.has(f.block)) {
+      out.push({ block: f.block, advanced: advancedOf.get(f.block) })
+      placed.add(f.block)
+    }
+  })
+  return out
+}
+
+// `localize` gives a translated field, so a search also finds a setting by the
+// words the person reads on screen.
+export function searchFields(query, settings, localize = f => f) {
   const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean)
   if (!words.length) return []
   return FIELDS.filter(field => {
     const wire = field.asset ? `asset ${field.asset}` : field.key
     const value = field.kind === 'text' || field.kind === 'duration' || field.kind === 'int'
       ? String(getValue(field, settings) ?? '') : ''
+    const shown = localize(field)
     const hay = [
-      field.label, field.desc, wire, wire.replace(/_/g, ' '),
+      field.label, field.desc, shown.label, shown.desc, shown.where, wire, wire.replace(/_/g, ' '),
       groupOf(field.group)?.label, OLD_SECTIONS[field.was], value,
     ].join(' ').toLowerCase()
     return words.every(w => hay.includes(w))

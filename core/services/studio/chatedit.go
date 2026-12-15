@@ -95,6 +95,55 @@ func (s *Service) Regenerate(ctx context.Context, user, conv string) (SendResult
 	})
 }
 
+// Resume goes on with a turn that failed or was interrupted (a restart ended
+// it), from where it stopped. The
+// transcript stays as it is, with the steps the failed turn finished and the
+// reason at its end; the model keeps its own state, so a tool call that has
+// its result is not made again and a summary of the context stays. Messages
+// that wait for the chat go first, as in any new turn. It does nothing, and
+// says so with Started false, when the chat is not at a failed or interrupted turn: another
+// click or another window may have resumed it already, and a second run would
+// answer the same failure twice.
+func (s *Service) Resume(ctx context.Context, user, conv string) (SendResult, error) {
+	p := principal(user)
+	rec, err := s.getChatEffective(ctx, p, conv)
+	if err != nil {
+		return SendResult{}, err
+	}
+	if rec.Kind == session.KindSubAgent {
+		return SendResult{}, ErrSubAgentReadOnly
+	}
+	unlock := s.lock(key(p, conv))
+	defer unlock()
+	// A turn of this process that the store already counts as dead (its claim
+	// was reaped) may still be unwinding. Its end releases the chat by key, so a
+	// resume that started now would be ended by it: wait until it is gone.
+	s.mu.Lock()
+	_, local := s.runs[key(p, conv)]
+	s.mu.Unlock()
+	if local {
+		return SendResult{}, nil
+	}
+	info, err := s.d.Store.Turn(ctx, p, conv)
+	if err != nil {
+		return SendResult{}, err
+	}
+	if info.Running || (info.Last != store.TurnFailed && info.Last != store.TurnInterrupted) {
+		return SendResult{}, nil
+	}
+	runID := newID()
+	if err := s.d.Store.ClaimTurn(ctx, p, conv, runID); err != nil {
+		if errors.Is(err, store.ErrTurnRunning) {
+			return SendResult{}, nil
+		}
+		return SendResult{}, err
+	}
+	if err := s.startClaimed(ctx, p, conv, runID, session.Message{Resume: true}); err != nil {
+		return SendResult{}, err
+	}
+	return SendResult{Started: true}, nil
+}
+
 // EditAndRerun replaces the user message with sequence number seq by text,
 // removes everything after it and starts a new turn.
 func (s *Service) EditAndRerun(ctx context.Context, user, conv string, seq int64, text string) (SendResult, error) {
@@ -121,7 +170,7 @@ func (s *Service) EditAndRerun(ctx context.Context, user, conv string, seq int64
 // turn, all under one turn claim so that nothing starts between the cut and
 // the turn.
 func (s *Service) rerun(ctx context.Context, p, conv string, pick func([]session.Entry) (keep int64, msg session.Message, err error)) (SendResult, error) {
-	rec, err := s.d.Store.GetChat(ctx, p, conv)
+	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil {
 		return SendResult{}, err
 	}
@@ -194,7 +243,7 @@ func (s *Service) cut(ctx context.Context, p, conv string, pick func([]session.E
 			kept = append(kept, e)
 		}
 	}
-	rec, err := s.d.Store.GetChat(ctx, p, conv)
+	rec, err := s.getChatEffective(ctx, p, conv)
 	if err != nil {
 		return session.Message{}, err
 	}
@@ -210,9 +259,21 @@ func (s *Service) cut(ctx context.Context, p, conv string, pick func([]session.E
 // upTo 0 the whole transcript is copied. The new chat has no folder and no
 // pending messages; the next message starts it.
 func (s *Service) Fork(ctx context.Context, user, conv string, upTo int64, title string) (session.ChatRecord, error) {
+	if err := s.refuseIncognito(conv); err != nil {
+		// A fork would be a kept copy of the incognito chat.
+		return session.ChatRecord{}, err
+	}
 	p := principal(user)
-	src, err := s.d.Store.GetChat(ctx, p, conv)
+	// The stored record: the fork copies what the chat chose, never the tools
+	// its project attaches (the fork reads those from the project itself).
+	src, err := s.getChatRaw(ctx, p, conv)
 	if err != nil {
+		return session.ChatRecord{}, err
+	}
+	// A chat of a project agent is not copied while its project is not
+	// available: the copy would be a chat of that agent made without the check
+	// every new chat of it gets.
+	if _, _, err := s.chatScopes(ctx, src, false); errors.Is(err, ErrProjectUnavailable) {
 		return session.ChatRecord{}, err
 	}
 	entries, err := s.d.Store.Entries(ctx, conv, 0, 0)
@@ -221,7 +282,14 @@ func (s *Service) Fork(ctx context.Context, user, conv string, upTo int64, title
 	}
 	var kept []session.Entry
 	for _, e := range entries {
-		if (upTo == 0 || e.Seq <= upTo) && e.Role != session.RoleCheckpoint && e.Role != session.RoleGoal {
+		if (upTo == 0 || e.Seq <= upTo) && e.Role != session.RoleCheckpoint && e.Role != session.RoleGoal && e.Role != session.RoleFailure && !session.DisplayOnly(e.Role) {
+			if e.Addon != nil && len(e.Addon.Actions) > 0 {
+				// The actions belong to the source chat: a copy cannot answer
+				// them.
+				m := *e.Addon
+				m.Actions = nil
+				e.Addon = &m
+			}
 			kept = append(kept, e)
 		}
 	}
@@ -236,6 +304,25 @@ func (s *Service) Fork(ctx context.Context, user, conv string, upTo int64, title
 		ID: newID(), Principal: p, Title: title, Created: now, Updated: now, Kind: session.KindChat,
 		Model: src.Model, AgentID: src.AgentID, Assistant: src.Assistant, Settings: src.Settings,
 		Egress: forkEgress(src.Egress),
+		// The fork of a fenced chat is fenced: the mark keeps it from the
+		// whole home if its agent is deleted later.
+		ScopedAgent: src.ScopedAgent || s.chatFenced(ctx, src),
+		// A limit, not a link: the fork keeps it whatever the project says.
+		Collections: slices.Clone(src.Collections),
+	}
+	// The fork stays in the project of its source and reads the same pulled
+	// projects, unless the source is fenced: a stale project of a fenced chat
+	// is not carried on.
+	if !s.chatFenced(ctx, src) {
+		rec.ProjectID = src.ProjectID
+		rec.PulledProjects = slices.Clone(src.PulledProjects)
+	} else if pag, ok, err := s.projectAgentOf(ctx, src); err != nil {
+		return session.ChatRecord{}, err
+	} else if ok && pag.ID == src.AgentID {
+		// The chat of a project agent belongs to the project of its agent,
+		// from the record of the agent and never from the record of the
+		// source, so the fork is listed and counted with the project.
+		rec.ProjectID = pag.ProjectID
 	}
 	if err := s.d.Store.CreateChat(ctx, rec); err != nil {
 		return session.ChatRecord{}, err
@@ -256,7 +343,7 @@ func (s *Service) Fork(ctx context.Context, user, conv string, upTo int64, title
 		off []string
 		fn  func(context.Context, string, string, []string) error
 	}{
-		{src.SkillsOff, s.d.Store.SetSkillsOff}, {src.AddonsOff, s.d.Store.SetAddonsOff}, {src.McpOff, s.d.Store.SetMcpOff},
+		{src.SkillsOff, s.d.Store.SetSkillsOff}, {src.AddonsOff, s.d.Store.SetAddonsOff}, {src.McpOff, s.d.Store.SetMcpOff}, {src.PluginsOff, s.d.Store.SetPluginsOff},
 		{src.BuiltinsOff, s.d.Store.SetBuiltinsOff}, {src.BuiltinsOn, s.d.Store.SetBuiltinsOn},
 	} {
 		if len(set.off) == 0 {
@@ -275,5 +362,5 @@ func (s *Service) Fork(ctx context.Context, user, conv string, upTo int64, title
 	if err := s.d.Store.UpdateChat(ctx, rec); err != nil {
 		return fail(err)
 	}
-	return s.d.Store.GetChat(ctx, p, rec.ID)
+	return s.getChatEffective(ctx, p, rec.ID)
 }

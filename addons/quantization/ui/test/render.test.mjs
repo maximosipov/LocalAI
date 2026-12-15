@@ -4,6 +4,13 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { load, draw, here, React } from './load.mjs'
 
+test('render: quantization uses the Chinese bundle registered with the host', async () => {
+  const { mod, sdk } = await load({ language: () => 'zh-CN' })
+  const addon = await mod.createAddon(sdk)
+  assert.match(draw(addon, { page: 'jobs', path: '' }), /量化/)
+  assert.equal(mod.__ctxFor(sdk).t('run.unknownPercent'), '尚未报告进度')
+})
+
 test('render: createAddon returns a page component and dispose', async () => {
   const { mod, sdk, controller } = await load()
   const addon = await mod.createAddon(sdk)
@@ -25,7 +32,7 @@ test('render: the manifest declares one page, the main page, SDK 2 and no naviga
   assert.deepEqual(m.capabilities.ui.pages, ['jobs'])
   assert.equal(m.capabilities.ui.mainPage, 'jobs')
   assert.deepEqual(m.capabilities.ui.sdk, { min: 2, max: 2 })
-  assert.equal(m.capabilities.ui.title, 'Quantization')
+  assert.equal(m.capabilities.ui.title.en, 'Quantization')
   assert.equal(m.capabilities.ui.hub, undefined)
 })
 

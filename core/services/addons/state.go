@@ -63,6 +63,11 @@ type LifecycleCommand struct {
 	// Downgrade confirms that a local file may install an older version than
 	// the one installed. Without it such a file is refused.
 	Downgrade bool `json:",omitempty"`
+	// MoveFrom turns an install or upgrade into the administrator's move of
+	// the data of an unsigned upload to a signed library package. It is the
+	// fingerprint of the package the confirmation showed as the previous one.
+	// Like Approval it is set only for a person's own browser session.
+	MoveFrom string `json:",omitempty"`
 }
 
 // HostApproval binds an approval to one staged package and one revision of the
@@ -71,10 +76,37 @@ type LifecycleCommand struct {
 // administrator saw. Nonce proves the preview was shown to this session; the
 // owner does not store it.
 type HostApproval struct {
-	Digest   string
-	Ops      []string
-	Revision uint64
-	Nonce    string `json:"-"`
+	PublisherDecision     string `json:"publisherDecision,omitempty"`
+	ApproveLibrarySources bool   `json:",omitempty"`
+	// The owner records the source and signer shown in the preview. A locked
+	// install must match those against the verified receipt, including the URL
+	// fingerprint: the same source ID can point to another library.
+	ReviewedSourceFingerprint string `json:",omitempty"`
+	ReviewedSourceID          string `json:",omitempty"`
+	ReviewedSigner            string `json:",omitempty"`
+	ReviewedOfficial          bool   `json:",omitempty"`
+	Digest                    string
+	Ops                       []string
+	Revision                  uint64
+	Nonce                     string `json:"-"`
+	// FromIndex says the administrator reviewed the host operations that the
+	// library index lists for the release, not those of a staged package.
+	// Reviewed is that list. The owner sets both from its own record of the
+	// preview, never from a request. The install then refuses, as stale, a
+	// verified manifest that requests an operation outside Reviewed, so the
+	// administrator is asked again and nothing is granted silently.
+	FromIndex bool     `json:",omitempty"`
+	Reviewed  []string `json:",omitempty"`
+	// Unpinned says the index gave no digest (a mutable entry), so the
+	// review binds the operations, not the package digest. It is valid only
+	// with FromIndex and does not waive the locked source checks.
+	Unpinned bool `json:",omitempty"`
+	// SandboxDefaults binds a preview with preselected egress to a fresh,
+	// verified official install, including when the index was unpinned.
+	SandboxDefaults bool `json:",omitempty"`
+	// AcknowledgeUnsigned says the administrator confirmed, in their browser,
+	// that they trust an unsigned file that asks for control of the instance.
+	AcknowledgeUnsigned bool `json:",omitempty"`
 }
 
 // same reports whether two commands are the same request, for the replay of an
@@ -88,7 +120,10 @@ func (c LifecycleCommand) same(o LifecycleCommand) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	return a.Digest == b.Digest && a.Revision == b.Revision && slices.Equal(a.Ops, b.Ops)
+	return a.PublisherDecision == b.PublisherDecision && a.ApproveLibrarySources == b.ApproveLibrarySources && a.ReviewedSourceFingerprint == b.ReviewedSourceFingerprint && a.ReviewedSourceID == b.ReviewedSourceID &&
+		a.ReviewedSigner == b.ReviewedSigner && a.ReviewedOfficial == b.ReviewedOfficial &&
+		a.Digest == b.Digest && a.Revision == b.Revision && slices.Equal(a.Ops, b.Ops) &&
+		a.SandboxDefaults == b.SandboxDefaults && a.AcknowledgeUnsigned == b.AcknowledgeUnsigned && a.FromIndex == b.FromIndex && a.Unpinned == b.Unpinned && slices.Equal(a.Reviewed, b.Reviewed)
 }
 
 type OperationStatus struct {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,14 +38,17 @@ type jsonStore struct {
 	mu    sync.Mutex
 	dir   string // empty: memory only
 	chats map[string]*chatSlot
+	// claimMu makes the count of the claims and a limited claim one step.
+	claimMu sync.Mutex
 }
 
 // chatSlot is one chat with its lock. gone is set, under the lock, when the
 // chat is deleted, so a caller that found the slot before the delete and
 // waited for the lock sees that it is gone.
 type chatSlot struct {
-	mu   sync.Mutex
-	gone bool
+	outputs map[string][]byte // memory-only store
+	mu      sync.Mutex
+	gone    bool
 	chatState
 }
 
@@ -60,6 +64,19 @@ type chatState struct {
 	RunSince    time.Time          `json:"run_since,omitempty"`
 	RunBeat     time.Time          `json:"run_beat,omitempty"`
 	Last        TurnStatus         `json:"last,omitempty"`
+	// The place of the chat in the line of an agent at its limit (JoinWaitLine).
+	WaitAgent string    `json:"wait_agent,omitempty"`
+	WaitSince time.Time `json:"wait_since,omitempty"`
+	// The resume fields of an interrupted turn (see TurnInfo).
+	ResumeAttempts  int       `json:"resume_attempts,omitempty"`
+	InterruptedAt   time.Time `json:"interrupted_at,omitempty"`
+	ResumeNotBefore time.Time `json:"resume_not_before,omitempty"`
+	// The text of the assistant message being written (session.PartialStore).
+	PartialText string `json:"partial_text,omitempty"`
+	PartialTurn int    `json:"partial_turn,omitempty"`
+	// Owner is the instance that runs the turn (SetTurnOwner). It is kept in
+	// memory only (see SetTurnOwner).
+	Owner string `json:"-"`
 
 	entries []session.Entry
 }
@@ -99,6 +116,7 @@ func NewJSON(dir string) (Store, error) {
 		if c.Run != "" {
 			// The process that held the claim is gone; the turn did not finish.
 			c.Run, c.Last = "", TurnInterrupted
+			c.markInterrupted(time.Now().UTC(), ResumeBackoff(c.ResumeAttempts))
 			// Nothing goes on with the goal of that turn by itself: the
 			// person sees it paused and resumes it.
 			if g := c.Rec.Goal; g != nil && g.State == session.GoalActive {
@@ -437,6 +455,7 @@ func (s *jsonStore) CreateChat(_ context.Context, rec session.ChatRecord) error 
 	c.Rec.HarnessState = nil
 	c.Rec.Egress = rec.Egress.Clone()
 	c.Rec.Goal = rec.Goal.Clone()
+	c.Rec.Dock = rec.Dock.Clone()
 	if len(rec.HarnessState) > 0 {
 		if err := s.writeState(&c, rec.HarnessState); err != nil {
 			return err
@@ -469,9 +488,14 @@ func cloneRec(r session.ChatRecord) session.ChatRecord {
 	r.SkillsOff = append([]string(nil), r.SkillsOff...)
 	r.AddonsOff = append([]string(nil), r.AddonsOff...)
 	r.McpOff = append([]string(nil), r.McpOff...)
+	r.PluginsOff = append([]string(nil), r.PluginsOff...)
 	r.BuiltinsOff = append([]string(nil), r.BuiltinsOff...)
 	r.BuiltinsOn = append([]string(nil), r.BuiltinsOn...)
+	r.AllowedTools = append([]string(nil), r.AllowedTools...)
+	r.PulledProjects = append([]string(nil), r.PulledProjects...)
+	r.Collections = append([]string(nil), r.Collections...)
 	r.Connections = connsets.Clone(r.Connections)
+	r.Jobs = slices.Clone(r.Jobs)
 	if r.HostConsent != nil {
 		cp := *r.HostConsent
 		r.HostConsent = &cp
@@ -496,6 +520,7 @@ func cloneRec(r session.ChatRecord) session.ChatRecord {
 	r.HarnessState = append([]byte(nil), r.HarnessState...)
 	r.Egress = r.Egress.Clone()
 	r.Goal = r.Goal.Clone()
+	r.Dock = r.Dock.Clone()
 	return r
 }
 
@@ -591,6 +616,32 @@ func (s *jsonStore) SetConnections(_ context.Context, principal, id string, conn
 	return s.set(principal, id, func(next *chatState) { next.Rec.Connections = connsets.Clone(connections) })
 }
 
+func (s *jsonStore) SetProject(_ context.Context, principal, id, projectID string) error {
+	return s.set(principal, id, func(next *chatState) { next.Rec.ProjectID = projectID })
+}
+
+func (s *jsonStore) SetPulledProjects(_ context.Context, principal, id string, ids []string) error {
+	return s.set(principal, id, func(next *chatState) { next.Rec.PulledProjects = append([]string(nil), ids...) })
+}
+
+func (s *jsonStore) SetCollections(_ context.Context, principal, id string, names []string) error {
+	return s.set(principal, id, func(next *chatState) { next.Rec.Collections = append([]string(nil), names...) })
+}
+
+func (s *jsonStore) ListChatsInProject(_ context.Context, principal, projectID string, limit int) ([]session.ChatRecord, error) {
+	out := s.records(func(r session.ChatRecord) bool { return r.Principal == principal && r.ProjectID == projectID })
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Updated.Equal(out[j].Updated) {
+			return out[i].Updated.After(out[j].Updated)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func (s *jsonStore) SetScopedAgent(_ context.Context, principal, id string, scoped bool) error {
 	return s.set(principal, id, func(next *chatState) { next.Rec.ScopedAgent = scoped })
 }
@@ -637,6 +688,17 @@ func (s *jsonStore) UpdateEgress(_ context.Context, principal, id string, change
 	})
 }
 
+func (s *jsonStore) UpdateJobs(_ context.Context, principal, id string, change func([]session.JobStub) ([]session.JobStub, error)) error {
+	return s.edit(principal, id, func(next *chatState) error {
+		out, err := change(slices.Clone(next.Rec.Jobs))
+		if err != nil {
+			return err
+		}
+		next.Rec.Jobs = slices.Clone(out)
+		return nil
+	})
+}
+
 func (s *jsonStore) UpdateGoal(_ context.Context, principal, id string, change func(*session.Goal) (*session.Goal, error)) error {
 	return s.edit(principal, id, func(next *chatState) error {
 		g, err := change(next.Rec.Goal.Clone())
@@ -648,8 +710,23 @@ func (s *jsonStore) UpdateGoal(_ context.Context, principal, id string, change f
 	})
 }
 
+func (s *jsonStore) UpdateDock(_ context.Context, principal, id string, change func(*session.Dock) (*session.Dock, error)) error {
+	return s.edit(principal, id, func(next *chatState) error {
+		d, err := change(next.Rec.Dock.Clone())
+		if err != nil {
+			return err
+		}
+		next.Rec.Dock = d.Clone()
+		return nil
+	})
+}
+
 func (s *jsonStore) SetMcpOff(_ context.Context, principal, id string, off []string) error {
 	return s.set(principal, id, func(next *chatState) { next.Rec.McpOff = append([]string(nil), off...) })
+}
+
+func (s *jsonStore) SetPluginsOff(_ context.Context, principal, id string, off []string) error {
+	return s.set(principal, id, func(next *chatState) { next.Rec.PluginsOff = append([]string(nil), off...) })
 }
 
 func (s *jsonStore) ListChildren(_ context.Context, principal, parentID string) ([]session.ChatRecord, error) {
@@ -679,12 +756,55 @@ func (s *jsonStore) SetChatMeta(_ context.Context, principal, id string, m sessi
 	})
 }
 
+func (s *jsonStore) SavePartial(_ context.Context, id string, turn int, text string) error {
+	c, unlock, err := s.lock(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	next := c.chatState
+	next.PartialText, next.PartialTurn = session.CapPartial(text), turn
+	if err := s.save(&next); err != nil {
+		return err
+	}
+	c.PartialText, c.PartialTurn = next.PartialText, next.PartialTurn
+	return nil
+}
+
+func (s *jsonStore) TakePartial(_ context.Context, id string) (int, string, error) {
+	c, unlock, err := s.lock(id)
+	if err != nil {
+		return 0, "", err
+	}
+	defer unlock()
+	if c.PartialText == "" {
+		return 0, "", nil
+	}
+	next := c.chatState
+	next.PartialText, next.PartialTurn = "", 0
+	if err := s.save(&next); err != nil {
+		return 0, "", err
+	}
+	turn, text := c.PartialTurn, c.PartialText
+	c.PartialText, c.PartialTurn = "", 0
+	return turn, text, nil
+}
+
 func (s *jsonStore) TruncateEntries(_ context.Context, principal, id string, keep int64) error {
 	c, unlock, err := s.get(principal, id)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	// The text of an answer that was cut belongs to the lines that are gone.
+	if c.PartialText != "" {
+		next := c.chatState
+		next.PartialText, next.PartialTurn = "", 0
+		if err := s.save(&next); err != nil {
+			return err
+		}
+		c.PartialText, c.PartialTurn = "", 0
+	}
 	var kept []session.Entry
 	for _, e := range c.entries {
 		if e.Seq <= keep {
@@ -715,6 +835,11 @@ func (s *jsonStore) DeleteChat(_ context.Context, principal, id string) error {
 	}
 	defer unlock()
 	if s.dir != "" {
+		// This directory belongs exclusively to this generated chat ID. Remove it
+		// under the same slot lock that admits output publication, before the record.
+		if err := os.RemoveAll(s.file(id, ".outputs")); err != nil {
+			return err
+		}
 		files := []string{s.file(id, ".json"), s.file(id, ".entries")}
 		if c.StateGen > 0 {
 			files = append(files, s.stateFile(id, c.StateGen))
@@ -738,6 +863,9 @@ func (s *jsonStore) AppendEntry(_ context.Context, id string, e session.Entry) (
 		return 0, err
 	}
 	defer unlock()
+	return s.appendEntryLocked(id, c, e)
+}
+func (s *jsonStore) appendEntryLocked(id string, c *chatSlot, e session.Entry) (int64, error) {
 	// Continue after the last Seq, not the count: a skipped damaged line leaves a gap.
 	e.Seq = 1
 	if n := len(c.entries); n > 0 {
@@ -799,6 +927,16 @@ func (s *jsonStore) AppendEntries(_ context.Context, id string, entries []sessio
 	return nil
 }
 
+// LastEntries implements session.TailStore.
+func (s *jsonStore) LastEntries(_ context.Context, id string, n int) ([]session.Entry, error) {
+	c, unlock, err := s.lock(id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return slices.Clone(c.entries[max(0, len(c.entries)-n):]), nil
+}
+
 func (s *jsonStore) Entries(_ context.Context, id string, after int64, limit int) ([]session.Entry, error) {
 	c, unlock, err := s.lock(id)
 	if err != nil {
@@ -817,7 +955,11 @@ func (s *jsonStore) Entries(_ context.Context, id string, after int64, limit int
 	return out, nil
 }
 
-func (s *jsonStore) AddPending(_ context.Context, principal, id, text string) (Pending, error) {
+func (s *jsonStore) AddPending(ctx context.Context, principal, id, text string) (Pending, error) {
+	return s.AddPendingFrom(ctx, principal, id, text, nil)
+}
+
+func (s *jsonStore) AddPendingFrom(_ context.Context, principal, id, text string, sender *session.Sender) (Pending, error) {
 	c, unlock, err := s.get(principal, id)
 	if err != nil {
 		return Pending{}, err
@@ -825,7 +967,7 @@ func (s *jsonStore) AddPending(_ context.Context, principal, id, text string) (P
 	defer unlock()
 	next := c.chatState
 	next.NextPending++
-	p := Pending{ID: fmt.Sprintf("p%d", next.NextPending), Text: text, Seq: next.NextPending, At: time.Now().UTC()}
+	p := Pending{ID: fmt.Sprintf("p%d", next.NextPending), Text: text, Seq: next.NextPending, At: time.Now().UTC(), Sender: sender}
 	next.Pending = append(append([]Pending(nil), c.Pending...), p)
 	if err := s.save(&next); err != nil {
 		return Pending{}, err
@@ -988,10 +1130,228 @@ func (s *jsonStore) ClaimTurn(_ context.Context, principal, id, runID string) er
 	next := c.chatState
 	next.Run, next.RunSince = runID, time.Now().UTC()
 	next.RunBeat = next.RunSince
+	next.WaitAgent, next.WaitSince = "", time.Time{}
+	// A new turn starts the count of resumes again.
+	next.ResumeAttempts, next.InterruptedAt, next.ResumeNotBefore = 0, time.Time{}, time.Time{}
 	if err := s.save(&next); err != nil {
 		return err
 	}
 	c.Run, c.RunSince, c.RunBeat = next.Run, next.RunSince, next.RunBeat
+	c.WaitAgent, c.WaitSince = next.WaitAgent, next.WaitSince
+	c.ResumeAttempts, c.InterruptedAt, c.ResumeNotBefore = next.ResumeAttempts, next.InterruptedAt, next.ResumeNotBefore
+	return nil
+}
+
+// markInterrupted sets the resume fields of a chat that was just interrupted at
+// now; a negative delay schedules no resume.
+func (c *chatState) markInterrupted(now time.Time, delay time.Duration) {
+	c.InterruptedAt, c.ResumeNotBefore = now, time.Time{}
+	if delay >= 0 {
+		c.ResumeNotBefore = now.Add(delay)
+	}
+}
+
+// runCounts counts the claimed turns of agent and of all saved agents.
+func (s *jsonStore) runCounts(agent string) RunCount {
+	var c RunCount
+	for _, slot := range s.slots() {
+		slot.mu.Lock()
+		if !slot.gone && slot.Run != "" && slot.Rec.AgentID != "" && slot.Rec.Kind != session.KindSubAgent {
+			c.Server++
+			if slot.Rec.AgentID == agent {
+				c.Agent++
+			}
+		}
+		slot.mu.Unlock()
+	}
+	return c
+}
+
+func (s *jsonStore) RunsOf(_ context.Context, agent string) (RunCount, error) {
+	return s.runCounts(agent), nil
+}
+
+func (s *jsonStore) ClaimTurnFor(ctx context.Context, principal, id, runID string, l RunLimits) error {
+	if l.Agent == "" || (l.AgentAtOnce <= 0 && l.ServerAtOnce <= 0) {
+		return s.ClaimTurn(ctx, principal, id, runID)
+	}
+	// One limited claim at a time, so the count and the claim are one step.
+	s.claimMu.Lock()
+	defer s.claimMu.Unlock()
+	c, unlock, err := s.get(principal, id)
+	if err != nil {
+		return err
+	}
+	sub, claimed := c.Rec.Kind == session.KindSubAgent, c.Run != ""
+	unlock()
+	if claimed {
+		return ErrTurnRunning
+	}
+	if !sub {
+		n := s.runCounts(l.Agent)
+		if (l.AgentAtOnce > 0 && n.Agent >= l.AgentAtOnce) || (l.ServerAtOnce > 0 && n.Server >= l.ServerAtOnce) {
+			return ErrAgentBusy
+		}
+	}
+	if err := s.ClaimTurn(ctx, principal, id, runID); err != nil {
+		return err
+	}
+	return s.LeaveWaitLine(ctx, principal, id)
+}
+
+func (s *jsonStore) JoinWaitLine(_ context.Context, principal, id, agent string, max int, timeout time.Duration) (Waiter, error) {
+	s.claimMu.Lock()
+	defer s.claimMu.Unlock()
+	if c, unlock, err := s.get(principal, id); err != nil {
+		return Waiter{}, err
+	} else {
+		in, since := c.WaitAgent == agent, c.WaitSince
+		unlock()
+		if in && (timeout <= 0 || time.Since(since) < timeout) {
+			return Waiter{Principal: principal, ChatID: id, Agent: agent, Since: since}, nil
+		}
+	}
+	others := 0
+	for _, w := range s.waiters(agent) {
+		if w.ChatID != id && (timeout <= 0 || time.Since(w.Since) < timeout) {
+			others++
+		}
+	}
+	if max > 0 && others >= max {
+		return Waiter{}, ErrWaitLineFull
+	}
+	now := time.Now().UTC()
+	if err := s.set(principal, id, func(next *chatState) { next.WaitAgent, next.WaitSince = agent, now }); err != nil {
+		return Waiter{}, err
+	}
+	return Waiter{Principal: principal, ChatID: id, Agent: agent, Since: now}, nil
+}
+
+func (s *jsonStore) LeaveWaitLine(_ context.Context, principal, id string) error {
+	c, unlock, err := s.get(principal, id)
+	if err != nil {
+		return err
+	}
+	in := c.WaitAgent != ""
+	unlock()
+	if !in {
+		return nil
+	}
+	return s.set(principal, id, func(next *chatState) { next.WaitAgent, next.WaitSince = "", time.Time{} })
+}
+
+// waiters lists the chats in the line of agent, or of every agent when it is
+// empty, the oldest first.
+func (s *jsonStore) waiters(agent string) []Waiter {
+	var out []Waiter
+	for _, slot := range s.slots() {
+		slot.mu.Lock()
+		if !slot.gone && slot.WaitAgent != "" && (agent == "" || slot.WaitAgent == agent) {
+			out = append(out, Waiter{Principal: slot.Rec.Principal, ChatID: slot.Rec.ID, Agent: slot.WaitAgent, Since: slot.WaitSince})
+		}
+		slot.mu.Unlock()
+	}
+	sort.Slice(out, func(i, k int) bool {
+		if !out[i].Since.Equal(out[k].Since) {
+			return out[i].Since.Before(out[k].Since)
+		}
+		return out[i].ChatID < out[k].ChatID
+	})
+	return out
+}
+
+func (s *jsonStore) WaitLine(_ context.Context, agent string) ([]Waiter, error) {
+	return s.waiters(agent), nil
+}
+
+func (s *jsonStore) ClaimResume(_ context.Context, principal, id, runID string) error {
+	c, unlock, err := s.get(principal, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if c.Run != "" {
+		return ErrTurnRunning
+	}
+	now := time.Now().UTC()
+	if open, due := resumeOpen(c.ResumeAttempts, c.InterruptedAt, c.ResumeNotBefore, now); c.Last != TurnInterrupted || !open || !due {
+		return ErrNotResumable
+	}
+	next := c.chatState
+	next.Run, next.RunSince, next.RunBeat = runID, now, now
+	next.ResumeAttempts++
+	next.ResumeNotBefore = time.Time{}
+	if err := s.save(&next); err != nil {
+		return err
+	}
+	c.Run, c.RunSince, c.RunBeat = next.Run, next.RunSince, next.RunBeat
+	c.ResumeAttempts, c.ResumeNotBefore = next.ResumeAttempts, next.ResumeNotBefore
+	return nil
+}
+
+func (s *jsonStore) ListResumable(_ context.Context) ([]ResumableTurn, error) {
+	now := time.Now().UTC()
+	var out []ResumableTurn
+	for _, c := range s.slots() {
+		c.mu.Lock()
+		if open, due := resumeOpen(c.ResumeAttempts, c.InterruptedAt, c.ResumeNotBefore, now); !c.gone && c.Run == "" && c.Last == TurnInterrupted && open && due {
+			out = append(out, ResumableTurn{Principal: c.Rec.Principal, ChatID: c.Rec.ID, Attempts: c.ResumeAttempts, InterruptedAt: c.InterruptedAt})
+		}
+		c.mu.Unlock()
+	}
+	return out, nil
+}
+
+func (s *jsonStore) CancelResume(_ context.Context, principal, id string) error {
+	c, unlock, err := s.get(principal, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if c.ResumeNotBefore.IsZero() {
+		return nil
+	}
+	next := c.chatState
+	next.ResumeNotBefore = time.Time{}
+	if err := s.save(&next); err != nil {
+		return err
+	}
+	c.ResumeNotBefore = next.ResumeNotBefore
+	return nil
+}
+
+func (s *jsonStore) MarkInterrupted(_ context.Context, principal, id, runID string, delay time.Duration) error {
+	c, unlock, err := s.get(principal, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if c.Run == "" || c.Run != runID {
+		return ErrNotClaimed
+	}
+	next := c.chatState
+	next.Run, next.RunSince, next.RunBeat, next.Last = "", time.Time{}, time.Time{}, TurnInterrupted
+	next.markInterrupted(time.Now().UTC(), delay)
+	if err := s.save(&next); err != nil {
+		return err
+	}
+	c.Run, c.RunSince, c.RunBeat, c.Last = next.Run, next.RunSince, next.RunBeat, next.Last
+	c.InterruptedAt, c.ResumeNotBefore = next.InterruptedAt, next.ResumeNotBefore
+	return nil
+}
+
+func (s *jsonStore) SetTurnOwner(_ context.Context, principal, id, runID, instance string) error {
+	c, unlock, err := s.get(principal, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if c.Run == "" || c.Run != runID {
+		return ErrNotClaimed
+	}
+	// Not persisted, like the beat: the JSON store serves one process, and a
+	// restart of it interrupts every running turn anyway.
+	c.Owner = instance
 	return nil
 }
 
@@ -1037,6 +1397,7 @@ func (s *jsonStore) reapTurn(c *chatSlot, olderThan time.Time) (*ReapedTurn, err
 	}
 	next := c.chatState
 	next.Run, next.RunSince, next.RunBeat, next.Last = "", time.Time{}, time.Time{}, TurnInterrupted
+	next.markInterrupted(time.Now().UTC(), ResumeBackoff(c.ResumeAttempts))
 	// What a request took and nobody confirmed was lost with the frontend.
 	next.Pending = append([]Pending(nil), c.Pending...)
 	for i := range next.Pending {
@@ -1049,6 +1410,7 @@ func (s *jsonStore) reapTurn(c *chatSlot, olderThan time.Time) (*ReapedTurn, err
 	}
 	reaped := &ReapedTurn{Principal: c.Rec.Principal, ChatID: c.Rec.ID, RunID: c.Run}
 	c.Run, c.RunSince, c.RunBeat, c.Last, c.Pending = next.Run, next.RunSince, next.RunBeat, next.Last, next.Pending
+	c.InterruptedAt, c.ResumeNotBefore = next.InterruptedAt, next.ResumeNotBefore
 	return reaped, nil
 }
 
@@ -1063,10 +1425,16 @@ func (s *jsonStore) ReleaseTurn(_ context.Context, principal, id, runID string, 
 	}
 	next := c.chatState
 	next.Run, next.RunSince, next.RunBeat, next.Last = "", time.Time{}, time.Time{}, status
+	if status == TurnInterrupted {
+		next.markInterrupted(time.Now().UTC(), ResumeBackoff(c.ResumeAttempts))
+	} else {
+		next.InterruptedAt, next.ResumeNotBefore = time.Time{}, time.Time{}
+	}
 	if err := s.save(&next); err != nil {
 		return err
 	}
 	c.Run, c.RunSince, c.RunBeat, c.Last = next.Run, next.RunSince, next.RunBeat, next.Last
+	c.InterruptedAt, c.ResumeNotBefore = next.InterruptedAt, next.ResumeNotBefore
 	return nil
 }
 
@@ -1076,5 +1444,47 @@ func (s *jsonStore) Turn(_ context.Context, principal, id string) (TurnInfo, err
 		return TurnInfo{}, err
 	}
 	defer unlock()
-	return TurnInfo{Running: c.Run != "", RunID: c.Run, Since: c.RunSince, Beat: c.RunBeat, Last: c.Last}, nil
+	info := TurnInfo{Running: c.Run != "", RunID: c.Run, Since: c.RunSince, Beat: c.RunBeat, Last: c.Last,
+		ResumeAttempts: c.ResumeAttempts, InterruptedAt: c.InterruptedAt, ResumeNotBefore: c.ResumeNotBefore,
+		Owner: c.Owner}
+	if !info.Running && info.Last == TurnInterrupted {
+		info.WillResume, _ = resumeOpen(info.ResumeAttempts, info.InterruptedAt, info.ResumeNotBefore, time.Now().UTC())
+	}
+	return info, nil
+}
+
+func (s *jsonStore) HeldOutputResult(_ context.Context, principal, id string) (string, error) {
+	c, unlock, err := s.get(principal, id)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	for i := len(c.entries) - 1; i >= 0; i-- {
+		e := c.entries[i]
+		switch e.Role {
+		case session.RoleUser, session.RoleCleared:
+			return "", nil
+		case session.RoleTool:
+			if e.Note == session.NoteHeldOutput || strings.HasPrefix(e.Note, session.NoteHeldOutput+":") {
+				return e.Text, nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func (s *jsonStore) AppendOutputOnce(_ context.Context, user, id, op, text string) error {
+	c, unlock, err := s.get(user, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	note := session.NoteHeldOutput + ":" + op
+	for _, e := range c.entries {
+		if e.Role == session.RoleTool && e.Note == note {
+			return nil
+		}
+	}
+	_, err = s.appendEntryLocked(id, c, session.Entry{Role: session.RoleTool, Note: note, Text: text})
+	return err
 }

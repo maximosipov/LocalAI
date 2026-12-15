@@ -1,4 +1,6 @@
 import { test, expect } from './coverage-fixtures.js'
+import { adminItem, adminGroup, ADMIN_NAV } from './admin-nav.js'
+import { mockReadModel } from './operate-fixtures.js'
 
 // The Swarm Nodes page: a sortable table of the cluster, a map of the same
 // nodes, and the models running across them. Every call is stubbed, so the
@@ -39,73 +41,63 @@ const baseModels = [
   { id: 'r4', node_id: 'missing', model_name: 'Whisper large v3', replica_index: 0, address: '10.0.0.9:50101', state: 'loaded', in_flight: 0, backend_type: 'whisper', last_used: '2026-09-14T09:00:00Z' },
 ]
 
-const rows = page => page.locator('tbody tr[data-row]')
+const rows = page => page.locator('[data-row]')
+const rowOf = (page, name) => page.locator(`[data-row][data-entity="${name}"]`)
 
 test.describe('Swarm nodes: navigation', () => {
-  test('uses the standard Operate navigation at a desktop viewport', async ({ page }) => {
+  test('uses the Administration sidebar at a desktop viewport', async ({ page }) => {
     await mockFullOperateNavigation(page)
     await mockNodes(page, [baseNodes[0]])
     await page.goto('/app/nodes')
 
-    const primaryOperate = page.locator('.sidebar-nav a.nav-item', { hasText: 'Administration' })
-    await expect(primaryOperate).toBeVisible({ timeout: 15_000 })
-    await expect(primaryOperate).toHaveClass(/active/)
-
-    // Distributed mode on: Swarm replaces This machine, and owns the Nodes route.
-    const bar = page.locator('.hub-layout > .hub-bar .dk-hubtabs')
-    await expect(bar).toBeVisible()
-    await expect(bar.locator('[data-hub-tab="swarm"]')).toHaveAttribute('aria-current', 'page')
-    await expect(bar.locator('[data-hub-tab="machine"]')).toHaveCount(0)
-    await expect(bar.locator('a[href$="/swagger/index.html"]')).toHaveAttribute('target', '_blank')
-    const sub = page.locator('.hub-subnav')
-    for (const name of ['Nodes', 'Placement rules', 'Failover', 'P2P']) {
-      await expect(sub.getByRole('link', { name })).toBeVisible()
+    // Distributed mode on: the Cluster group replaces This machine, and owns the Nodes route.
+    const cluster = adminGroup(page, 'cluster')
+    await expect(cluster).toBeVisible({ timeout: 15_000 })
+    await expect(adminGroup(page, 'machine')).toHaveCount(0)
+    await expect(page.locator(`${ADMIN_NAV} a[href$="/swagger/index.html"]`)).toHaveAttribute('target', '_blank')
+    for (const name of ['Workers', 'Placement', 'Sharing']) {
+      await expect(cluster.getByRole('link', { name })).toBeVisible()
     }
-    await expect(sub.getByRole('link', { name: 'Nodes' })).toHaveAttribute('aria-current', 'page')
+    await expect(cluster.getByRole('link', { name: 'Workers' })).toHaveAttribute('aria-current', 'page')
   })
 
-  test('keeps the Swarm tab on a node detail page and on the add page', async ({ page }) => {
+  test('keeps the Workers item lit on a node detail page and on the add page', async ({ page }) => {
     await mockFullOperateNavigation(page)
     await mockNodes(page, [baseNodes[0]])
     for (const path of [`/app/nodes/${baseNodes[0].id}`, '/app/nodes/add']) {
       await page.goto(path)
-      await expect(page.locator('.dk-hubtabs [data-hub-tab="swarm"]')).toHaveAttribute('aria-current', 'page')
+      await expect(adminGroup(page, 'cluster').getByRole('link', { name: 'Workers' })).toHaveAttribute('aria-current', 'page')
     }
   })
 
-  test('uses the Operate tab bar on mobile', async ({ page }) => {
+  test('uses the Administration sidebar in the drawer on mobile', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 })
     await mockFullOperateNavigation(page)
     await mockNodes(page, [baseNodes[0]])
     await page.goto('/app/nodes')
 
     await page.getByRole('button', { name: 'Open menu' }).click()
-    await expect(page.locator('.sidebar-nav a.nav-item', { hasText: 'Administration' })).toBeVisible()
+    await expect(page.locator(ADMIN_NAV)).toBeVisible()
+    await adminItem(page, '/app/settings').scrollIntoViewIfNeeded()
+    await expect(adminItem(page, '/app/settings')).toBeInViewport()
     await page.getByRole('button', { name: 'Close menu' }).click()
-
-    const bar = page.locator('.hub-layout > .hub-bar .dk-hubtabs')
-    await expect(bar).toBeVisible()
-    expect((await bar.boundingBox()).width).toBeLessThanOrEqual(390)
-    await bar.locator('[data-hub-tab="settings"]').scrollIntoViewIfNeeded()
-    await expect(bar.locator('[data-hub-tab="settings"]')).toBeInViewport()
+    await expect(page.locator('.dk-hubtabs')).toHaveCount(0)
   })
 })
 
-test.describe('Swarm nodes: the table', () => {
+test.describe('Swarm nodes: the roster', () => {
   test('lists every node with its state in words and opens a node from its row', async ({ page }) => {
     await mockNodes(page)
     await page.goto('/app/nodes')
 
-    const table = page.getByRole('table', { name: /Nodes with their state/ })
-    await expect(table).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByTestId('nodes-table')).toBeVisible({ timeout: 15_000 })
     await expect(rows(page)).toHaveCount(3)
-    await expect(page.getByRole('row', { name: /atlas/ })).toContainText('Healthy')
-    await expect(page.getByRole('row', { name: /borealis/ })).toContainText('Waiting for approval')
-    await expect(page.getByRole('row', { name: /legacy/ })).toContainText('Offline')
-    await expect(page.getByRole('row', { name: /atlas/ })).toContainText('v3.9.0')
-    await expect(page.getByRole('link', { name: 'atlas' })).toHaveAttribute('href', '/app/nodes/n1')
+    await expect(rowOf(page, 'atlas')).toContainText('Healthy')
+    await expect(rowOf(page, 'borealis')).toContainText('Pending')
+    await expect(rowOf(page, 'legacy')).toContainText('Offline')
 
-    await page.getByRole('row', { name: /atlas/ }).locator('td').nth(2).click()
+    // The whole row is the link of the node.
+    await rowOf(page, 'atlas').getByTestId('row-gpu').click({ force: true })
     await expect(page).toHaveURL(/\/app\/nodes\/n1$/)
   })
 
@@ -118,27 +110,30 @@ test.describe('Swarm nodes: the table', () => {
 
     await needs.click()
     await expect(needs).toHaveAttribute('aria-pressed', 'true')
-    await expect(page.getByRole('row', { name: /borealis/ })).toBeVisible()
-    await expect(page.getByRole('row', { name: /legacy/ })).toBeVisible()
-    await expect(page.getByRole('row', { name: /atlas/ })).toHaveCount(0)
+    await expect(rowOf(page, 'borealis')).toBeVisible()
+    await expect(rowOf(page, 'legacy')).toBeVisible()
+    await expect(rowOf(page, 'atlas')).toHaveCount(0)
 
-    // Only the reasons that apply are offered.
-    await expect(page.getByRole('button', { name: /^Low models disk/ })).toBeVisible()
-    await expect(page.getByRole('button', { name: /^Not answering/ })).toBeVisible()
-    await page.getByRole('button', { name: /^Not answering/ }).click()
-    await expect(page.getByRole('row', { name: /legacy/ })).toBeVisible()
-    await expect(page.getByRole('row', { name: /borealis/ })).toHaveCount(0)
+    // Only the reasons that apply are offered, in the Filters popover.
+    await page.getByTestId('admin-filters-button').click()
+    const reason = page.getByLabel('Needs attention for')
+    await expect(reason.locator('option', { hasText: 'Low models disk' })).toHaveCount(1)
+    await reason.selectOption({ label: 'Not answering (1)' })
+    await expect(rowOf(page, 'legacy')).toBeVisible()
+    await expect(rowOf(page, 'borealis')).toHaveCount(0)
+    await reason.selectOption('')
+    await page.keyboard.press('Escape')
 
     await page.getByRole('button', { name: /^All/ }).click()
     await expect(rows(page)).toHaveCount(3)
   })
 
   test('says a low reading in the row and never flags a node that does not report', async ({ page }) => {
-    await mockNodes(page)
+    await mockNodes(page, baseNodes.map(node => (node.id === 'n2' ? { ...node, status: 'healthy' } : node)))
     await page.goto('/app/nodes')
-    await expect(page.getByRole('row', { name: /borealis/ })).toContainText('Low GPU memory', { timeout: 15_000 })
-    await expect(page.getByRole('row', { name: /atlas/ })).not.toContainText('Low')
-    await expect(page.getByRole('row', { name: /legacy/ })).not.toContainText('Low')
+    await expect(rowOf(page, 'borealis')).toContainText('Low GPU memory', { timeout: 15_000 })
+    await expect(rowOf(page, 'atlas')).not.toContainText('Low')
+    await expect(rowOf(page, 'legacy')).not.toContainText('Low')
   })
 
   test('searches, filters by state and type, sorts and groups', async ({ page }) => {
@@ -146,43 +141,33 @@ test.describe('Swarm nodes: the table', () => {
     await page.goto('/app/nodes')
     await expect(rows(page)).toHaveCount(3, { timeout: 15_000 })
 
-    await page.getByRole('searchbox', { name: 'Search nodes' }).fill('legacy')
+    await page.getByRole('searchbox', { name: 'Search workers' }).fill('legacy')
     await expect(rows(page)).toHaveCount(1)
-    await expect(page.getByRole('row', { name: /legacy/ })).toBeVisible()
-    await page.getByRole('searchbox', { name: 'Search nodes' }).fill('')
+    await expect(rowOf(page, 'legacy')).toBeVisible()
+    await page.getByRole('searchbox', { name: 'Search workers' }).fill('')
 
-    await page.getByLabel('Filter state').selectOption('pending')
+    await page.getByRole('button', { name: /^Pending/ }).click()
     await expect(rows(page)).toHaveCount(1)
-    await expect(page.getByRole('row', { name: /borealis/ })).toBeVisible()
-    await page.getByLabel('Filter state').selectOption('')
+    await expect(rowOf(page, 'borealis')).toBeVisible()
+    await page.getByRole('button', { name: /^All/ }).click()
+    await page.getByTestId('admin-filters-button').click()
     await page.getByLabel('Filter type').selectOption('agent')
     await expect(rows(page)).toHaveCount(1)
     await page.getByLabel('Filter type').selectOption('')
+    await page.keyboard.press('Escape')
 
-    const nodeHeader = page.getByRole('columnheader', { name: 'Node', exact: true })
-    await expect(nodeHeader).toHaveAttribute('aria-sort', 'ascending')
-    await nodeHeader.getByRole('button').click()
-    await expect(nodeHeader).toHaveAttribute('aria-sort', 'descending')
-    await expect(rows(page).first()).toContainText('legacy')
-    await page.getByRole('columnheader', { name: 'State' }).getByRole('button').click()
-    await expect(page.getByRole('columnheader', { name: 'State' })).toHaveAttribute('aria-sort', 'ascending')
-    await expect(nodeHeader).not.toHaveAttribute('aria-sort', /./)
+    const names = () => rows(page).evaluateAll(list => list.map(item => item.getAttribute('data-entity')))
+    expect(await names()).toEqual(['atlas', 'borealis', 'legacy'])
+    await page.getByRole('button', { name: 'Reverse the sort order' }).click()
+    await expect.poll(names).toEqual(['legacy', 'borealis', 'atlas'])
+    await page.locator('.admin-filters__sort select').selectOption('status')
+    await expect(page.locator('.admin-filters__sort select')).toHaveValue('status')
 
+    await page.getByTestId('admin-filters-button').click()
     await page.getByLabel('Group nodes').selectOption('label:zone')
+    await page.keyboard.press('Escape')
     await expect(page.getByText('Unlabelled', { exact: true })).toBeVisible()
-    await expect(page.getByText('east', { exact: true })).toBeVisible()
-  })
-
-  test('switches between comfortable and compact rows and remembers the choice', async ({ page }) => {
-    await mockNodes(page)
-    await page.goto('/app/nodes')
-    const table = page.getByRole('table', { name: /Nodes with their state/ })
-    await expect(table).not.toHaveClass(/dk-table--compact/, { timeout: 15_000 })
-    await page.getByRole('radio', { name: 'Compact' }).click()
-    await expect(table).toHaveClass(/dk-table--compact/)
-    await expect(page.getByRole('radio', { name: 'Compact' })).toHaveAttribute('aria-checked', 'true')
-    await page.reload()
-    await expect(page.getByRole('table', { name: /Nodes with their state/ })).toHaveClass(/dk-table--compact/, { timeout: 15_000 })
+    await expect(page.getByRole('heading', { name: 'east' })).toBeVisible()
   })
 
   test('mounts only 50 rows and clamps pagination for a 1,000-node fleet', async ({ page }) => {
@@ -193,7 +178,7 @@ test.describe('Swarm nodes: the table', () => {
     await expect(page.getByText('Page 1 of 20')).toBeVisible()
     await page.getByRole('button', { name: 'Next page' }).click()
     await expect(page.getByText('Page 2 of 20')).toBeVisible()
-    await page.getByRole('searchbox', { name: 'Search nodes' }).fill('worker-0000')
+    await page.getByRole('searchbox', { name: 'Search workers' }).fill('worker-0000')
     await expect(page.getByText('Page 1 of 1')).toBeVisible()
   })
 
@@ -203,8 +188,8 @@ test.describe('Swarm nodes: the table', () => {
       total_vram: 100, total_ram: 200, total_disk: 300,
     }])
     await page.goto('/app/nodes')
-    const row = page.getByRole('row', { name: /incomplete-capacity/ })
-    await expect(row.getByText('No reading')).toHaveCount(1, { timeout: 15_000 })
+    const row = rowOf(page, 'incomplete-capacity')
+    await expect(row.getByTestId('row-memory')).toContainText('–', { timeout: 15_000 })
     await expect(row).not.toContainText('Low')
   })
 
@@ -230,7 +215,7 @@ test.describe('Swarm nodes: the table', () => {
     await checkbox.press('Space')
     await expect(checkbox).toBeChecked()
     await expect(page).toHaveURL(/\/app\/nodes$/)
-    await expect(page.getByRole('row', { name: /atlas/ })).toHaveAttribute('data-selected', 'true')
+    await expect(rowOf(page, 'atlas')).toHaveAttribute('data-selected', 'true')
 
     const selectPage = page.getByRole('checkbox', { name: 'Select page' })
     await expect.poll(() => selectPage.evaluate(input => input.indeterminate)).toBe(true)
@@ -266,16 +251,17 @@ test.describe('Swarm nodes: bulk actions', () => {
     })
     await page.goto('/app/nodes')
     await page.getByRole('checkbox', { name: 'Select page' }).check()
-    await page.getByRole('searchbox', { name: 'Search nodes' }).fill('worker-1')
+    await page.getByRole('searchbox', { name: 'Search workers' }).fill('worker-1')
     await expect(page.getByText('12 selected')).toBeVisible()
     await page.getByRole('button', { name: 'Drain selected' }).evaluate(button => {
       button.click()
       button.click()
     })
-    await expect.poll(() => drainRequests.length).toBe(9)
+    // An offline node drains too (at once); pending and draining ones are skipped.
+    await expect.poll(() => drainRequests.length).toBe(10)
     expect(peak).toBeLessThanOrEqual(8)
-    expect(drainRequests.sort()).toEqual(Array.from({ length: 9 }, (_, index) => `n${index}`).sort())
-    await expect(page.getByText(/8 succeeded, 1 failed, 3 skipped/)).toBeVisible()
+    expect(drainRequests.sort()).toEqual([...Array.from({ length: 9 }, (_, index) => `n${index}`), 'n11'].sort())
+    await expect(page.getByText(/9 succeeded, 1 failed, 2 skipped/)).toBeVisible()
 
     await page.getByRole('button', { name: 'Resume selected' }).click()
     await expect.poll(() => resumeRequests).toEqual(['n10'])
@@ -303,7 +289,8 @@ test.describe('Swarm nodes: bulk actions', () => {
     await expect(page.getByText(/1 succeeded, 0 failed, 0 skipped/)).toBeVisible()
   })
 
-  test('updates a backend on the nodes that drifted, or on the selected ones', async ({ page }) => {
+  test('updates a backend on the nodes that drifted, or on the selected ones, after a confirmation', async ({ page }) => {
+    test.setTimeout(90_000)
     const nodes = [
       { ...baseNodes[0], id: 'a', name: 'alpha' },
       { ...baseNodes[0], id: 'b', name: 'beta' },
@@ -311,11 +298,8 @@ test.describe('Swarm nodes: bulk actions', () => {
       { ...baseNodes[2], id: 'd', name: 'agent' },
     ]
     await mockNodes(page, nodes)
-    await page.route('**/api/backends/upgrades', route => route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ 'llama-cpp': { backend_name: 'llama-cpp', installed_version: '0.9.4', available_version: '0.9.7', node_drift: [{ node_id: 'a' }, { node_id: 'b' }, { node_id: 'c' }] } }),
-    }))
+    const upgrades = { 'llama-cpp': { backend_name: 'llama-cpp', installed_version: '0.9.4', available_version: '0.9.7', node_drift: [{ node_id: 'a' }, { node_id: 'b' }, { node_id: 'c' }] } }
+    await mockReadModel(page, upgrades)
     const posts = []
     await page.route('**/api/nodes/*/backends/upgrade', route => {
       posts.push({ id: route.request().url().split('/').at(-3), body: route.request().postDataJSON() })
@@ -330,11 +314,19 @@ test.describe('Swarm nodes: bulk actions', () => {
     await expect(page.getByRole('button', { name: 'Update llama-cpp on 1 node' })).toBeVisible()
     await page.getByRole('button', { name: 'Clear selection' }).click()
 
+    // The button asks first: nothing is sent until the dialog is confirmed.
     await button.click()
-    await expect.poll(() => posts.length).toBe(2)
+    const dialog = page.getByTestId('node-update-dialog')
+    await expect(dialog.getByRole('heading', { name: 'Update llama-cpp on 2 nodes?' })).toBeVisible()
+    await expect(dialog.getByTestId('node-update-item')).toHaveCount(2)
+    expect(posts).toEqual([])
+    await dialog.getByTestId('node-update-confirm').click()
+    // The nodes update one after another: the second is asked after the first ended.
+    await expect.poll(() => posts.length, { timeout: 30_000 }).toBe(2)
     expect(posts.map(post => post.id).sort()).toEqual(['a', 'b'])
     expect(posts.every(post => post.body.backend === 'llama-cpp')).toBe(true)
-    await expect(page.getByText('Updating backends on 2 nodes')).toBeVisible()
+    // The stub never moves a node to the new version, so no result is "updated".
+    await expect(dialog.getByTestId('node-update-summary')).toContainText('0 updated, 2 failed', { timeout: 30_000 })
   })
 })
 
@@ -348,7 +340,9 @@ test.describe('Swarm nodes: the map', () => {
     })
     await page.goto('/app/nodes')
     await expect(rows(page)).toHaveCount(3, { timeout: 15_000 })
-    expect(modelRequests).toBe(0)
+    // The roster names each node's models, so it reads the replicas once.
+    await expect.poll(() => modelRequests).toBe(1)
+    await expect(rowOf(page, 'atlas')).toContainText('Llama 3.2')
 
     await page.getByRole('radio', { name: /Map/ }).click()
     const map = page.getByTestId('nodes-map')
@@ -384,8 +378,7 @@ test.describe('Swarm nodes: first run, errors and a phone', () => {
     await mockNodes(page, [])
     await page.goto('/app/nodes')
     await expect(page.getByRole('heading', { name: 'No workers registered yet' })).toBeVisible({ timeout: 15_000 })
-    await expect(page.getByTestId('command-block')).toContainText('LOCALAI_REGISTER_TO')
-    await expect(page.getByRole('status').filter({ hasText: 'Listening for a worker' })).toBeVisible()
+    await expect(page.getByTestId('swarm-first-run').getByRole('link', { name: 'Add worker' }).last()).toHaveAttribute('href', '/app/nodes/add')
   })
 
   test('keeps the last list and says so when a refresh fails', async ({ page }) => {
@@ -403,17 +396,20 @@ test.describe('Swarm nodes: first run, errors and a phone', () => {
     await expect(rows(page)).toHaveCount(3)
   })
 
-  test('lays nodes out as cards on a phone without sideways scrolling', async ({ page }) => {
+  test('keeps every row inside the screen on a phone', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 })
     await mockNodes(page)
     await page.goto('/app/nodes')
     await expect(rows(page)).toHaveCount(3, { timeout: 15_000 })
-    await expect(page.locator('.sw-table--nodes thead')).toBeHidden()
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+    const list = page.getByTestId('nodes-table')
+    expect(await list.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
     const approve = page.getByRole('button', { name: 'Approve borealis' })
     const box = await approve.boundingBox()
     expect(box.x + box.width).toBeLessThanOrEqual(390)
-    await expect(page.getByRole('link', { name: 'Add a node' })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Add worker' })).toBeVisible()
+    await rowOf(page, 'atlas').getByRole('link', { name: 'atlas' }).click()
+    await expect(page).toHaveURL(/\/app\/nodes\/n1$/)
   })
 })
 
@@ -433,7 +429,8 @@ test.describe('Swarm nodes: running models', () => {
     })
     await page.goto('/app/nodes')
     await expect(rows(page)).toHaveCount(3, { timeout: 15_000 })
-    expect(modelRequests).toBe(0)
+    // The roster reads the replicas once to name each node's models.
+    await expect.poll(() => modelRequests).toBe(1)
     expect(backendRequests).toBe(0)
 
     await page.getByRole('radio', { name: /Running models/ }).click()

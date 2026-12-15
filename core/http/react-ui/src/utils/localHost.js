@@ -1,3 +1,5 @@
+import { readModelTps, readModelTtft } from './nodeTelemetry.js'
+
 // Adapters that let a single-node install reuse the Nodes page's fleet
 // widgets. The gauges and summaries there are written against worker heartbeat
 // fields (total_vram, available_ram, cpu_usage_percent...), and GET
@@ -14,9 +16,21 @@ export function hostAsNode(resources) {
   const node = { id: 'local', name: 'This machine', status: 'healthy' }
 
   const gpus = Array.isArray(resources.gpus) ? resources.gpus : []
-  if (resources.type === 'gpu' && gpus.length > 0) {
-    node.total_vram = gpus.reduce((sum, gpu) => sum + (finite(gpu?.total_vram) ?? 0), 0)
-    node.available_vram = gpus.reduce((sum, gpu) => sum + (finite(gpu?.free_vram) ?? 0), 0)
+  const aggregate = resources.aggregate
+  const aggregateTotal = finite(aggregate?.total_memory)
+  if (resources.type === 'gpu' && (gpus.length > 0 || aggregateTotal > 0)) {
+    const detected = gpus.reduce((sum, gpu) => sum + (finite(gpu?.total_vram) ?? 0), 0)
+    // The aggregate is what LocalAI sizes models against: the VRAM total
+    // setting replaces detection in it, and the VRAM budget caps it. The
+    // per-device figures are what the hardware reports.
+    if (aggregateTotal > 0) {
+      node.total_vram = aggregateTotal
+      if (!aggregate.usage_unknown) node.available_vram = finite(aggregate.free_memory) ?? 0
+      if (detected > aggregateTotal) node.detected_vram = detected
+    } else {
+      node.total_vram = detected
+      node.available_vram = gpus.reduce((sum, gpu) => sum + (finite(gpu?.free_vram) ?? 0), 0)
+    }
   }
 
   const ram = resources.ram
@@ -60,6 +74,9 @@ export function localModelRows(systemInfo) {
         memory_percent: finite(proc?.memory_percent),
         cpu_percent: finite(proc?.cpu_percent),
         started_at: proc?.started_at || null,
+        // Optional: null when the server reports no rate for the model.
+        tokens_per_second: readModelTps(model),
+        ttft_p50_ms: readModelTtft(model),
       }
     })
 }

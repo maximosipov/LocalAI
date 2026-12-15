@@ -420,25 +420,27 @@ export async function mockLedger(page, options = {}) {
   return state
 }
 
-// The "Best for this machine" shelf sizes candidates at a 4K context, which the
-// gallery estimates above do not carry (they start at 8K). Call this after
-// mockLedger to add that figure, so the shelf has fits to rank. There is no
-// recommendation endpoint: the shelf ranks the chat gallery against
-// /api/resources and /api/models/estimate on the client.
+// The "Best for this machine" shelf draws what GET /api/models/recommended
+// answers. Call this after mockLedger to give it the four smallest chat models
+// of the gallery, each with a 32K window and the memory the fixture estimates
+// for it, the way the server would after fitting them to the machine.
 export async function stubRecommendations(page, gallery = GALLERY) {
-  await page.route('**/api/models/estimate/*', route => {
-    const name = decodeURIComponent(new URL(route.request().url()).pathname.split('/').pop())
-    const entry = gallery.find(e => e.name === name)
-    if (!entry) return route.fulfill({ status: 404, json: { error: 'model not found' } })
-    const base = entry.estimate.estimates[8192]
-    const vram = Math.round(base.vramBytes * 0.9)
-    return route.fulfill({
-      json: {
-        ...entry.estimate,
-        estimates: { ...entry.estimate.estimates, 4096: { vramBytes: vram, vramDisplay: `${(vram / GB).toFixed(2)} GB` } },
-      },
-    })
-  })
+  const chat = gallery
+    .filter(e => e.facets.includes('chat'))
+    .sort((a, b) => a.estimate.sizeBytes - b.estimate.sizeBytes)
+    .slice(0, 4)
+  const models = chat.map((e, i) => ({
+    id: e.name, name: e.name, role: i === 0 ? 'default' : 'alternative', reason: e.description,
+    license: e.license, context_size: 32768,
+    memory_bytes: e.estimate.estimates[32768]?.vramBytes ?? e.estimate.sizeBytes,
+    size_bytes: e.estimate.sizeBytes, fit: 'fits', fit_reasons: [], installed: false,
+  }))
+  await page.route('**/api/models/recommended', route => route.fulfill({
+    json: {
+      tier: 'gpu-large', hardware: { detected: true, kind: 'gpu', memory_bytes: 24 * GB, scope: 'local' },
+      models, nothing_fits: false, min_context: 16384, recommended_context: 32768,
+    },
+  }))
 }
 
 // ---- the model page and the Placement section ----
@@ -472,7 +474,7 @@ export const EDITOR_METADATA = {
 
 export const CONFIGS = {
   'qwen3-14b-instruct': 'name: qwen3-14b-instruct\nbackend: llama-cpp\nparameters:\n  model: qwen3-14b-instruct.gguf\ncontext_size: 8192\n',
-  'qwen3-8b-instruct': 'name: qwen3-8b-instruct\nbackend: llama-cpp\nparameters:\n  model: qwen3-8b-instruct.gguf\ncontext_size: 8192\ngpu_layers: 99999999\n',
+  'qwen3-8b-instruct': 'name: qwen3-8b-instruct\nbackend: llama-cpp\nparameters:\n  model: qwen3-8b-instruct.gguf\ncontext_size: 8192\ngpu_layers: 999\n',
   'llama-3.3-70b-instruct-iq2': 'name: llama-3.3-70b-instruct-iq2\nbackend: llama-cpp\nparameters:\n  model: llama-3.3-70b.gguf\ncontext_size: 8192\ngpu_layers: 20\n',
   'gemma-3-12b-it': 'name: gemma-3-12b-it\nbackend: llama-cpp\nparameters:\n  model: gemma-3-12b-it.gguf\ncontext_size: 16384\ngpu_layers: 0\n',
 }
@@ -496,9 +498,10 @@ export function vramFor(entry, ctx, layers, layerCount = 40) {
 //               answers for a model with no weight files), 'error' (500) or
 //               'slow' (answers after a pause).
 //   layerCount  when set, the estimate also reports block_count.
+//   expertCount when set, the estimate also reports expert_count (a MoE model).
 //   configs     the YAML each installed model's edit endpoint returns.
 export async function mockPlacement(page, options = {}) {
-  const { estimate = 'ok', layerCount = 0, configs = CONFIGS, gallery = GALLERY, slowMs = 1500, modelLayers = 40, metadata = EDITOR_METADATA } = options
+  const { estimate = 'ok', layerCount = 0, expertCount = 0, configs = CONFIGS, gallery = GALLERY, slowMs = 1500, modelLayers = 40, metadata = EDITOR_METADATA } = options
   const state = { estimateCalls: [], patches: [], edits: [], configs: { ...configs }, estimate }
   await page.route('**/api/models/vram-estimate', async route => {
     const body = route.request().postDataJSON()
@@ -517,6 +520,7 @@ export async function mockPlacement(page, options = {}) {
         vram_display: `${(vram / GB).toFixed(2)} GB`,
         model_max_context: 131072,
         ...(layerCount ? { block_count: layerCount } : {}),
+        ...(expertCount ? { expert_count: expertCount } : {}),
       },
     })
   })
@@ -541,4 +545,41 @@ export async function mockPlacement(page, options = {}) {
   })
   await page.route('**/api/models/config-metadata/autocomplete/*', route => route.fulfill({ json: { values: [] } }))
   return state
+}
+
+// ---- the toolbar of the Models page ----
+//
+// The switches, the use cases and the backend live in the Filters popover (a
+// bottom sheet on a phone), and the context slider in the Context popover.
+// These open them when they are closed, so a spec can call them before any
+// click on a control inside.
+
+export async function openFilters(page) {
+  const panel = page.getByTestId('models-filters-panel')
+  if (await panel.isVisible().catch(() => false)) return panel
+  await page.getByTestId('models-filters-button').click()
+  await panel.waitFor()
+  return panel
+}
+
+export async function closeFilters(page) {
+  const panel = page.getByTestId('models-filters-panel')
+  if (!(await panel.isVisible().catch(() => false))) return
+  await page.getByTestId('models-filters-done').click()
+  await panel.waitFor({ state: 'hidden' })
+}
+
+export async function openContext(page) {
+  const slider = page.locator('#models-context-size')
+  if (await slider.isVisible().catch(() => false)) return slider
+  await page.getByTestId('models-context-button').click()
+  await slider.waitFor()
+  return slider
+}
+
+// The library menu: All, the libraries, the online sources, Manage libraries
+// and Sources. pickLibraryItem opens it and presses the item with that test id.
+export async function pickLibraryItem(page, testId) {
+  await page.getByTestId('models-library-menu').click()
+  await page.getByTestId(testId).click()
 }

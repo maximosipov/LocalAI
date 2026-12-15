@@ -5,6 +5,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing/fstest"
@@ -204,6 +206,9 @@ func verifyLoaded(l *leg, rec *Receipt, platform, version string, cfg *Platforms
 	if err := contract.ValidateManifest(m, hostFor(platform)); err != nil {
 		return nil, fail("E_MANIFEST", "%v", err)
 	}
+	if want := entry.ManifestOSSettings(); !reflect.DeepEqual(m.OSSettings, want) {
+		return nil, fail("E_MANIFEST", "manifest osSettings block %s, the platform matrix says %s", osSettingsJSON(m.OSSettings), osSettingsJSON(want))
+	}
 
 	// Layer roles: executable, ui and skills when declared, manifest. Nothing
 	// else.
@@ -242,6 +247,9 @@ func verifyLoaded(l *leg, rec *Receipt, platform, version string, cfg *Platforms
 	if !exe.exec || len(exe.data) == 0 {
 		return nil, fail("E_MODE", "executable %q is empty or not executable", m.Executable)
 	}
+	if m.RunsInWSL() && !bytes.HasPrefix(exe.data, []byte("\x7fELF")) {
+		return nil, fail("E_ENTRYPOINT", "executable %q of a wsl2 package is not a Linux program", m.Executable)
+	}
 	allowed := map[string]string{m.Executable: roleExecutable, "manifest.json": roleManifest}
 	for _, r := range entry.Runtime {
 		allowed[r] = roleExecutable
@@ -250,7 +258,7 @@ func verifyLoaded(l *leg, rec *Receipt, platform, version string, cfg *Platforms
 		}
 	}
 	if u := m.Capabilities.UI; u != nil {
-		for _, a := range append(append([]string{u.Entry}, u.CSS...), u.Icon) {
+		for _, a := range append(append([]string{u.Entry}, u.CSS...), u.Icon, u.Glyph) {
 			if a == "" {
 				continue
 			}
@@ -260,6 +268,11 @@ func verifyLoaded(l *leg, rec *Receipt, platform, version string, cfg *Platforms
 		}
 		if u.Icon != "" {
 			if err := checkIcon(u.Icon, byName[u.Icon].data); err != nil {
+				return nil, err
+			}
+		}
+		if u.Glyph != "" {
+			if err := checkGlyph(u.Glyph, byName[u.Glyph].data); err != nil {
 				return nil, err
 			}
 		}
@@ -392,9 +405,18 @@ func sortedKeys[V any](m map[string]V) []string {
 // checkIcon applies the installer's icon rule at build time, so that a
 // package whose icon the host would refuse is never published.
 func checkIcon(name string, b []byte) error {
-	media := contract.IconTypes[strings.ToLower(path.Ext(name))]
+	return checkImage("icon", name, contract.IconTypes[strings.ToLower(path.Ext(name))], b)
+}
+
+// checkGlyph applies the installer's glyph rule: an icon rule with only the
+// types that have alpha.
+func checkGlyph(name string, b []byte) error {
+	return checkImage("glyph", name, contract.GlyphTypes[strings.ToLower(path.Ext(name))], b)
+}
+
+func checkImage(kind, name, media string, b []byte) error {
 	if media == "" || len(b) == 0 || int64(len(b)) > contract.MaxIconBytes {
-		return fail("E_UI", "icon %q has an unsupported type or size", name)
+		return fail("E_UI", "%s %q has an unsupported type or size", kind, name)
 	}
 	ok := false
 	switch media {
@@ -406,7 +428,17 @@ func checkIcon(name string, b []byte) error {
 		ok = len(b) >= 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "WEBP"
 	}
 	if !ok {
-		return fail("E_UI", "icon %q does not have the signature of its type", name)
+		return fail("E_UI", "%s %q does not have the signature of its type", kind, name)
 	}
 	return nil
+}
+
+// osSettingsJSON is the osSettings block as the manifest writes it, "absent" for
+// none.
+func osSettingsJSON(p *contract.OSSettings) string {
+	if p == nil {
+		return "absent"
+	}
+	b, _ := json.Marshal(p)
+	return string(b)
 }

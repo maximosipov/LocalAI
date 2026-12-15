@@ -1,3 +1,5 @@
+//go:build !windows
+
 // SPDX-License-Identifier: MIT
 package tables_test
 
@@ -101,7 +103,7 @@ func newHost() *host {
 	h.owner = config.AddonConfig{
 		Enabled: true, InstanceID: "owner", OwnerID: "owner", OwnerAddress: "https://owner.example", StorageID: "local",
 		Root: root, ListenAddress: "127.0.0.1:0", Transport: ownerCarrier(),
-		Host: contract.HostCompatibility{Host: 1, API: contract.HostAPIVersion, Protocol: 1, SDK: 1, DataFormat: 1, OS: goruntime.GOOS, Arch: goruntime.GOARCH},
+		Host: contract.HostCompatibility{Host: 1, API: contract.HostAPIVersion, Protocol: 1, SDK: 1, DataFormat: 1, FeatureLevel: contract.HostFeatureLevel, OS: goruntime.GOOS, Arch: goruntime.GOARCH},
 	}
 	return h
 }
@@ -273,6 +275,7 @@ func (h *host) library() *cluster.Library {
 	Expect(e).NotTo(HaveOccurred())
 	var m struct {
 		Capabilities map[string]any `json:"capabilities"`
+		FeatureLevel uint64         `json:"featureLevel"`
 	}
 	Expect(json.Unmarshal(raw, &m)).To(Succeed())
 	// These specs run the tools, not the page: the package carries no UI
@@ -283,7 +286,7 @@ func (h *host) library() *cluster.Library {
 	Expect(e).NotTo(HaveOccurred())
 	exe, e := os.ReadFile(binary)
 	Expect(e).NotTo(HaveOccurred())
-	Expect(lib.Add(cluster.Package{ID: "tables", Version: "0.1.0", Capabilities: m.Capabilities, Files: map[string]string{"skills/tables-readonly/SKILL.md": string(skill)}, Executable: "bin/tables", Binary: exe}, GinkgoT().TempDir())).To(Succeed())
+	Expect(lib.Add(cluster.Package{ID: "tables", Version: "0.1.0", Capabilities: m.Capabilities, FeatureLevel: m.FeatureLevel, Files: map[string]string{"skills/tables-readonly/SKILL.md": string(skill)}, Executable: "bin/tables", Binary: exe}, GinkgoT().TempDir())).To(Succeed())
 	return lib
 }
 

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  emptyLive, toolStart, toolEnd, cardResult, cardFromMessages, conversationItems, toolKey, liveCardWanted,
+  emptyLive, toolStart, toolEnd, toolProgress, cardResult, cardFromMessages, conversationItems, toolKey, liveCardWanted,
 } from '../../src/utils/chatLive.js'
 
 const ref = { server: 'connector:a', tool: 'get-time', resource_uri: 'ui://clock/app.html', visibility: ['model', 'app'] }
@@ -97,9 +97,41 @@ test('chat live: the consent card sits on the running bash call and goes at its 
   const { emptyLive, toolStart, toolEnd, consentAsk } = await import('../../src/utils/chatLive.js')
   let live = toolStart(toolStart(emptyLive(), { name: 'read_file' }), { name: 'bash', summary: 'ls' })
   live = consentAsk(live, 'chat1', 'abc', 'ls')
-  assert.deepEqual(live.tools[1].consent, { chatId: 'chat1', id: 'abc', command: 'ls' })
+  assert.deepEqual(live.tools[1].consent, { chatId: 'chat1', id: 'abc', command: 'ls', job: false })
   assert.equal(live.tools[0].consent, undefined)
   live = toolEnd(live, { name: 'bash', ok: true })
   assert.equal(live.tools[1].consent, undefined)
   assert.equal(consentAsk(emptyLive(), 'c', 'x', 'y').tools.length, 0, 'no running bash call: nothing to attach')
+})
+
+test('chat live: the consent card of a job start sits on the running job call and says it is a job', async () => {
+  const { emptyLive, toolStart, consentAsk } = await import('../../src/utils/chatLive.js')
+  let live = toolStart(emptyLive(), { name: 'job', summary: 'start' })
+  live = consentAsk(live, 'chat1', 'abc', 'make')
+  assert.deepEqual(live.tools[0].consent, { chatId: 'chat1', id: 'abc', command: 'make', job: true })
+})
+
+test('only the identified running call shows its progress', () => {
+  const a = { name: 'bash', call_id: 'a' }, b = { name: 'bash', call_id: 'b' }
+  const progress = { ...a, progress: { message: 'Indexing documents', percent: 40 } }
+  let live = toolStart(toolStart(emptyLive(), a), b)
+  for (const id of ['', undefined, 'background']) {
+    assert.equal(toolProgress(live, { ...progress, call_id: id }), live)
+  }
+  live = toolProgress(live, progress)
+  assert.deepEqual(live.tools.map(t => t.progress), [progress.progress, undefined])
+  live = toolProgress(live, { ...a, progress: { message: 'Indexing documents' } })
+  assert.equal(live.tools[0].progress.percent, undefined)
+  live = toolProgress(live, { ...a, progress: null })
+  assert.equal(live.tools[0].progress, undefined)
+  assert.equal(live.tools[0].state, 'running')
+  for (const ok of [true, false]) {
+    const ended = toolEnd(toolProgress(live, progress), { ...a, ok })
+    assert.equal(ended.tools[0].state, ok ? 'done' : 'failed')
+    assert.equal(ended.tools[0].progress, undefined)
+    assert.equal(ended.tools[1].state, 'running')
+    assert.equal(toolProgress(ended, progress), ended)
+  }
+  const endedTurn = { ...live, ended: true }
+  assert.equal(toolProgress(endedTurn, progress), endedTurn)
 })

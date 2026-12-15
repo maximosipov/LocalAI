@@ -14,10 +14,12 @@ import (
 	"io"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/mudler/LocalAI/pkg/addons/contract"
 	"github.com/mudler/LocalAI/pkg/egresspolicy"
+	"github.com/mudler/LocalAI/pkg/sandboxpolicy"
 )
 
 const SchemaVersion = 1
@@ -35,20 +37,64 @@ var (
 )
 
 type Policy struct {
-	Ceiling           string            `json:"chats_egress_ceiling"`
-	Default           string            `json:"chats_egress_default"`
-	AllowPrivate      bool              `json:"chats_egress_allow_private"`
-	Ports             string            `json:"chats_egress_ports"`
-	ExtraRegistries   string            `json:"chats_egress_extra_registries"`
-	AllowedHosts      string            `json:"chats_egress_allowed_hosts"`
-	ToolProviders     map[string]string `json:"chats_tool_providers"`
-	AutoUpgradeAddons bool              `json:"auto_upgrade_addons"`
+	PreparationDefaults []PreparationDefault `json:"preparation_defaults,omitempty"`
+	Ceiling             string               `json:"chats_egress_ceiling"`
+	Default             string               `json:"chats_egress_default"`
+	AllowPrivate        bool                 `json:"chats_egress_allow_private"`
+	Ports               string               `json:"chats_egress_ports"`
+	ExtraRegistries     string               `json:"chats_egress_extra_registries"`
+	AllowedHosts        string               `json:"chats_egress_allowed_hosts"`
+	AllowedDestinations map[string]string    `json:"chats_egress_allowed_destinations,omitempty"`
+	ToolProviders       map[string]string    `json:"chats_tool_providers"`
+	AutoUpgradeAddons   bool                 `json:"auto_upgrade_addons"`
 	// ConnectorFilesCeiling is the largest file, in bytes, that a connector
 	// moves in either direction. Zero means contract.DefaultFileCeilingBytes.
 	// A document written before this key existed has none; MarshalJSON always
 	// writes it, so a reader never has to guess whether it is absent.
 	ConnectorFilesCeiling int64 `json:"connector_files_ceiling_bytes,omitempty"`
+	// SandboxProfiles is the policy of the sandbox profiles of a commands
+	// add-on: the default profile, who may use each, the memory and disk
+	// quota and the pins to the previous image. The zero value is the open
+	// default (everyone may use every profile); MarshalJSON always writes it.
+	SandboxProfiles sandboxpolicy.Policy `json:"sandbox_profiles,omitempty"`
+	// SandboxCustomProfiles are the sandbox profiles the administrator added,
+	// each with its image. Who may use them is in SandboxProfiles. The key is
+	// written only when there are some, so a document that does not use them
+	// stays readable by an older LocalAI.
+	SandboxCustomProfiles []sandboxpolicy.CustomProfile `json:"sandbox_custom_profiles,omitempty"`
 }
+
+// DestinationGrants validates the complete owner setting. Bounds apply across providers,
+// not separately to each provider's list.
+func (p Policy) DestinationGrants() (map[string][]egresspolicy.EgressAllowedHost, error) {
+	if len(p.AllowedDestinations) == 0 {
+		return nil, nil
+	}
+	if len(p.AllowedDestinations) > egresspolicy.MaxEgressAllowedHosts {
+		return nil, fmt.Errorf("too many destination providers")
+	}
+	out := make(map[string][]egresspolicy.EgressAllowedHost, len(p.AllowedDestinations))
+	size, count := 0, 0
+	for id, raw := range p.AllowedDestinations {
+		size += len(id) + len(raw)
+		if !contract.ValidAddonID(id) || size > 8192 {
+			return nil, fmt.Errorf("invalid destination provider or setting size")
+		}
+		entries, err := egresspolicy.ParseAllowedDestinations(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", id, err)
+		}
+		count += len(entries)
+		if len(entries) == 0 || count > egresspolicy.MaxEgressAllowedHosts {
+			return nil, fmt.Errorf("empty or oversized destination list")
+		}
+		out[id] = entries
+	}
+	return out, nil
+}
+
+// SandboxPolicy is the sandbox profile policy in effect.
+func (p Policy) SandboxPolicy() sandboxpolicy.Policy { return p.SandboxProfiles }
 
 // MinFilesCeiling is the smallest host ceiling an owner can set.
 const MinFilesCeiling int64 = 1024
@@ -68,28 +114,52 @@ func (p Policy) MarshalJSON() ([]byte, error) {
 	if p.ToolProviders == nil {
 		p.ToolProviders = map[string]string{}
 	}
+	sp := p.SandboxPolicy().Normalized()
 	return json.Marshal(struct {
 		plain
-		// Shadows the omitempty field of plain: the key is always written.
-		ConnectorFilesCeiling int64 `json:"connector_files_ceiling_bytes"`
-	}{plain(p), p.ConnectorFilesCeiling})
+		// Shadow the omitempty fields of plain: the keys are always written,
+		// the sandbox policy with every one of its keys, so a reader sees the
+		// whole shape.
+		ConnectorFilesCeiling int64               `json:"connector_files_ceiling_bytes"`
+		SandboxProfiles       sandboxProfilesWire `json:"sandbox_profiles"`
+	}{plain(p), p.ConnectorFilesCeiling, sandboxProfilesWire{sp.Default, sp.Access, sp.MemoryMiB, sp.DiskMiB, sp.PinPrevious}})
+}
+
+// sandboxProfilesWire is the sandbox profile policy as it is written: every
+// key, with an empty value when the policy has none.
+type sandboxProfilesWire struct {
+	Default     string                          `json:"default"`
+	Access      map[string]sandboxpolicy.Access `json:"access"`
+	MemoryMiB   int                             `json:"memory_mib"`
+	DiskMiB     int                             `json:"disk_mib"`
+	PinPrevious []string                        `json:"pin_previous"`
 }
 
 // Patch changes only present keys. An empty string clears a string field;
 // false clears a boolean; a null provider value deletes that individual pin.
 // Null is invalid for every other field, including the provider map itself.
 type Patch struct {
-	Ceiling           *string            `json:"chats_egress_ceiling,omitempty"`
-	Default           *string            `json:"chats_egress_default,omitempty"`
-	AllowPrivate      *bool              `json:"chats_egress_allow_private,omitempty"`
-	Ports             *string            `json:"chats_egress_ports,omitempty"`
-	ExtraRegistries   *string            `json:"chats_egress_extra_registries,omitempty"`
-	AllowedHosts      *string            `json:"chats_egress_allowed_hosts,omitempty"`
-	ToolProviders     map[string]*string `json:"chats_tool_providers,omitempty"`
-	AutoUpgradeAddons *bool              `json:"auto_upgrade_addons,omitempty"`
+	PreparationDefaults *[]PreparationDefault `json:"preparation_defaults,omitempty"`
+	Ceiling             *string               `json:"chats_egress_ceiling,omitempty"`
+	Default             *string               `json:"chats_egress_default,omitempty"`
+	AllowPrivate        *bool                 `json:"chats_egress_allow_private,omitempty"`
+	Ports               *string               `json:"chats_egress_ports,omitempty"`
+	ExtraRegistries     *string               `json:"chats_egress_extra_registries,omitempty"`
+	AllowedHosts        *string               `json:"chats_egress_allowed_hosts,omitempty"`
+	AllowedDestinations *map[string]string    `json:"chats_egress_allowed_destinations,omitempty"`
+	ToolProviders       map[string]*string    `json:"chats_tool_providers,omitempty"`
+	AutoUpgradeAddons   *bool                 `json:"auto_upgrade_addons,omitempty"`
 	// ConnectorFilesCeiling changes the host ceiling of connector files; zero
 	// clears it to the default.
 	ConnectorFilesCeiling *int64 `json:"connector_files_ceiling_bytes,omitempty"`
+	// SandboxProfiles replaces the whole sandbox profile policy. It is kept
+	// raw here so that the shape check sees its keys; apply parses it with
+	// sandboxpolicy.Parse, which refuses unknown fields and bad values.
+	SandboxProfiles json.RawMessage `json:"sandbox_profiles,omitempty"`
+	// SandboxCustomProfiles replaces the whole list of custom sandbox
+	// profiles; an empty list clears it. It is raw for the same reason as
+	// SandboxProfiles.
+	SandboxCustomProfiles json.RawMessage `json:"sandbox_custom_profiles,omitempty"`
 	// EgressPrivateConfirm carries the typed phrase that turning on
 	// chats_egress_allow_private requires. The owner checks it, so a direct
 	// call cannot skip what the page asks for. It is never stored.
@@ -201,11 +271,17 @@ func jsonShape(d *json.Decoder, t reflect.Type) error {
 			}
 			return nil
 		case '[':
+			// A list is read for the raw patch fields, and for the lists of
+			// the sandbox profile policy (a slice of strings).
+			elem := t
 			if !raw {
-				return ErrInvalid
+				if t.Kind() != reflect.Slice {
+					return ErrInvalid
+				}
+				elem = t.Elem()
 			}
 			for d.More() {
-				if err := jsonShape(d, t); err != nil {
+				if err := jsonShape(d, elem); err != nil {
 					return err
 				}
 			}
@@ -248,8 +324,36 @@ type Snapshot struct {
 }
 
 func clone(s Snapshot) Snapshot {
+	s.Policy.PreparationDefaults = slices.Clone(s.Policy.PreparationDefaults)
+	s.Policy.AllowedDestinations = maps.Clone(s.Policy.AllowedDestinations)
 	s.Policy.ToolProviders = maps.Clone(s.Policy.ToolProviders)
+	s.Policy.SandboxProfiles.Access = maps.Clone(s.Policy.SandboxProfiles.Access)
+	s.Policy.SandboxProfiles.PinPrevious = slices.Clone(s.Policy.SandboxProfiles.PinPrevious)
+	s.Policy.SandboxCustomProfiles = slices.Clone(s.Policy.SandboxCustomProfiles)
+	for i := range s.Policy.SandboxCustomProfiles {
+		c := &s.Policy.SandboxCustomProfiles[i]
+		c.Tools = slices.Clone(c.Tools)
+	}
 	return s
+}
+
+// parseCustomProfiles reads the list of a patch. Every field of an entry is
+// required, as in the stored document.
+func parseCustomProfiles(raw []byte) ([]sandboxpolicy.CustomProfile, error) {
+	var list []sandboxpolicy.CustomProfile
+	if err := strictJSON(raw, &list); err != nil {
+		return nil, fmt.Errorf("%w: sandbox_custom_profiles: %v", ErrInvalid, err)
+	}
+	if len(list) == 0 {
+		return nil, nil
+	}
+	// A nil list would be written as null, which the store refuses to read.
+	for i := range list {
+		if list[i].Tools == nil {
+			list[i].Tools = []string{}
+		}
+	}
+	return list, nil
 }
 
 func validPin(k, v string) bool {
@@ -257,6 +361,9 @@ func validPin(k, v string) bool {
 }
 
 func validate(p Policy) error {
+	if err := validatePreparationDefaults(p.PreparationDefaults); err != nil {
+		return err
+	}
 	for _, s := range []string{p.Ceiling, p.Default, p.Ports, p.ExtraRegistries, p.AllowedHosts} {
 		if len(s) > 8192 {
 			return ErrInvalid
@@ -274,8 +381,17 @@ func validate(p Policy) error {
 	if _, err := egresspolicy.ParseEgressAllowedHosts(p.AllowedHosts, p.AllowPrivate); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
+	if _, err := p.DestinationGrants(); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
 	if c := p.ConnectorFilesCeiling; c != 0 && (c < MinFilesCeiling || c > contract.MaxDeclaredFileBytes) {
 		return fmt.Errorf("%w: connector_files_ceiling_bytes must be 0 or %d to %d", ErrInvalid, MinFilesCeiling, contract.MaxDeclaredFileBytes)
+	}
+	if err := p.SandboxProfiles.Validate(); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if err := sandboxpolicy.ValidateCustom(p.SandboxCustomProfiles); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	if len(p.ToolProviders) > 128 {
 		return ErrInvalid
@@ -294,6 +410,12 @@ func confirmedPrivate(phrase *string) bool {
 
 func apply(s Snapshot, p Patch) (Snapshot, error) {
 	s = clone(s)
+	if p.AllowedDestinations != nil {
+		s.Policy.AllowedDestinations = maps.Clone(*p.AllowedDestinations)
+	}
+	if p.PreparationDefaults != nil {
+		s.Policy.PreparationDefaults = slices.Clone(*p.PreparationDefaults)
+	}
 	for _, f := range []struct {
 		to   *string
 		from *string
@@ -313,6 +435,20 @@ func apply(s Snapshot, p Patch) (Snapshot, error) {
 	}
 	if p.ConnectorFilesCeiling != nil {
 		s.Policy.ConnectorFilesCeiling = *p.ConnectorFilesCeiling
+	}
+	if len(p.SandboxProfiles) > 0 {
+		sp, err := sandboxpolicy.Parse(p.SandboxProfiles)
+		if err != nil {
+			return Snapshot{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+		s.Policy.SandboxProfiles = sp.Normalized()
+	}
+	if len(p.SandboxCustomProfiles) > 0 {
+		list, err := parseCustomProfiles(p.SandboxCustomProfiles)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		s.Policy.SandboxCustomProfiles = list
 	}
 	if s.Policy.ToolProviders == nil {
 		s.Policy.ToolProviders = map[string]string{}

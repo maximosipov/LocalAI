@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mudler/LocalAI/core/services/hosttelemetry"
 	"github.com/mudler/LocalAI/pkg/grpc"
 	"github.com/mudler/LocalAI/pkg/grpc/grpcerrors"
 	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
@@ -57,6 +58,17 @@ func NewInFlightTrackingClient(inner grpc.Backend, registry InFlightTracker, nod
 	}
 }
 
+// Unwrap returns the client that this one decorates, so that a caller can ask it
+// why a dial failed. See grpc.BackendUnwrapper.
+func (c *InFlightTrackingClient) Unwrap() grpc.Backend {
+	backend, _ := c.ControlBackend.(grpc.Backend)
+	return backend
+}
+
+// IsRemoteNode says that the backend of this client runs on a worker node. See
+// grpc.RemoteNodeBackend.
+func (c *InFlightTrackingClient) IsRemoteNode() bool { return true }
+
 // OnFirstComplete registers a callback that fires once after the first tracked
 // inference call completes. This is used to release the initial in-flight
 // reservation (set during model load) after the triggering request finishes,
@@ -73,7 +85,9 @@ func (c *InFlightTrackingClient) track(ctx context.Context) func() {
 	return func() {
 		decCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		c.registry.DecrementInFlight(decCtx, c.nodeID, c.modelName, c.replicaIndex)
+		if err := c.registry.DecrementInFlight(decCtx, c.nodeID, c.modelName, c.replicaIndex); err != nil {
+			xlog.Warn("Failed to decrement in-flight counter", "node", c.nodeID, "model", c.modelName, "error", err)
+		}
 		// Release the initial reservation after the first inference call completes
 		if c.onFirstComplete != nil {
 			c.firstOnce.Do(c.onFirstComplete)
@@ -116,15 +130,39 @@ func (c *InFlightTrackingClient) reconcile(err error) error {
 
 // --- Tracked inference methods ---
 
+// measure starts the measurement of one request for the telemetry of the node.
+func (c *InFlightTrackingClient) measure() *measure {
+	rec, ok := c.registry.(InferenceRecorder)
+	if !ok {
+		return &measure{}
+	}
+	return &measure{rec: rec, nodeID: c.nodeID, modelName: c.modelName, obs: hosttelemetry.NewObserver(time.Now())}
+}
+
 func (c *InFlightTrackingClient) Predict(ctx context.Context, in *pb.PredictOptions, opts ...ggrpc.CallOption) (*pb.Reply, error) {
 	defer c.track(ctx)()
+	m := c.measure()
 	reply, err := c.inner.Predict(ctx, in, opts...)
+	if err == nil {
+		m.reply(reply, false)
+		m.done()
+	}
 	return reply, c.reconcile(err)
 }
 
 func (c *InFlightTrackingClient) PredictStream(ctx context.Context, in *pb.PredictOptions, f func(reply *pb.Reply), opts ...ggrpc.CallOption) error {
 	defer c.track(ctx)()
-	return c.reconcile(c.inner.PredictStream(ctx, in, f, opts...))
+	m := c.measure()
+	err := c.inner.PredictStream(ctx, in, func(reply *pb.Reply) {
+		m.reply(reply, true)
+		f(reply)
+	}, opts...)
+	if err == nil {
+		m.done()
+	} else {
+		m.abandon()
+	}
+	return c.reconcile(err)
 }
 
 func (c *InFlightTrackingClient) Embeddings(ctx context.Context, in *pb.PredictOptions, opts ...ggrpc.CallOption) (*pb.EmbeddingResult, error) {

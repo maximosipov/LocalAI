@@ -123,6 +123,12 @@ if(LLAMA_GRPC_BUILD_TESTS)
     target_compile_features(passthrough_options_test PRIVATE cxx_std_17)
     add_test(NAME passthrough_options_test COMMAND passthrough_options_test)
 
+    add_executable(cached_tokens_test cached_tokens_test.cpp cached_tokens.h)
+    target_include_directories(cached_tokens_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(cached_tokens_test PRIVATE ${_LLAMA_COMMON_TARGET}) # vendored nlohmann/json
+    target_compile_features(cached_tokens_test PRIVATE cxx_std_17)
+    add_test(NAME cached_tokens_test COMMAND cached_tokens_test)
+
     add_executable(tts_request_options_test tts_request_options_test.cpp tts_request_options.h)
     target_include_directories(tts_request_options_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_features(tts_request_options_test PRIVATE cxx_std_17)
@@ -138,21 +144,91 @@ if(LLAMA_GRPC_BUILD_TESTS)
     target_compile_features(thread_params_test PRIVATE cxx_std_17)
     add_test(NAME thread_params_test COMMAND thread_params_test)
 
+    add_executable(backend_sampling_test backend_sampling_test.cpp backend_sampling.h)
+    target_include_directories(backend_sampling_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(backend_sampling_test PRIVATE cxx_std_17)
+    add_test(NAME backend_sampling_test COMMAND backend_sampling_test)
+
+    add_executable(grammar_engine_test grammar_engine_test.cpp grammar_engine.h)
+    target_include_directories(grammar_engine_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(grammar_engine_test PRIVATE cxx_std_17)
+    add_test(NAME grammar_engine_test COMMAND grammar_engine_test)
+
     add_executable(moe_cache_option_test moe_cache_option_test.cpp moe_cache_option.h)
     target_include_directories(moe_cache_option_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_features(moe_cache_option_test PRIVATE cxx_std_17)
     add_test(NAME moe_cache_option_test COMMAND moe_cache_option_test)
+
+    add_executable(option_parse_test option_parse_test.cpp option_parse.h)
+    target_include_directories(option_parse_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(option_parse_test PRIVATE cxx_std_17)
+    add_test(NAME option_parse_test COMMAND option_parse_test)
+
+    add_executable(patch_switches_test patch_switches_test.cpp patch_switches.h)
+    target_include_directories(patch_switches_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(patch_switches_test PRIVATE cxx_std_17)
+    add_test(NAME patch_switches_test COMMAND patch_switches_test)
+
+    # engine_defaults: devices and what each patch switch does on them.
+    add_executable(patch_report_test patch_report_test.cpp patch_report.h patch_switches.h)
+    target_include_directories(patch_report_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(patch_report_test PRIVATE ${_LLAMA_COMMON_TARGET}) # vendored nlohmann/json
+    target_compile_features(patch_report_test PRIVATE cxx_std_17)
+    add_test(NAME patch_report_test COMMAND patch_report_test)
 
     add_executable(parallel_params_test parallel_params_test.cpp parallel_params.h)
     target_include_directories(parallel_params_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_features(parallel_params_test PRIVATE cxx_std_17)
     add_test(NAME parallel_params_test COMMAND parallel_params_test)
 
+    add_executable(serving_policy_test serving_policy_test.cpp serving_policy.h)
+    target_include_directories(serving_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(serving_policy_test PRIVATE cxx_std_17)
+    add_test(NAME serving_policy_test COMMAND serving_policy_test)
+
+    add_executable(prompt_cache_policy_test prompt_cache_policy_test.cpp prompt_cache_policy.h)
+    target_include_directories(prompt_cache_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(prompt_cache_policy_test PRIVATE cxx_std_17)
+    add_test(NAME prompt_cache_policy_test COMMAND prompt_cache_policy_test)
+
+    add_executable(draft_policy_test draft_policy_test.cpp draft_policy.h)
+    target_include_directories(draft_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(draft_policy_test PRIVATE cxx_std_17)
+    add_test(NAME draft_policy_test COMMAND draft_policy_test)
+
+    add_executable(ngram_gate_test ngram_gate_test.cpp ngram_gate.h)
+    target_include_directories(ngram_gate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(ngram_gate_test PRIVATE cxx_std_17)
+    add_test(NAME ngram_gate_test COMMAND ngram_gate_test)
+
+    # MoE streaming engine (patches/0082, 0083): read planning and fit policy.
+    add_executable(moe_stream_io_test moe_stream_io_test.cpp moe_stream_io.h)
+    target_include_directories(moe_stream_io_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(moe_stream_io_test PRIVATE cxx_std_17)
+    add_test(NAME moe_stream_io_test COMMAND moe_stream_io_test)
+
+    add_executable(moe_stream_policy_test moe_stream_policy_test.cpp moe_stream_policy.h)
+    target_include_directories(moe_stream_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(moe_stream_policy_test PRIVATE cxx_std_17)
+    add_test(NAME moe_stream_policy_test COMMAND moe_stream_policy_test)
+
+    add_executable(draft_vocab_policy_test draft_vocab_policy_test.cpp draft_vocab_policy.h)
+    target_include_directories(draft_vocab_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_features(draft_vocab_policy_test PRIVATE cxx_std_17)
+    add_test(NAME draft_vocab_policy_test COMMAND draft_vocab_policy_test)
+
     add_executable(slot_cache_test slot_cache_test.cpp slot_cache.h)
     target_include_directories(slot_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(slot_cache_test PRIVATE ${_LLAMA_COMMON_TARGET}) # vendored nlohmann/json
     target_compile_features(slot_cache_test PRIVATE cxx_std_17)
     add_test(NAME slot_cache_test COMMAND slot_cache_test)
+
+    # Load progress tracker of the LoadProgress RPC (standard library only).
+    add_executable(load_progress_test load_progress_test.cpp load_progress.h)
+    target_include_directories(load_progress_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(load_progress_test PRIVATE Threads::Threads)
+    target_compile_features(load_progress_test PRIVATE cxx_std_17)
+    add_test(NAME load_progress_test COMMAND load_progress_test)
 
     add_executable(model_load_error_test model_load_error_test.cpp model_load_error.h)
     target_include_directories(model_load_error_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -164,6 +240,37 @@ if(LLAMA_GRPC_BUILD_TESTS)
     target_include_directories(stream_peer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_features(stream_peer_test PRIVATE cxx_std_17)
     add_test(NAME stream_peer_test COMMAND stream_peer_test)
+
+    # The memory fit report and the gpu_layers mapping (nlohmann/json only).
+    if (EXISTS "${CMAKE_SOURCE_DIR}/common/engram_placement.h")
+        if (EXISTS "${CMAKE_SOURCE_DIR}/common/localai-fit-auto.cpp")
+            add_executable(engram_loader_check engram_loader_check.cpp)
+            target_include_directories(engram_loader_check PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+            target_link_libraries(engram_loader_check PRIVATE ${_LLAMA_COMMON_TARGET} llama ggml)
+            add_test(NAME engram_loader_check COMMAND engram_loader_check)
+            foreach(env_value IN ITEMS empty invalid)
+                set(value "")
+                if (env_value STREQUAL "invalid")
+                    set(value "invalid")
+                endif()
+                add_test(NAME engram_stream_${env_value} COMMAND ${CMAKE_COMMAND} -E env
+                    "LLAMA_LOCALAI_FIT_STREAM=${value}" $<TARGET_FILE:engram_loader_check> stream-default)
+            endforeach()
+            set_tests_properties(engram_stream_invalid PROPERTIES PASS_REGULAR_EXPRESSION "ignoring LLAMA_LOCALAI_FIT_STREAM")
+        endif()
+        add_executable(engram_metadata_check engram_metadata_check.cpp)
+        target_include_directories(engram_metadata_check PRIVATE ${CMAKE_SOURCE_DIR}/common)
+        target_link_libraries(engram_metadata_check PRIVATE llama ggml)
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/engram-fixture")
+        add_test(NAME engram_metadata_check COMMAND engram_metadata_check)
+        set_tests_properties(engram_metadata_check PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/engram-fixture")
+    endif()
+
+    add_executable(fit_report_test fit_report_test.cpp fit_report.h)
+    target_include_directories(fit_report_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(fit_report_test PRIVATE ${_LLAMA_COMMON_TARGET}) # vendored nlohmann/json
+    target_compile_features(fit_report_test PRIVATE cxx_std_17)
+    add_test(NAME fit_report_test COMMAND fit_report_test)
 
     # Conversation logic of AudioToAudioStream (nlohmann/json only).
     add_executable(realtime_session_test realtime_session_test.cpp realtime_session.h)
@@ -179,5 +286,27 @@ if(LLAMA_GRPC_BUILD_TESTS)
         target_link_libraries(realtime_chat_check PRIVATE ${_LLAMA_COMMON_TARGET})
         target_compile_features(realtime_chat_check PRIVATE cxx_std_17)
         add_test(NAME realtime_chat_check COMMAND realtime_chat_check "${CMAKE_SOURCE_DIR}/models/templates/LFM3.jinja")
+    endif()
+
+    # patches/0011: with thinking off, Gemma 4 closes the thought channel after a tool result.
+    if(EXISTS "${CMAKE_SOURCE_DIR}/models/templates/google-gemma-4-31B-it.jinja")
+        add_executable(gemma4_thinking_check gemma4_thinking_check.cpp)
+        target_link_libraries(gemma4_thinking_check PRIVATE ${_LLAMA_COMMON_TARGET})
+        target_compile_features(gemma4_thinking_check PRIVATE cxx_std_17)
+        add_test(NAME gemma4_thinking_check COMMAND gemma4_thinking_check "${CMAKE_SOURCE_DIR}/models/templates/google-gemma-4-31B-it.jinja")
+    endif()
+
+    # patches/0008: the tool grammar of every chat template of the tree, translated to llguidance,
+    # compiled and replayed against GBNF, with the vocab files of the tree. Catches drift on a bump.
+    if(LLAMA_LLGUIDANCE AND EXISTS "${CMAKE_SOURCE_DIR}/common/gbnf-to-lark.h")
+        add_executable(llg_template_grammars_check llg_template_grammars_check.cpp)
+        target_include_directories(llg_template_grammars_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(llg_template_grammars_check PRIVATE ${_LLAMA_COMMON_TARGET} llama)
+        target_compile_features(llg_template_grammars_check PRIVATE cxx_std_17)
+        add_test(NAME llg_template_grammars_check COMMAND llg_template_grammars_check
+                 "${CMAKE_SOURCE_DIR}/models/templates"
+                 "${CMAKE_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf"
+                 "${CMAKE_SOURCE_DIR}/models/ggml-vocab-llama-bpe.gguf"
+                 "${CMAKE_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf")
     endif()
 endif()

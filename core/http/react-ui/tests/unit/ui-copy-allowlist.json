@@ -11,6 +11,7 @@
   "media:voiceLibrary.api.endpointNote": "not shown by the host UI: the voice add-on carries its own copy; developer API note",
   "modelEditor:tabs.yaml": "admin: the model editor edits the model configuration file",
   "modelEditor:tabs.yamlDescription": "admin: the model editor edits the model configuration file",
+  "modelEditor:engineSettings.fieldHints.options_fit_stream": "admin: the engine settings of the model editor name the environment variable that sets the default of the whole instance, which the admin sets where LocalAI starts",
   "tools:form.uploadHint": "admin: the file types a fine-tuning dataset upload accepts",
   "tools:fineTune.badConfig": "admin: the format of the configuration this page exports",
   "traffic:usage.sourceAdmin": "admin: says which request facts the usage records keep",
@@ -41,5 +42,9 @@
   "addon:tables:schema.ownerOnly": "everyone: the Databases add-on is for designing tables, and their schema is what the person edits",
   "addon:tables:schema.title": "everyone: the Databases add-on is for designing tables, and their schema is what the person edits",
   "addon:voice:voiceLibrary.api.endpointNote": "developer: the API tab of a voice says which route also takes it",
-  "settings:chats_web_searxng_url.desc": "admin: SearXNG answers other programs only with its JSON format on, and its own settings call it that"
+  "settings:chats_web_searxng_url.desc": "admin: SearXNG answers other programs only with its JSON format on, and its own settings call it that",
+  "p2p:share.needsAccount.body": "admin: the key that cannot share a remote is the one set with this variable when the server started, and the admin must know which key it is",
+  "addons:plugins.marketplaces.addDescription": "admin: a plugin marketplace is defined by this file, and the source field takes its address",
+  "addons:plugins.marketplaces.sourceHelp": "admin: a plugin marketplace is defined by this file, and the source field takes its address",
+  "addons:plugins.marketplaces.idHelp": "admin: a plugin marketplace is defined by this file, and the source field takes its address"
 }

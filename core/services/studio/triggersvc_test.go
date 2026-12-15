@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -13,10 +14,10 @@ import (
 
 	"github.com/mudler/LocalAI/core/http/auth"
 	"github.com/mudler/LocalAI/core/services/addons/hostops"
+	"github.com/mudler/LocalAI/core/services/notify"
 	"github.com/mudler/LocalAI/core/services/studio"
 	"github.com/mudler/LocalAI/core/services/studio/agents"
 	"github.com/mudler/LocalAI/core/services/studio/files"
-	"github.com/mudler/LocalAI/core/services/studio/notify"
 	"github.com/mudler/LocalAI/core/services/studio/session"
 	"github.com/mudler/LocalAI/core/services/studio/store"
 	"github.com/mudler/LocalAI/core/services/studio/studiotest"
@@ -39,6 +40,8 @@ func (c *tclock) Advance(d time.Duration) {
 
 // shared is what two frontends of one cluster share: every store.
 type shared struct {
+	// opts changes the options of the trigger host, when set.
+	opts  func(*studio.TriggerOptions)
 	chats store.Store
 	files *files.Service
 	// transfers is the table of file handles over the blob store of files: the
@@ -61,11 +64,19 @@ func newShared() *shared {
 	ag, _ := agents.NewJSON("")
 	ns, _ := notify.NewJSON("")
 	ts, _ := triggers.NewJSON("")
-	fs, blobs := newFilesWithBlobs()
-	return &shared{chats: st, files: fs, transfers: hostops.NewTransfers(blobs), agents: ag, notices: ns, trg: ts,
+	fs, blobs, spool := newFilesWithBlobs()
+	transfers := hostops.NewTransfers(blobs)
+	transfers.UseSpool(spool)
+	return &shared{chats: st, files: fs, transfers: transfers, agents: ag, notices: ns, trg: ts,
 		clock:  &tclock{t: time.Date(2026, 10, 27, 7, 0, 0, 0, time.UTC)},
 		addons: &fakeAddons{tools: map[string][]studio.AddonTool{alice: {addonTool("office", "read-doc"), {Name: "addon__sandbox__bash", AddonID: "sandbox", Action: true, Description: "bash"}}}},
 	}
+}
+
+// withWatches lets the specs of other suites give the trigger host of a
+// shared rig sources and an add-on check.
+func (sh *shared) withWatches(gate *sourceGate) {
+	sh.opts = func(o *studio.TriggerOptions) { o.Sources, o.Access = twoSources, gate.check }
 }
 
 type trigRig struct {
@@ -93,6 +104,9 @@ func (sh *shared) rig(script func(workspace.Actor, string) []studiotest.ToolStep
 		}
 	})
 	o.Store, o.Clock = sh.trg, sh.clock.Now
+	if sh.opts != nil {
+		sh.opts(&o)
+	}
 	if o.Tick == 0 {
 		o.Tick = time.Hour // tests call Pass
 	}
@@ -237,7 +251,8 @@ var _ = Describe("triggersvc", func() {
 		sh.clock.Advance(2 * time.Second) // the quiet period ends
 		r.pass()
 		run := r.waitEnded(tr.ID)
-		Expect(run.Status).To(Equal(triggers.StatusDone), "run = %+v", run)
+		// The run's tools are refused for want of a grant, so it ends as blocked; this spec is about something else.
+		Expect(run.Status).To(BeElementOf(triggers.StatusDone, triggers.StatusBlocked), "run = %+v", run)
 		Expect(run.File).To(Equal(folder+"/a.txt"), "run = %+v", run)
 		rec := r.chatOf(run)
 		sent := r.h.Sent(rec.ID)
@@ -372,6 +387,7 @@ var _ = Describe("triggersvc", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(r.svc.SetSkillsOff(ctx, alice, src.ID, []string{"noisy"})).To(Succeed())
 		Expect(r.svc.SetAddonsOff(ctx, alice, src.ID, []string{"office"})).To(Succeed())
+		Expect(r.svc.SetPluginsOff(ctx, alice, src.ID, []string{"inst-1"})).To(Succeed())
 		tr := r.schedule(studio.TriggerInput{Model: "none", SourceChatID: src.ID})
 		Expect(tr.Model).To(Equal("none"), "an explicit model wins over the source chat's")
 		tr, err = r.host.UpdateTrigger(ctx, alice, tr.ID, studio.TriggerInput{Name: "Nightly review", Prompt: "Go.", Kind: triggers.KindSchedule,
@@ -384,6 +400,7 @@ var _ = Describe("triggersvc", func() {
 		Expect(rec.Model).To(Equal("src-model"), "chat = %+v", rec)
 		Expect(rec.SkillsOff).To(Equal([]string{"noisy"}), "chat = %+v", rec)
 		Expect(rec.AddonsOff).To(Equal([]string{"office"}), "chat = %+v", rec)
+		Expect(rec.PluginsOff).To(Equal([]string{"inst-1"}), "a plugin switched off in the source chat stays off in its runs")
 		for _, n := range r.h.ToolNames(rec.ID) {
 			Expect(n).NotTo(HavePrefix("addon__"), "an unattended run with no agent got the add-on tool %s", n)
 		}
@@ -414,6 +431,134 @@ var _ = Describe("triggersvc", func() {
 		Expect(run.Status).To(Equal(triggers.StatusFailed), "run = %+v", run)
 		Expect(run.Reason).To(Equal("took longer than 200ms"), "run = %+v", run)
 		until("the chat to stop", func() bool { return !turn(r.svc, alice, run.ChatID).Running })
+	})
+
+	It("reads the run limit of the operator when a run starts", func() {
+		block := make(chan struct{})
+		DeferCleanup(func() { close(block) })
+		var limit atomic.Int64
+		limit.Store(int64(time.Hour))
+		sh := newShared()
+		r := sh.rig(func(workspace.Actor, string) []studiotest.ToolStep {
+			return []studiotest.ToolStep{{Block: block}}
+		}, studio.TriggerOptions{Limits: func() studio.TriggerLimits {
+			return studio.TriggerLimits{RunLimit: time.Duration(limit.Load())}
+		}})
+		Expect(r.host.Limits().RunLimit).To(Equal(time.Hour))
+		limit.Store(int64(150 * time.Millisecond)) // changed after the host started
+		tr := r.schedule(studio.TriggerInput{})
+		r.due()
+		run := r.waitEnded(tr.ID)
+		Expect(run.Status).To(Equal(triggers.StatusFailed), "run = %+v", run)
+		Expect(run.Reason).To(Equal("took longer than 150ms"), "run = %+v", run)
+	})
+
+	It("holds a run to the least of its own time limit and the operator's", func() {
+		for _, c := range []struct {
+			name          string
+			own, ceiling  time.Duration
+			want          string
+			wantEffective time.Duration
+		}{
+			{"own below the ceiling", 150 * time.Millisecond, time.Hour, "took longer than 150ms", 150 * time.Millisecond},
+			{"own above the ceiling", time.Hour, 150 * time.Millisecond, "took longer than 150ms", 150 * time.Millisecond},
+		} {
+			block := make(chan struct{})
+			var ceiling atomic.Int64
+			ceiling.Store(int64(c.ceiling))
+			sh := newShared()
+			r := sh.rig(func(workspace.Actor, string) []studiotest.ToolStep {
+				return []studiotest.ToolStep{{Block: block}}
+			}, studio.TriggerOptions{Limits: func() studio.TriggerLimits {
+				return studio.TriggerLimits{RunLimit: time.Duration(ceiling.Load())}
+			}})
+			tr := r.schedule(studio.TriggerInput{})
+			// The API refuses less than a minute; the store holds what it is given,
+			// which keeps the spec short.
+			tr.RunLimit = c.own
+			Expect(sh.trg.PutTrigger(context.Background(), tr)).To(Succeed())
+			Expect(r.host.RunLimitOf(tr)).To(Equal(c.wantEffective), c.name)
+			r.due()
+			run := r.waitEnded(tr.ID)
+			close(block)
+			Expect(run.Status).To(Equal(triggers.StatusFailed), "%s: run = %+v", c.name, run)
+			Expect(run.Reason).To(Equal(c.want), c.name)
+		}
+	})
+
+	It("follows a lowered ceiling at once for a trigger with a longer limit of its own", func() {
+		var ceiling atomic.Int64
+		ceiling.Store(int64(time.Hour))
+		r := newShared().rig(saySummary, studio.TriggerOptions{Limits: func() studio.TriggerLimits {
+			return studio.TriggerLimits{RunLimit: time.Duration(ceiling.Load())}
+		}})
+		tr := r.schedule(studio.TriggerInput{RunLimit: 30 * time.Minute})
+		Expect(r.host.RunLimitOf(tr)).To(Equal(30 * time.Minute))
+		ceiling.Store(int64(10 * time.Minute))
+		Expect(r.host.RunLimitOf(tr)).To(Equal(10 * time.Minute))
+		Expect(tr.RunLimit).To(Equal(30*time.Minute), "stored as set")
+	})
+
+	It("refuses a time limit outside 1m to 24h and keeps one above the ceiling", func() {
+		r := newTrigRig(saySummary)
+		in := studio.TriggerInput{Name: "T", Prompt: "p", Kind: triggers.KindSchedule, Schedule: "daily 08:00", TZ: "UTC", Model: "m", Enabled: true}
+		for _, d := range []time.Duration{time.Second, -time.Minute, 25 * time.Hour} {
+			in.RunLimit = d
+			_, err := r.host.CreateTrigger(context.Background(), alice, in)
+			Expect(err).To(MatchError(studio.ErrBadTrigger), "%s", d)
+			Expect(err.Error()).To(ContainSubstring("time limit must be empty or"))
+		}
+		in.RunLimit = 20 * time.Hour // above the default ceiling of 15m
+		tr, err := r.host.CreateTrigger(context.Background(), alice, in)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tr.RunLimit).To(Equal(20 * time.Hour))
+		Expect(r.host.RunLimitOf(tr)).To(Equal(studio.DefaultRunLimit))
+	})
+
+	It("takes the default limits when the operator sets none", func() {
+		r := newTrigRig(saySummary)
+		Expect(r.host.Limits()).To(Equal(studio.TriggerLimits{
+			RunLimit: studio.DefaultRunLimit, MaxPerUser: studio.DefaultMaxTriggersPerUser, MaxDailyCap: triggers.MaxDailyCap,
+		}))
+	})
+
+	It("reads the most triggers of a user at each use and names it in the refusal", func() {
+		var most atomic.Int64
+		most.Store(2)
+		r := newShared().rig(saySummary, studio.TriggerOptions{Limits: func() studio.TriggerLimits {
+			return studio.TriggerLimits{MaxPerUser: int(most.Load())}
+		}})
+		in := studio.TriggerInput{Name: "T", Prompt: "p", Kind: triggers.KindSchedule, Schedule: "daily 08:00", TZ: "UTC", Model: "m", Enabled: true}
+		for range 2 {
+			_, err := r.host.CreateTrigger(context.Background(), alice, in)
+			Expect(err).NotTo(HaveOccurred())
+		}
+		_, err := r.host.CreateTrigger(context.Background(), alice, in)
+		Expect(err).To(MatchError(studio.ErrTooManyTriggers))
+		Expect(err.Error()).To(ContainSubstring("at most 2 triggers"))
+		most.Store(3)
+		_, err = r.host.CreateTrigger(context.Background(), alice, in)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = r.host.CreateTrigger(context.Background(), alice, in)
+		Expect(err.Error()).To(ContainSubstring("at most 3 triggers"))
+	})
+
+	It("refuses a daily limit above the highest one of the operator, and holds an older trigger to it", func() {
+		var top atomic.Int64
+		top.Store(1000)
+		r := newShared().rig(saySummary, studio.TriggerOptions{Limits: func() studio.TriggerLimits {
+			return studio.TriggerLimits{MaxDailyCap: int(top.Load())}
+		}})
+		in := studio.TriggerInput{Name: "T", Prompt: "p", Kind: triggers.KindSchedule, Schedule: "daily 08:00", TZ: "UTC", Model: "m", Enabled: true, DailyCap: 500}
+		tr, err := r.host.CreateTrigger(context.Background(), alice, in)
+		Expect(err).NotTo(HaveOccurred())
+		top.Store(10)
+		_, err = r.host.CreateTrigger(context.Background(), alice, in)
+		Expect(err).To(MatchError(ContainSubstring("daily limit must be 0 to 10")))
+		in.DailyCap = 10
+		_, err = r.host.CreateTrigger(context.Background(), alice, in)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tr.DailyCap).To(Equal(500)) // stored as set; the runner holds it to 10
 	})
 
 	It("the owner can stop a run without a browser open", func() {

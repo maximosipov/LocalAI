@@ -20,7 +20,9 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/mudler/LocalAI/core/application"
 	"github.com/mudler/LocalAI/core/http/auth"
+	"github.com/mudler/LocalAI/core/privacy"
 	"github.com/mudler/LocalAI/core/schema"
+	"github.com/mudler/LocalAI/core/telemetry"
 	"github.com/mudler/LocalAI/core/trace/tracepersist"
 	"github.com/mudler/xlog"
 )
@@ -87,7 +89,7 @@ func initializeTracing(dataPath string, maxItems int) {
 	}
 	key := filepath.Join(dataPath, strconv.Itoa(maxItems))
 	mu.Lock()
-	if traceBuffer != nil && traceStoreKey == key {
+	if traceBuffer != nil && traceStoreKey == key && (traceStore == nil || !traceStore.Closed()) {
 		mu.Unlock()
 		return
 	}
@@ -137,7 +139,7 @@ func initializeTracing(dataPath string, maxItems int) {
 				}
 				mu.Unlock()
 				if command.store != nil {
-					if err := command.store.Append(exchange.ID, exchange); err != nil {
+					if err := command.store.Append(exchange.ID, exchange); err != nil && !errors.Is(err, tracepersist.ErrClosed) {
 						xlog.Warn("Failed to persist API trace", "error", err)
 					}
 				}
@@ -245,6 +247,10 @@ func TraceMiddleware(app *application.Application) echo.MiddlewareFunc {
 			if !app.ApplicationConfig().EnableTracing {
 				return next(c)
 			}
+			// A zero-retention request leaves no trace: it would hold the bodies.
+			if !privacy.Allows(c.Request().Context(), privacy.StoreTrace) {
+				return next(c)
+			}
 
 			// Biometric routes can carry vectors in either direction and JSON
 			// diarization carries base64 audio even without profile export.
@@ -252,6 +258,10 @@ func TraceMiddleware(app *application.Application) echo.MiddlewareFunc {
 			// including registration if tracing is installed globally later.
 			switch c.Path() {
 			case "/v1/audio/diarization", "/audio/diarization", "/v1/voice/register":
+				return next(c)
+			// A join token is a credential: the mint response holds it in plain
+			// text, and a worker sends a token in the body of its registration.
+			case "/api/cluster/join-tokens", "/api/node/register":
 				return next(c)
 			}
 
@@ -303,6 +313,13 @@ func TraceMiddleware(app *application.Application) echo.MiddlewareFunc {
 				exchange.UserID = user.ID
 				exchange.UserName = user.Name
 			}
+			// Publish the exchange ID to the trace exporter. The OTel
+			// middleware stamps it on the server span once the handler
+			// returns, and backend spans read it from the request context, so
+			// a span in the collector can be joined to the captured
+			// request/response payload kept in-process.
+			c.Set(telemetry.ExchangeIDKey, exchange.ID)
+			c.SetRequest(c.Request().WithContext(telemetry.WithExchangeID(c.Request().Context(), exchange.ID)))
 			mu.Lock()
 			inFlightTraces[exchange.ID] = exchange
 			mu.Unlock()

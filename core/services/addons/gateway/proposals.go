@@ -65,6 +65,7 @@ type ProposalEffects struct {
 // Proposal is the public view of a stored proposal. It never carries the
 // credential that proposed it.
 type Proposal struct {
+	ChatOutputs bool `json:"chatOutputs,omitempty"`
 	// ID is the proposal identifier. It is the operation identifier of the
 	// stored operation, so a lost reply is always resolved by the same ID.
 	ID          string `json:"id"`
@@ -98,6 +99,9 @@ type Proposal struct {
 	// host surface such as the browser: a chat or an agent never applies it.
 	// The write mode of the binding or the approval of the tool asks for it.
 	AwaitsPerson bool `json:"awaitsPerson,omitempty"`
+	// Hold says why it awaits a person: write_mode_propose (the connection is
+	// in the mode that only proposes) or approval_always (the tool always asks).
+	Hold string `json:"hold,omitempty"`
 	// ConnectionID and ConnectionName say which connection of the person the
 	// change will be made with. They are present for a write of an add-on that
 	// runs with a credential, and the apply uses that very connection.
@@ -216,7 +220,16 @@ const (
 	// proposalPending lists the caller's own pending proposals. It is
 	// read-only. The call's ID is the request's operation ID.
 	proposalPending = "pending"
+	// proposalWithdraw is the host taking back a proposal it has just stored.
+	// Only WithdrawProposal sends it, and no route calls that.
+	proposalWithdraw = "withdraw"
 )
+
+// proposalWithdrawer is a broker that can cancel the actor's own proposal
+// without the per-user add-on check and without describing it.
+type proposalWithdrawer interface {
+	Withdraw(ctx context.Context, actor contract.Actor, id string) error
+}
 
 // ProposalCall is the body a frontend forwards to the owner.
 type ProposalCall struct {
@@ -224,6 +237,9 @@ type ProposalCall struct {
 	ID     string `json:"id,omitempty"`
 	Digest string `json:"digest,omitempty"`
 	Reason string `json:"reason,omitempty"`
+	// ChatConfirmed marks a confirm that the host took from a paired sender in
+	// a messaging chat (see WithChatConfirmed).
+	ChatConfirmed bool `json:"chatConfirmed,omitempty"`
 }
 
 // wireAction is the action the carrier classifies a proposal call by. Only
@@ -256,7 +272,7 @@ func (e *ProposalUnavailable) Unwrap() error { return ErrUnavailable }
 // stateChanging reports the proposal calls that can move a proposal. Get and
 // reconcile only look, so their outages stay plain unavailability.
 func (c ProposalCall) stateChanging() bool {
-	return c.Op == proposalPropose || c.Op == proposalConfirm || c.Op == proposalCancel || c.Op == proposalResolve
+	return c.Op == proposalPropose || c.Op == proposalConfirm || c.Op == proposalCancel || c.Op == proposalResolve || c.Op == proposalWithdraw
 }
 
 // proposalOutcome classifies a failed proposal call by the owner's state, the
@@ -298,9 +314,18 @@ func (g *Gateway) proposalLocal(ctx context.Context, a contract.Actor, request c
 	case proposalPropose:
 		return g.Proposals.Propose(ctx, a, request)
 	case proposalConfirm:
+		if call.ChatConfirmed {
+			ctx = WithChatConfirmed(ctx)
+		}
 		return g.Proposals.Confirm(ctx, a, call.ID, call.Digest)
 	case proposalCancel:
 		return g.Proposals.Cancel(ctx, a, call.ID)
+	case proposalWithdraw:
+		w, ok := g.Proposals.(proposalWithdrawer)
+		if !ok {
+			return Proposal{}, ErrUnavailable
+		}
+		return Proposal{}, w.Withdraw(ctx, a, call.ID)
 	case proposalGet:
 		return g.Proposals.Get(ctx, a, call.ID)
 	case proposalReconcile:
@@ -320,12 +345,21 @@ func (g *Gateway) Propose(ctx context.Context, a contract.Actor, request contrac
 // ConfirmProposal applies a pending proposal. The owner accepts it only from a
 // credential that stands for a human at a host-owned confirmation surface.
 func (g *Gateway) ConfirmProposal(ctx context.Context, a contract.Actor, id, digest string) (Proposal, error) {
-	return g.proposal(ctx, a, contract.Request{OperationID: id}, ProposalCall{Op: proposalConfirm, ID: id, Digest: digest})
+	return g.proposal(ctx, a, contract.Request{OperationID: id}, ProposalCall{Op: proposalConfirm, ID: id, Digest: digest, ChatConfirmed: ChatConfirmed(ctx)})
 }
 
 // CancelProposal withdraws a pending proposal.
 func (g *Gateway) CancelProposal(ctx context.Context, a contract.Actor, id string) (Proposal, error) {
 	return g.proposal(ctx, a, contract.Request{OperationID: id}, ProposalCall{Op: proposalCancel, ID: id})
+}
+
+// WithdrawProposal cancels a proposal that the host has just stored for the
+// actor and could not apply. It works when the per-user add-on check refuses or
+// cannot answer, so the proposal cannot be confirmed later. It returns nothing
+// about the proposal. It is for the tool adapter only: no route calls it.
+func (g *Gateway) WithdrawProposal(ctx context.Context, a contract.Actor, id string) error {
+	_, err := g.proposal(ctx, a, contract.Request{OperationID: id}, ProposalCall{Op: proposalWithdraw, ID: id})
+	return err
 }
 
 // GetProposal reads a stored proposal of the actor.
@@ -432,7 +466,7 @@ func uncertainProposal(call ProposalCall, id string) error {
 	switch call.Op {
 	case proposalConfirm:
 		return &OutcomeUnknown{OperationID: id}
-	case proposalPropose, proposalCancel, proposalResolve:
+	case proposalPropose, proposalCancel, proposalResolve, proposalWithdraw:
 		return &ProposalUnavailable{ProposalID: id}
 	}
 	return ErrUnavailable
@@ -443,6 +477,7 @@ type proposalWire struct {
 	Type        string `json:"type"`
 	OperationID string `json:"operationId"`
 	BlockedBy   string `json:"blockedBy,omitempty"`
+	refusalWire
 }
 
 const (
@@ -467,7 +502,7 @@ func proposalFailure(w http.ResponseWriter, call ProposalCall, id string, e erro
 		// outage, and the proposal ID is not an unknown outcome.
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(proposalWire{Type: wireInvalid, OperationID: id})
+		_ = json.NewEncoder(w).Encode(proposalWire{Type: wireInvalid, OperationID: id, refusalWire: refusalWireOf(e)})
 		return
 	}
 	if errors.As(e, &blocked) && blocked.BlockedBy != "" && StatusFor(e) == http.StatusForbidden {
@@ -512,7 +547,7 @@ func proposalReplyError(r io.Reader, call ProposalCall, id string) error {
 		case wireProposalUnavailable:
 			return &ProposalUnavailable{ProposalID: id}
 		case wireInvalid:
-			return ErrInvalidRequest
+			return b.refusalWire.err()
 		}
 	}
 	return uncertainProposal(call, id)

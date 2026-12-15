@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/core/services/galleryop"
+	"github.com/mudler/LocalAI/core/telemetry"
 	"github.com/mudler/LocalAI/core/templates"
 	"github.com/mudler/LocalAI/core/trace"
 
@@ -36,9 +38,29 @@ type LLMResponse struct {
 type TokenUsage struct {
 	Prompt                 int
 	Completion             int
+	CachedTokens           int // prompt tokens served from the backend KV/prompt cache
 	TimingPromptProcessing float64
 	TimingTokenGeneration  float64
 	ChatDeltas             []*proto.ChatDelta // per-chunk deltas from C++ autoparser (only set during streaming)
+}
+
+// ApplyReply copies token counts, timings and cached prompt tokens from a
+// backend Reply. Streaming always overwrites prompt/completion; callers that
+// already counted tokens (the non-streaming Predict path) pass
+// overwriteCounts=false so a prior tokenize result is kept.
+func (u *TokenUsage) ApplyReply(reply *proto.Reply, overwriteCounts bool) {
+	if reply == nil {
+		return
+	}
+	if overwriteCounts || u.Prompt == 0 {
+		u.Prompt = int(reply.GetPromptTokens())
+	}
+	if overwriteCounts || u.Completion == 0 {
+		u.Completion = int(reply.GetTokens())
+	}
+	u.TimingTokenGeneration = reply.GetTimingTokenGeneration()
+	u.TimingPromptProcessing = reply.GetTimingPromptProcessing()
+	u.CachedTokens = int(reply.GetCachedTokens())
 }
 
 func needsThinkingProbe(c *config.ModelConfig) bool {
@@ -55,6 +77,29 @@ func needsThinkingProbe(c *config.ModelConfig) bool {
 // whenever the slot is empty or the model was not already resident.
 func needsMediaMarkerProbe(mediaMarker string, modelAlreadyLoaded bool) bool {
 	return mediaMarker == "" || !modelAlreadyLoaded
+}
+
+// metadataProbeDue reports whether ModelInference reads the model metadata
+// from the backend after Load.
+//
+// Only llama.cpp backends answer the probe; for the others it reads nothing
+// and writes back what the config already holds, so it is skipped. A
+// reasoning slot that is still empty is probed until the probe fills it, as
+// before. The media marker is probed after a cold Load and while it is empty,
+// except on a running instance that answered the probe already: it answers
+// the same way for the rest of its life, so a text model, whose marker stays
+// empty, no longer pays a ModelMetadata round trip on every request.
+func metadataProbeDue(c *config.ModelConfig, loaded *model.Model) bool {
+	if !config.IsLlamaCppBackend(c.Backend) {
+		return false
+	}
+	if needsThinkingProbe(c) {
+		return true
+	}
+	if loaded != nil && loaded.MetadataProbed() {
+		return false
+	}
+	return needsMediaMarkerProbe(c.MediaMarker, loaded != nil)
 }
 
 // persistProbedReasoning writes the post-probe reasoning slots (and media
@@ -99,6 +144,21 @@ func (t TokenUsage) ChatDeltaReasoningAndContent() (reasoning, content string) {
 	return reasoning, content
 }
 
+// modelListed reports whether galleryop.ListModels with SKIP_ALWAYS lists
+// modelName. That list holds the name of every loaded config, so a config of
+// that name answers it without building the list, which copies every config
+// for every request.
+func modelListed(cl *config.ModelConfigLoader, loader *model.ModelLoader, modelName string) (bool, error) {
+	if cl.HasModelConfig(modelName) {
+		return true, nil
+	}
+	modelNames, err := galleryop.ListModels(cl, loader, nil, galleryop.SKIP_ALWAYS)
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(modelNames, modelName), nil
+}
+
 // ModelInferenceFunc is a test-friendly indirection to call model inference logic.
 // Tests can override this variable to provide a stub implementation.
 var ModelInferenceFunc = ModelInference
@@ -106,17 +166,32 @@ var ModelInferenceFunc = ModelInference
 func ModelInference(ctx context.Context, s string, messages schema.Messages, images, videos, audios []string, loader *model.ModelLoader, c *config.ModelConfig, cl *config.ModelConfigLoader, o *config.ApplicationConfig, tokenCallback func(string, TokenUsage) bool, tools string, toolChoice string, logprobs *int, topLogprobs *int, logitBias map[string]float64, metadata map[string]string) (func() (LLMResponse, error), error) {
 	modelFile := c.Model
 
+	// Timestamp the first streamed token so the trace can report time to
+	// first token. Only worth doing when spans are actually exported; the
+	// callback runs per token, and a no-op wrapper there would be pure
+	// overhead on every streaming request.
+	var firstTokenAt atomic.Int64
+	if tokenCallback != nil && telemetry.Enabled() {
+		userTokenCallback := tokenCallback
+		tokenCallback = func(token string, usage TokenUsage) bool {
+			if firstTokenAt.Load() == 0 {
+				firstTokenAt.Store(time.Now().UnixNano())
+			}
+			return userTokenCallback(token, usage)
+		}
+	}
+
 	// Check if the modelFile exists, if it doesn't try to load it from the gallery
 	if o.AutoloadGalleries { // experimental
-		modelNames, err := galleryop.ListModels(cl, loader, nil, galleryop.SKIP_ALWAYS)
-		if err != nil {
-			return nil, err
-		}
 		modelName := c.Name
 		if modelName == "" {
 			modelName = c.Model
 		}
-		if !slices.Contains(modelNames, modelName) {
+		listed, err := modelListed(cl, loader, modelName)
+		if err != nil {
+			return nil, err
+		}
+		if !listed {
 			utils.ResetDownloadTimers()
 			// if we failed to load the model, we try to download it
 			err := gallery.InstallModelFromGallery(ctx, o.Galleries, o.BackendGalleries, o.SystemState, loader, modelName, gallery.GalleryModel{}, utils.DisplayDownloadFunction, o.EnforcePredownloadScans, o.AutoloadBackendGalleries, o.RequireBackendIntegrity, gallery.WithArtifactMaterializer(o.ModelArtifactMaterializer))
@@ -148,7 +223,7 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 	// re-probes MediaMarker even when a previous process's marker is cached on
 	// the config (#12246). Load itself may cache-hit; the flag must reflect the
 	// pre-Load state.
-	modelAlreadyLoaded := loader.CheckIsLoaded(c.ModelID()) != nil
+	loaded := loader.CheckIsLoaded(c.ModelID())
 	inferenceModel, err := loader.Load(opts...)
 	if err != nil {
 		recordModelLoadFailure(o, c.Name, c.Backend, err, map[string]any{"model_file": modelFile})
@@ -161,9 +236,7 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 	// by custom chat templates so markers line up with what mtmd expects).
 	// Thinking slots are probed only while empty; the media marker is also
 	// re-probed after a cold Load because llama.cpp randomizes it per process.
-	shouldProbeThinking := needsThinkingProbe(c)
-	needsMarkerProbe := needsMediaMarkerProbe(c.MediaMarker, modelAlreadyLoaded)
-	if shouldProbeThinking || needsMarkerProbe {
+	if metadataProbeDue(c, loaded) {
 		modelOpts := grpcModelOpts(*c, o.SystemState.Model.ModelsPath)
 		// DetectThinkingSupportFromBackend only fills reasoning slots that are
 		// still nil, so a slot that already carries a value here was populated by
@@ -175,7 +248,9 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 		// fill.
 		persistDisableReasoning := c.ReasoningConfig.DisableReasoning == nil
 		persistDisableTagPrefill := c.ReasoningConfig.DisableReasoningTagPrefill == nil
-		config.DetectThinkingSupportFromBackend(ctx, c, inferenceModel, modelOpts)
+		if config.DetectThinkingSupportFromBackend(ctx, c, inferenceModel, modelOpts) && loaded != nil {
+			loaded.MarkMetadataProbed()
+		}
 		// Update the config in the loader so it persists for future requests
 		persistProbedReasoning(cl, c.Name, c, persistDisableReasoning, persistDisableTagPrefill)
 	}
@@ -184,17 +259,18 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 	// if we are using the tokenizer template, we need to convert the messages to proto messages
 	// unless the prompt has already been tokenized (non-chat endpoints + functions)
 	if c.TemplateConfig.UseTokenizerTemplate && len(messages) > 0 {
-		protoMessages = messages.ToProto()
+		protoMessages = tokenizerMessages(messages, c)
 	}
 
 	// in GRPC, the backend is supposed to answer to 1 single token if stream is not supported
 	var capturedPredictOpts *proto.PredictOptions
 	fn := func() (LLMResponse, error) {
+		defer hideOutputFor(ctx, loader, *c)()
 		opts := gRPCPredictOpts(*c, loader.ModelPath)
-		// Merge request-level metadata (overrides config defaults)
-		for k, v := range metadata {
-			opts.Metadata[k] = v
-		}
+		withRequestPrivacy(ctx, opts)
+		withRequestPriority(ctx, opts)
+		withPromptCacheSalt(ctx, opts, *c, o)
+		mergeRequestMetadata(opts, metadata)
 		// The prompt was rendered with the sentinel "<__media__>" marker because
 		// middleware templating runs before the backend is loaded and probed.
 		// Once we know the backend's actual media marker, substitute so marker
@@ -257,19 +333,17 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 				tokenCallback(c.TemplateConfig.ReplyPrefix, tokenUsage)
 			}
 
-			ss := ""
+			var ss strings.Builder
 			var logprobs *schema.Logprobs
 			var allChatDeltas []*proto.ChatDelta
 
-			var partialRune []byte
+			var runes runeAssembler
+			measure := startLocalMeasure(inferenceModel, c.ModelID())
 			err := inferenceModel.PredictStream(ctx, opts, func(reply *proto.Reply) {
 				msg := reply.Message
-				partialRune = append(partialRune, msg...)
 
-				tokenUsage.Prompt = int(reply.PromptTokens)
-				tokenUsage.Completion = int(reply.Tokens)
-				tokenUsage.TimingTokenGeneration = reply.TimingTokenGeneration
-				tokenUsage.TimingPromptProcessing = reply.TimingPromptProcessing
+				tokenUsage.ApplyReply(reply, true)
+				measure.reply(reply, true)
 
 				// Collect chat deltas from C++ autoparser
 				if len(reply.ChatDeltas) > 0 {
@@ -287,22 +361,10 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 					}
 				}
 
-				// Process complete runes and accumulate them
-				var completeRunes []byte
-				for len(partialRune) > 0 {
-					r, size := utf8.DecodeRune(partialRune)
-					if r == utf8.RuneError {
-						// incomplete rune, wait for more bytes
-						break
-					}
-					completeRunes = append(completeRunes, partialRune[:size]...)
-					partialRune = partialRune[size:]
-				}
-
-				// If we have complete runes, send them as a single token
-				if len(completeRunes) > 0 {
-					tokenCallback(string(completeRunes), tokenUsage)
-					ss += string(completeRunes)
+				// Send the complete runes as a single token
+				if token := runes.write(msg); token != "" {
+					tokenCallback(token, tokenUsage)
+					ss.WriteString(token)
 				}
 
 				if len(msg) == 0 {
@@ -312,30 +374,30 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 				// Clear per-chunk deltas so they don't leak to the next chunk
 				tokenUsage.ChatDeltas = nil
 			})
+			if err == nil {
+				measure.done()
+			} else {
+				measure.abandon()
+			}
 			if len(allChatDeltas) > 0 {
 				xlog.Debug("[ChatDeltas] streaming completed, accumulated deltas from C++ autoparser", "total_deltas", len(allChatDeltas))
 			}
 			return LLMResponse{
-				Response:   ss,
+				Response:   ss.String(),
 				Usage:      tokenUsage,
 				Logprobs:   logprobs,
 				ChatDeltas: allChatDeltas,
 			}, err
 		} else {
 			// TODO: Is the chicken bit the only way to get here? is that acceptable?
+			measure := startLocalMeasure(inferenceModel, c.ModelID())
 			reply, err := inferenceModel.Predict(ctx, opts)
 			if err != nil {
 				return LLMResponse{}, err
 			}
-			if tokenUsage.Prompt == 0 {
-				tokenUsage.Prompt = int(reply.PromptTokens)
-			}
-			if tokenUsage.Completion == 0 {
-				tokenUsage.Completion = int(reply.Tokens)
-			}
-
-			tokenUsage.TimingTokenGeneration = reply.TimingTokenGeneration
-			tokenUsage.TimingPromptProcessing = reply.TimingPromptProcessing
+			tokenUsage.ApplyReply(reply, false)
+			measure.reply(reply, false)
+			measure.done()
 
 			response := string(reply.Message)
 			if c.TemplateConfig.ReplyPrefix != "" {
@@ -397,7 +459,7 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 		originalFn := fn
 		fn = func() (LLMResponse, error) {
 			startTime := time.Now()
-			traceID := trace.BeginBackendTrace(trace.BackendTrace{
+			traceID := trace.BeginBackendTraceFor(ctx, trace.BackendTrace{
 				Timestamp: startTime,
 				Type:      trace.BackendTraceLLM,
 				ModelName: c.Name,
@@ -455,7 +517,7 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 				errStr = err.Error()
 			}
 
-			trace.RecordBackendTrace(trace.BackendTrace{
+			trace.RecordBackendTraceFor(ctx, trace.BackendTrace{
 				ID:        traceID,
 				Timestamp: startTime,
 				Duration:  duration,
@@ -470,6 +532,21 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 			return resp, err
 		}
 	}
+	// Instrument the backend call before the queueing wrapper is applied, so
+	// the span measures the model call itself and not the wait for a global
+	// backend slot.
+	if telemetry.Enabled() {
+		// One span per call of the returned function: retries and n>1 sample
+		// the backend more than once, and each attempt is its own model call.
+		// A call with no messages is a prompt-only utility call (moderation,
+		// compression, title generation), not a chat turn.
+		operation := "chat"
+		if len(messages) == 0 {
+			operation = "text_completion"
+		}
+		fn = instrumentInferenceAttempts(ctx, c, tokenCallback != nil, operation, &firstTokenAt, fn)
+	}
+
 	originalFn := fn
 	fn = func() (LLMResponse, error) {
 		release, err := AcquireGlobalBackendSlot()
@@ -481,6 +558,33 @@ func ModelInference(ctx context.Context, s string, messages schema.Messages, ima
 	}
 
 	return fn, nil
+}
+
+// runeAssembler holds the bytes of a rune that a reply split, so that each
+// token passed on holds only complete runes.
+type runeAssembler struct {
+	pending []byte
+}
+
+// write adds msg and returns the complete runes at the start of what is
+// pending, up to the first byte that does not decode (an incomplete rune
+// waits for more bytes).
+func (a *runeAssembler) write(msg []byte) string {
+	a.pending = append(a.pending, msg...)
+	n := 0
+	for n < len(a.pending) {
+		r, size := utf8.DecodeRune(a.pending[n:])
+		if r == utf8.RuneError {
+			break
+		}
+		n += size
+	}
+	if n == 0 {
+		return ""
+	}
+	token := string(a.pending[:n])
+	a.pending = append(a.pending[:0], a.pending[n:]...)
+	return token
 }
 
 var cutstrings map[string]*regexp.Regexp = make(map[string]*regexp.Regexp)

@@ -1,12 +1,23 @@
 import { API_CONFIG } from './config'
+import { localDailyPath, localHistoryPath, nodeDailyPath, nodeHistoryPath, nodesDailyPath, NODES_HISTORY_PATH } from './nodeTelemetry'
 import { apiUrl } from './basePath'
 import { chatsListPath } from './chatsQuery'
+import { addonsApi } from './addonsClient'
+import { confirmedPost } from './upgradeRun'
+import { createSharesApi } from './sharesApi'
+import { createFolderSharesApi } from './folderSharesApi'
+import { createPageSharesApi } from './pageSharesApi'
+import { reportUnauthorized } from './sessionEvents'
+import { INCOGNITO_HEADER, forgetIncognitoChat, incognitoChatLevel, incognitoHeaders } from './incognito'
 
 const enc = encodeURIComponent
 const userQ = (userId) => userId ? `?user_id=${enc(userId)}` : ''
 
 async function handleResponse(response) {
   if (!response.ok) {
+    // One place hears every expired session. The session provider decides
+    // whether this 401 ends it; the call still fails as before.
+    if (response.status === 401) reportUnauthorized(response.url)
     let errorMessage = `HTTP ${response.status}`
     let errorBody = null
     try {
@@ -44,10 +55,13 @@ function buildUrl(endpoint, params) {
 }
 
 async function fetchJSON(endpoint, options = {}) {
-  const response = await fetch(apiUrl(endpoint), {
+  const init = {
     headers: { 'Content-Type': 'application/json', ...options.headers },
     ...options,
-  })
+  }
+  // While an incognito chat is open, every request carries its level.
+  init.headers = incognitoHeaders(init.headers)
+  const response = await fetch(apiUrl(endpoint), init)
   return handleResponse(response)
 }
 
@@ -59,21 +73,74 @@ async function postJSON(endpoint, body, options = {}) {
   })
 }
 
+// Engine runtime settings: the engines whose settings LocalAI maps, the
+// settings the model editor's Runtime tuning section draws, and the two-way
+// translation between a model config and an engine command line.
+//
+//   list({ backend })                -> { engines: [{ id, name, binary, backends, capabilities }] }
+//                                       backend: only the engine that serves it
+//   settingsSchema(engine)           -> { id, name, binary, capabilities, flags, groups, combined, presets,
+//                                         reserved_options, placement, example }
+//   commandPreview(engine, config)   -> { command, warnings }          config: a model config (YAML keys)
+//   parseCommand(engine, command)    -> { fields, options, unmapped: [{ flag, value, reason }], warnings, placements }
+//   placement(engine, body)          -> { option, placement, raw }     body: { placement } builds an entry,
+//                                                                     { option } reads one back
+export const engineSettingsApi = {
+  // An empty backend is a real question (a model with no backend), so the
+  // parameter is kept even when empty.
+  list: (params, options) => fetchJSON(params?.backend === undefined
+    ? API_CONFIG.endpoints.engines
+    : `${API_CONFIG.endpoints.engines}?backend=${encodeURIComponent(params.backend)}`, options),
+  settingsSchema: (engine, options) => fetchJSON(API_CONFIG.endpoints.engineSettingsSchema(engine), options),
+  commandPreview: (engine, config, options) => postJSON(API_CONFIG.endpoints.engineCommandPreview(engine), { config }, options),
+  parseCommand: (engine, command, options) => postJSON(API_CONFIG.endpoints.engineParseCommand(engine), { command }, options),
+  placement: (engine, body, options) => postJSON(API_CONFIG.endpoints.enginePlacement(engine), body, options),
+}
+
 // Models API
 export const modelsApi = {
   list: (params) => fetchJSON(buildUrl(API_CONFIG.endpoints.models, params)),
+  // Remote sources (Hugging Face and the sources that add-ons provide). params
+  // come from remoteSearchParams().
+  search: (params, options) => fetchJSON(buildUrl(API_CONFIG.endpoints.modelsSearch, params), options),
+  // The installed sources with their filters, the person's enabled set, and
+  // the enabled IDs that no installed add-on provides.
+  searchSources: (options) => fetchJSON(API_CONFIG.endpoints.modelsSearchSources, options),
+  setSearchSources: (enabled) => fetchJSON(API_CONFIG.endpoints.modelsSearchSources, { method: 'PUT', body: JSON.stringify({ enabled }) }),
+  // What one search result offers: files grouped by quantization, licence,
+  // gated flag, description, the backend an import would pick.
+  remoteFiles: (uri, options) => fetchJSON(buildUrl(API_CONFIG.endpoints.modelsRemoteFiles, { uri }), options),
+  // The gallery estimate for a remote repository: one variant, and every
+  // variant in `variants`. file is the first file of a variant; omitted means
+  // the recommended one.
+  remoteEstimate: (uri, file, contexts, options) => fetchJSON(
+    buildUrl(API_CONFIG.endpoints.modelsRemoteEstimate, {
+      uri,
+      ...(file ? { file } : {}),
+      ...(contexts?.length ? { contexts: contexts.join(',') } : {}),
+    }),
+    options,
+  ),
   listV1: () => fetchJSON(API_CONFIG.endpoints.modelsList),
+  // The live cold load of a model in distributed mode: phase, node, progress
+  // and the phase budget. 404 when no load runs.
+  loadStatus: (id) => fetchJSON(API_CONFIG.endpoints.modelLoadStatus(id)),
   listNativeCapabilities: () => fetchJSON('/v1/models/capabilities'),
   listCapabilities: () => fetchJSON(API_CONFIG.endpoints.modelsCapabilities),
   listAliases: () => fetchJSON(API_CONFIG.endpoints.modelsAliases),
   // variant is optional. Omitting it lets the server auto-select the best
   // build for this host, which is what the listing's auto_variant predicted.
-  install: (id, variant) => postJSON(
-    variant
-      ? `${API_CONFIG.endpoints.installModel(id)}?variant=${encodeURIComponent(variant)}`
-      : API_CONFIG.endpoints.installModel(id),
+  // contextSize is optional too: the window to write into the installed config,
+  // as the recommendation reports it.
+  install: (id, variant, contextSize) => postJSON(
+    buildUrl(API_CONFIG.endpoints.installModel(id), {
+      ...(variant ? { variant } : {}),
+      ...(contextSize > 0 ? { context_size: contextSize } : {}),
+    }),
     {}
   ),
+  // The curated first-run choice for this machine. Open to every signed-in user.
+  recommended: () => fetchJSON(API_CONFIG.endpoints.modelsRecommended),
   delete: (id) => postJSON(API_CONFIG.endpoints.deleteModel(id), {}),
   estimate: (id, contexts) => fetchJSON(
     buildUrl(API_CONFIG.endpoints.modelEstimate(id),
@@ -82,7 +149,6 @@ export const modelsApi = {
   // Companion to estimate: the listing reports only has_variants, so the
   // description is fetched per entry, on demand.
   variants: (id) => fetchJSON(API_CONFIG.endpoints.modelVariants(id)),
-  getConfig: (id) => postJSON(API_CONFIG.endpoints.modelConfig(id), {}),
   getConfigJson: (name) => fetchJSON(API_CONFIG.endpoints.modelConfigJson(name)),
   getJob: (uid) => fetchJSON(API_CONFIG.endpoints.modelJob(uid)),
   apply: (body) => postJSON(API_CONFIG.endpoints.modelsApply, body),
@@ -114,6 +180,40 @@ export const modelsApi = {
     body: JSON.stringify(patch),
   }),
   backendUsecases: () => fetchJSON('/api/backends/usecases'),
+  // The model read model of the Updates page. checkUpdatesNow reads the
+  // galleries again and waits for the check (at most 60 s).
+  updates: () => fetchJSON(API_CONFIG.endpoints.modelUpdates),
+  checkUpdatesNow: () => postJSON(API_CONFIG.endpoints.modelUpdatesCheck, {}),
+  // body: { config_only, choices: { key: 'mine' | 'gallery' } }. A 409 with
+  // `keys` in err.body names the edited keys that still need a choice.
+  upgrade: (name, body = {}) => postJSON(API_CONFIG.endpoints.modelUpgrade(name), body),
+  retryUpgrade: (name) => postJSON(API_CONFIG.endpoints.modelUpgradeRetry(name), {}),
+  removeOld: (name) => postJSON(API_CONFIG.endpoints.modelRemoveOld(name), {}),
+  // body: {} or { gallery, entry }. A 409 with `candidates` ("gallery@entry")
+  // in err.body means more than one gallery lists the model. It runs no check.
+  adopt: (name, body = {}) => postJSON(API_CONFIG.endpoints.modelAdopt(name), body),
+  // Leave models untracked (dismissed true) or track them again. The list is
+  // kept on the server. Answers { dismissed, changed, skipped }.
+  dismiss: (names, dismissed = true) => postJSON(API_CONFIG.endpoints.modelUpdatesDismiss, { names, dismissed: Boolean(dismissed) }),
+  // The configured galleries: [{ name, url }].
+  galleries: () => fetchJSON(API_CONFIG.endpoints.modelsGalleries),
+  setHold: (name, hold) => fetchJSON(API_CONFIG.endpoints.modelHold(name), { method: 'PUT', body: JSON.stringify({ hold: Boolean(hold) }) }),
+}
+
+// Remotes API (admin). A remote is another LocalAI, an
+// OpenAI-compatible service or Anthropic; each model it lists becomes an
+// ordinary model entry here. The key is write-only: no call returns it.
+export const remotesApi = {
+  // Checks the address and the key and lists the models. A failed check is an
+  // answer, not an error: { ok: false, step } with a 200.
+  test: (body) => postJSON(API_CONFIG.endpoints.remotesTest, body),
+  create: (body) => postJSON(API_CONFIG.endpoints.remotes, body),
+  list: () => fetchJSON(API_CONFIG.endpoints.remotes),
+  update: (id, body) => fetchJSON(API_CONFIG.endpoints.remote(id), { method: 'PATCH', body: JSON.stringify(body) }),
+  // entries: 'remove' deletes the models of the remote, 'keep' detaches them.
+  remove: (id, entries) => fetchJSON(buildUrl(API_CONFIG.endpoints.remote(id), { entries }), { method: 'DELETE' }),
+  refresh: (id) => postJSON(API_CONFIG.endpoints.remoteRefresh(id), {}),
+  adopt: (id, models) => postJSON(API_CONFIG.endpoints.remoteAdopt(id), { models }),
 }
 
 // Backends API
@@ -126,9 +226,27 @@ export const backendsApi = {
   installExternal: (body) => postJSON(API_CONFIG.endpoints.installExternalBackend, body),
   getJob: (uid) => fetchJSON(API_CONFIG.endpoints.backendJob(uid)),
   deleteInstalled: (name) => postJSON(API_CONFIG.endpoints.deleteInstalledBackend(name), {}),
-  checkUpgrades: () => fetchJSON(API_CONFIG.endpoints.backendsUpgrades),
-  forceCheckUpgrades: () => postJSON(API_CONFIG.endpoints.backendsUpgradesCheck, {}),
   upgrade: (name) => postJSON(API_CONFIG.endpoints.upgradeBackend(name), {}),
+  // The read model of the Updates page. checkUpdates answers from the cache;
+  // checkUpdatesNow runs a real check and waits for it (at most 45 s).
+  updates: () => fetchJSON(API_CONFIG.endpoints.backendUpdates),
+  checkUpdatesNow: () => postJSON(API_CONFIG.endpoints.backendUpdatesCheck, {}),
+}
+
+// Update runs. The server orders the items, runs them and keeps the state, so
+// a run goes on when the page is closed and a reload finds it again.
+export const updateRunsApi = {
+  preview: (items) => postJSON(API_CONFIG.endpoints.updateRunsPreview, { items }),
+  // A start and a retry carry the confirmation of the administrator's browser.
+  start: (items) => fetchJSON(API_CONFIG.endpoints.updateRuns, confirmedPost({ items, source: 'manual' })),
+  active: () => fetchJSON(buildUrl(API_CONFIG.endpoints.updateRuns, { active: 1 })),
+  // The newest runs that are not dismissed, the running one first.
+  list: (limit = 1) => fetchJSON(buildUrl(API_CONFIG.endpoints.updateRuns, { limit })),
+  get: (id) => fetchJSON(API_CONFIG.endpoints.updateRun(id)),
+  cancel: (id) => postJSON(API_CONFIG.endpoints.updateRunCancel(id), {}),
+  cancelItem: (id, key) => postJSON(API_CONFIG.endpoints.updateRunItemCancel(id, key), {}),
+  retry: (id) => fetchJSON(API_CONFIG.endpoints.updateRunRetry(id), confirmedPost({})),
+  dismiss: (id) => fetchJSON(API_CONFIG.endpoints.updateRun(id), { method: 'DELETE' }),
 }
 
 // Chats API: conversations the server keeps. A message sent while a turn runs
@@ -139,9 +257,10 @@ export const chatsApi = {
   // the chat gets the LocalAI management tools (admin only, setting on).
   // switches are the drafted switches of a new chat (useChatSwitches): the
   // chat is stored with them.
-  create: (model, title, agentId, assistant, switches) => postJSON(API_CONFIG.endpoints.chats, {
+  create: (model, title, agentId, assistant, switches, projectId) => postJSON(API_CONFIG.endpoints.chats, {
     ...(model ? { model } : {}), ...(title ? { title } : {}), ...(agentId ? { agent_id: agentId } : {}),
     ...(assistant ? { assistant: true } : {}), ...(switches ? { switches } : {}),
+    ...(projectId ? { project_id: projectId } : {}),
   }),
   get: (id) => fetchJSON(API_CONFIG.endpoints.chat(id)),
   delete: (id) => fetchJSON(API_CONFIG.endpoints.chat(id), { method: 'DELETE' }),
@@ -151,12 +270,18 @@ export const chatsApi = {
   // turn runs; settings apply from the next turn.
   update: (id, fields) => fetchJSON(API_CONFIG.endpoints.chat(id), { method: 'PATCH', body: JSON.stringify(fields) }),
   // Regenerate and edit start a new turn; both answer 409 while one runs.
+  // Resume goes on from where a failed turn stopped; nothing is removed. It
+  // answers started: false when the chat is not at a failed turn (a second
+  // click, or another window resumed it).
+  resume: (id) => postJSON(`${API_CONFIG.endpoints.chat(id)}/resume`, {}),
   regenerate: (id) => postJSON(`${API_CONFIG.endpoints.chat(id)}/regenerate`, {}),
   editMessage: (id, seq, text) => postJSON(`${API_CONFIG.endpoints.chat(id)}/messages/${Number(seq)}/edit`, { text }),
   fork: (id, fromSeq, title) => postJSON(`${API_CONFIG.endpoints.chat(id)}/fork`, {
     ...(fromSeq ? { from_seq: Number(fromSeq) } : {}), ...(title ? { title } : {}),
   }),
-  search: (text, limit) => fetchJSON(`${API_CONFIG.endpoints.chats}/search${q({ q: text, limit })}`),
+  // Search all chats: params are the filters of GET /api/chats/search (agent,
+  // origin, role, since, until, group).
+  search: (text, limit, params = {}) => fetchJSON(`${API_CONFIG.endpoints.chats}/search${q({ q: text, limit, ...params })}`),
   exportUrl: (id, format) => apiUrl(`${API_CONFIG.endpoints.chat(id)}/export${q({ format })}`),
   // chat is the JSON export (GET .../export?format=json); model replaces its model.
   importChat: (chat, model) => postJSON(`${API_CONFIG.endpoints.chats}/import`, { chat, ...(model ? { model } : {}) }),
@@ -195,21 +320,29 @@ export const chatsApi = {
     form.append('text', text)
     Object.entries(cmd).forEach(([k, v]) => form.append(k, v))
     files.forEach(f => form.append('files', f, f.name))
-    const res = await fetch(apiUrl(API_CONFIG.endpoints.chatMessages(id)), { method: 'POST', body: form })
+    const res = await fetch(apiUrl(API_CONFIG.endpoints.chatMessages(id)), { method: 'POST', body: form, headers: incognitoHeaders() })
     return handleResponse(res)
   },
   editPending: (id, pid, text) => fetchJSON(API_CONFIG.endpoints.chatPending(id, pid), { method: 'PATCH', body: JSON.stringify({ text }) }),
   cancelPending: (id, pid) => fetchJSON(API_CONFIG.endpoints.chatPending(id, pid), { method: 'DELETE' }),
   sendNow: (id) => postJSON(API_CONFIG.endpoints.chatSendNow(id), {}),
+  // Takes a chat out of the line of its agent, which has no free place.
+  stopWaiting: (id) => postJSON(API_CONFIG.endpoints.chatStopWaiting(id), {}),
   stop: (id) => postJSON(API_CONFIG.endpoints.chatStop(id), {}),
   // The context commands: compact answers the sizes { before, after } in tokens.
   compact: (id) => postJSON(`${API_CONFIG.endpoints.chat(id)}/compact`, {}),
   clear: (id) => postJSON(`${API_CONFIG.endpoints.chat(id)}/clear`, {}),
+  // Only a same-origin fetch of this page can set the confirmation header, so
+  // no tool or API key answers an add-on for the person.
+  answerAddonAction: (id, token) => fetchJSON(`${API_CONFIG.endpoints.chat(id)}/addon-actions`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-LocalAI-Confirm': id }, body: JSON.stringify({ token }) }),
   // The chat's goal: { goal, replaced }. Stop pauses it.
   goal: (id) => fetchJSON(API_CONFIG.endpoints.chatGoal(id)),
   setGoal: (id, text) => fetchJSON(API_CONFIG.endpoints.chatGoal(id), { method: 'PUT', body: JSON.stringify({ text }) }),
   clearGoal: (id) => fetchJSON(API_CONFIG.endpoints.chatGoal(id), { method: 'DELETE' }),
   resumeGoal: (id) => postJSON(API_CONFIG.endpoints.chatGoalResume(id), {}),
+  // The dock: the pages shown beside the chat, kept with the chat.
+  dock: (id) => fetchJSON(API_CONFIG.endpoints.chatDock(id)),
+  setDock: (id, dock) => fetchJSON(API_CONFIG.endpoints.chatDock(id), { method: 'PUT', body: JSON.stringify(dock) }),
   eventsUrl: (id) => apiUrl(API_CONFIG.endpoints.chatEvents(id)),
 }
 
@@ -221,6 +354,8 @@ export const chatLoopsApi = {
   setState: (chat, id, state) => fetchJSON(`/api/chats/${encodeURIComponent(chat)}/loops/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ state }) }),
   stop: (chat, id) => fetchJSON(`/api/chats/${encodeURIComponent(chat)}/loops/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   stopAll: (chat) => fetchJSON(`/api/chats/${encodeURIComponent(chat)}/loops`, { method: 'DELETE' }),
+  // Stops a background job (term, then kill); the job ends as "stopped".
+  stopJob: (chat, job) => fetchJSON(`/api/chats/${encodeURIComponent(chat)}/jobs/${encodeURIComponent(job)}/kill`, { method: 'POST' }),
 }
 
 // MCP Apps of a chat: the page that a tool's MCP server offers, and the tool
@@ -292,13 +427,18 @@ export const filesApi = {
   mkdir: (path) => postJSON(API_CONFIG.endpoints.filesFolders, { path }),
   move: (from, to) => postJSON(API_CONFIG.endpoints.filesMove, { from, to }),
   remove: (path) => fetchJSON(API_CONFIG.endpoints.files + q({ path }), { method: 'DELETE' }),
-  trash: () => fetchJSON(API_CONFIG.endpoints.filesTrash),
+  trashCount: () => fetchJSON(`${API_CONFIG.endpoints.filesTrash}/count`),
+  trashEntries: (before) => fetchJSON(`${API_CONFIG.endpoints.filesTrash}/entries` + q({ before, limit: 50 })),
+  trashPreview: (rev) => fetchJSON(`${API_CONFIG.endpoints.filesTrash}/preview` + q({ rev })),
   // Deletes for good: everything in the Trash, or the one entry of a revision.
   // Neither can be undone. Both answer { files, folders, bytes }.
   emptyTrash: () => fetchJSON(API_CONFIG.endpoints.filesTrash, { method: 'DELETE' }),
   purgeTrash: (rev) => fetchJSON(`${API_CONFIG.endpoints.filesTrash}/${enc(rev)}`, { method: 'DELETE' }),
+  // Extracts an archive of the files into dest, or into a new folder next to it.
+  // Answers { dest, rev, files, folders, bytes, skipped, skipped_count, conflicts }.
+  extract: (path, dest) => postJSON(API_CONFIG.endpoints.filesExtract, dest ? { path, dest } : { path }),
   undo: (rev, skipConflicts = false) => postJSON(API_CONFIG.endpoints.filesUndo, { rev, skip_conflicts: skipConflicts }),
-  history: (path = '/') => fetchJSON(API_CONFIG.endpoints.filesHistory + q({ path })),
+  history: (path = '/', limit) => fetchJSON(API_CONFIG.endpoints.filesHistory + q({ path, limit })),
   search: (query, path = '/') => fetchJSON(API_CONFIG.endpoints.filesSearch + q({ q: query, path })),
 }
 
@@ -316,10 +456,28 @@ export const pagesApi = {
     method: 'PUT', body: JSON.stringify({ path, content, ...(base ? { base } : {}) }),
   }),
   files: (name, dir) => fetchJSON(`${pageUrl(name)}/files${q({ dir })}`),
+  // A page that others may edit runs only after its owner allowed the version
+  // (the trust sheet): allow records it, stopAllowing takes it back.
+  allow: (name, hash, once = false) => fetchJSON(`${pageUrl(name)}/consent`, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-LocalAI-Confirm': name }, body: JSON.stringify({ hash, ...(once ? { once: true } : {}) }) }),
+  stopAllowing: (name) => fetchJSON(`${pageUrl(name)}/consent`, { method: 'DELETE', headers: { 'X-LocalAI-Confirm': name } }),
+  // The bridge calls of such a page, which name the version that runs and,
+  // for a visit allowed once, the visit token. frame is {hash, token}.
+  frame: (name, frame) => {
+    const headers = frameHeaders(frame)
+    return {
+      read: (path) => fetchJSON(`${pageUrl(name)}/file${q({ path })}`, { headers }),
+      readImage: (path) => fetchJSON(`${pageUrl(name)}/file${q({ path, encoding: 'base64' })}`, { headers }),
+      write: (path, content, base) => fetchJSON(`${pageUrl(name)}/file`, { method: 'PUT', headers, body: JSON.stringify({ path, content, ...(base ? { base } : {}) }) }),
+      list: async (dir) => (await fetchJSON(`${pageUrl(name)}/files${q({ dir })}`, { headers })).entries || [],
+      send: (text, chatId, model) => fetchJSON(`${pageUrl(name)}/chat`, { method: 'POST', headers, body: JSON.stringify({ text, ...(chatId ? { chat_id: chatId } : {}), ...(model ? { model } : {}) }) }),
+    }
+  },
   // chatId empty: the page's own chat; model is used when that chat is new.
   send: (name, text, chatId, model) => postJSON(`${pageUrl(name)}/chat`, {
     text, ...(chatId ? { chat_id: chatId } : {}), ...(model ? { model } : {}),
   }),
+  // An error that the page's script threw, for the assistant to read later.
+  reportError: (name, error) => postJSON(`${pageUrl(name)}/errors`, error),
   starters: () => fetchJSON('/api/chats/page-starters'),
   copyStarter: (id) => postJSON(`/api/chats/page-starters/${encodeURIComponent(id)}/copy`, {}),
 }
@@ -336,9 +494,14 @@ const frameHeaders = ({ hash, token }) => ({
 export const sharedPagesApi = {
   list: () => fetchJSON('/api/chats/shared-pages'),
   get: (folder, name) => fetchJSON(sharedUrl(folder, name)),
-  allow: (folder, name, hash, once) => fetchJSON(`${sharedUrl(folder, name)}/consent`, {
-    method: 'PUT', body: JSON.stringify({ hash, ...(once ? { once: true } : {}) }),
-  }),
+  // opts is once (a boolean, for one visit) or {once, embed}: embed also
+  // allows the version on Home and in the slots, where it runs without a click.
+  allow: (folder, name, hash, opts) => {
+    const { once = false, embed = false } = typeof opts === 'object' && opts ? opts : { once: !!opts }
+    return fetchJSON(`${sharedUrl(folder, name)}/consent`, {
+      method: 'PUT', body: JSON.stringify({ hash, ...(once ? { once: true } : {}), ...(embed && !once ? { embed: true } : {}) }),
+    })
+  },
   revoke: (folder, name) => fetchJSON(`${sharedUrl(folder, name)}/consent`, { method: 'DELETE' }),
   // frame is {hash, token}: the version the frame runs and its visit token.
   read: (folder, name, frame, path) => fetchJSON(`${sharedUrl(folder, name)}/file${q({ path })}`, { headers: frameHeaders(frame) }),
@@ -377,7 +540,7 @@ function draftQuery(model, agentId, switches) {
   const q = new URLSearchParams()
   if (model) q.set('model', model)
   if (agentId) q.set('agent_id', agentId)
-  for (const k of ['addons_off', 'builtins_off', 'builtins_on']) {
+  for (const k of ['addons_off', 'mcp_off', 'builtins_off', 'builtins_on']) {
     if (switches?.[k]?.length) q.set(k, switches[k].join(','))
   }
   // The connections enabled for each add-on: one addon:binding pair per binding.
@@ -387,16 +550,25 @@ function draftQuery(model, agentId, switches) {
   return s ? `?${s}` : ''
 }
 
-const refQuery = (ref) => (ref.addon ? `?addon=${enc2(ref.addon)}` : ref.agent ? `?agent=${enc2(ref.agent)}` : '')
+const refQuery = (ref) => (ref.addon ? `?addon=${enc2(ref.addon)}` : ref.agent ? `?agent=${enc2(ref.agent)}` : ref.project ? `?project=${enc2(ref.project)}` : '')
 export const chatSkillsApi = {
   // agents: also list the skills of your saved agents (the Skills page); a
   // chat's own list has the layer of its agent already.
-  list: (chat, { agents = false } = {}) => fetchJSON(`/api/chats/skills${chat ? `?chat=${enc2(chat)}` : agents ? '?agents=true' : ''}`),
+  // project: the skills of that project's own layer (layer=project&project=<id>).
+  list: (chat, { agents = false, project = '' } = {}) => fetchJSON(`/api/chats/skills${chat ? `?chat=${enc2(chat)}` : agents ? '?agents=true' : project ? `?layer=project&project=${enc2(project)}` : ''}`),
   // ref names the owner of a skill of the addon layer ({ addon }) or of the
   // agent layer ({ agent }): see skillRef in utils/chatSkills.js.
   get: (layer, name, ref = {}) => fetchJSON(`/api/chats/skills/${enc2(layer)}/${enc2(name)}${refQuery(ref)}`),
   create: (body) => postJSON('/api/chats/skills', body),
-  update: (layer, name, body) => fetchJSON(`/api/chats/skills/${enc2(layer)}/${enc2(name)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  // Skills in the Agent Skills format, from a zip file: { skills: [{ name, description, files, bytes, scripts }], rev }.
+  importZip: async (file) => {
+    const form = new FormData()
+    form.append('file', file, file.name)
+    return handleResponse(await fetch(apiUrl('/api/chats/skills/import'), { method: 'POST', body: form }))
+  },
+  // The skill as a zip file in the Agent Skills layout, as a Blob.
+  exportZip: async (name) => (await handleResponse(await fetch(apiUrl(`/api/chats/skills/personal/${enc2(name)}/export`)))).blob(),
+  update: (layer, name, body, ref = {}) => fetchJSON(`/api/chats/skills/${enc2(layer)}/${enc2(name)}${refQuery(ref)}`, { method: 'PUT', body: JSON.stringify(body) }),
   remove: (layer, name, ref = {}) => fetchJSON(`/api/chats/skills/${enc2(layer)}/${enc2(name)}${refQuery(ref)}`, { method: 'DELETE' }),
   setOff: (chat, off) => fetchJSON(`/api/chats/${enc2(chat)}/skills`, { method: 'PUT', body: JSON.stringify({ off }) }),
 }
@@ -414,6 +586,14 @@ export const chatAddonsApi = {
   setConnections: (chat, addon, connections) => fetchJSON(`/api/chats/${enc2(chat)}/connections`, { method: 'PUT', body: JSON.stringify({ addon, connections }) }),
 }
 
+// Where the data of a chat can go (local, tools or remote) and why. A chat
+// that does not exist yet is read with the model, the agent and the switches
+// of the composer.
+export const chatReachApi = {
+  get: (chat) => fetchJSON(`/api/chats/${enc2(chat)}/reach`),
+  draft: (model, agentId, switches) => fetchJSON(`/api/chats/draft/reach${draftQuery(model, agentId, switches)}`),
+}
+
 // The built-in bash on this machine: the answer to the card that asks before a
 // command runs (decision once or deny).
 export const chatHostExecApi = {
@@ -422,13 +602,31 @@ export const chatHostExecApi = {
 
 // The network of a chat's isolated commands: its preset, rules and cards, for
 // the chat's owner; the settings and the audit, for administrators.
+const destinationDenialPath = (chat, host, port, provider) =>
+  `/api/chats/${enc2(chat)}/egress/destination-denials/${enc2(host)}/${enc2(String(port))}?provider=${enc2(provider)}`
+
 export const chatEgressApi = {
   get: (chat) => fetchJSON(`/api/chats/${enc2(chat)}/egress`),
+  draft: (model, agentId) => fetchJSON(`/api/chats/draft/egress${draftQuery(model, agentId)}`),
   setPreset: (chat, preset) => fetchJSON(`/api/chats/${enc2(chat)}/egress`, { method: 'PUT', body: JSON.stringify({ preset }) }),
+  denyDestination: (chat, host, port, provider) => fetchJSON(destinationDenialPath(chat, host, port, provider), { method: 'PUT' }),
+  removeDestinationDenial: (chat, host, port, provider) => fetchJSON(destinationDenialPath(chat, host, port, provider), { method: 'DELETE' }),
   deleteRule: (chat, host, port) => fetchJSON(`/api/chats/${enc2(chat)}/egress/rules/${enc2(host)}/${enc2(String(port))}`, { method: 'DELETE' }),
   consent: (chat, id, decision) => fetchJSON(`/api/chats/${enc2(chat)}/egress/consent`, { method: 'POST', body: JSON.stringify({ id, decision }) }),
   admin: () => fetchJSON('/api/chats/admin/egress'),
   events: (params = {}) => fetchJSON(`/api/chats/admin/egress/events${q(params)}`),
+}
+
+// The sandbox profiles: the environment a chat's isolated commands run in.
+// get/set are the chat's own choice; list is what any user may pick from (and
+// the default); admin is the administrator's view with the limits and images;
+// prepare asks for the image of a custom profile now (202, no body).
+export const chatSandboxProfileApi = {
+  get: (chat) => fetchJSON(`/api/chats/${enc2(chat)}/sandbox-profile`),
+  set: (chat, profile) => fetchJSON(`/api/chats/${enc2(chat)}/sandbox-profile`, { method: 'PUT', body: JSON.stringify({ profile }) }),
+  list: () => fetchJSON('/api/chats/sandbox-profiles'),
+  admin: () => fetchJSON('/api/chats/admin/sandbox-profiles'),
+  prepare: (id) => fetchJSON(`/api/chats/admin/sandbox-profiles/${enc(id)}/prepare`, { method: 'POST' }),
 }
 
 // The built-in chat tools an add-on may replace (Settings > Tools) and the
@@ -458,12 +656,49 @@ export const chatMCPConnectorsApi = {
   test: (id) => postJSON(`/api/chats/mcp-connectors/${enc2(id)}/test`, {}),
 }
 
+// Projects: a folder of files and memory with tool defaults and chats.
+// putMemory replaces one memory file; setChatProject moves a chat into a
+// project (null takes it out); setChatPulled sets the other projects it reads.
+export const chatProjectsApi = {
+  list: () => fetchJSON('/api/chats/projects'),
+  create: (body) => postJSON('/api/chats/projects', body),
+  get: (id) => fetchJSON(`/api/chats/projects/${enc2(id)}`),
+  update: (id, body) => fetchJSON(`/api/chats/projects/${enc2(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  remove: (id) => fetchJSON(`/api/chats/projects/${enc2(id)}`, { method: 'DELETE' }),
+  archive: (id) => postJSON(`/api/chats/projects/${enc2(id)}/archive`, {}),
+  restore: (id) => postJSON(`/api/chats/projects/${enc2(id)}/restore`, {}),
+  memory: (id) => fetchJSON(`/api/chats/projects/${enc2(id)}/memory`),
+  putMemory: (id, file, content) => fetchJSON(`/api/chats/projects/${enc2(id)}/memory/${enc2(file)}`, { method: 'PUT', body: JSON.stringify({ content }) }),
+  chats: (id) => fetchJSON(`/api/chats/projects/${enc2(id)}/chats`),
+  // The agents created from the project: { agents: [{ id, name, description,
+  // model, unavailable, files_mode, memory_write }] }.
+  agents: (id) => fetchJSON(`/api/chats/projects/${enc2(id)}/agents`),
+  // The messaging connections that answer as an agent of the project:
+  // { connections: [{ id, kind, name, agent_id, agent_name, enabled }] }. No token.
+  connections: (id) => fetchJSON(`/api/chats/projects/${enc2(id)}/connections`),
+  // The triggers of the project's agents: { triggers: [{ id, name, kind,
+  // agent_id, agent_name, schedule, folder, enabled, next }] }.
+  triggers: (id) => fetchJSON(`/api/chats/projects/${enc2(id)}/triggers`),
+  // The loops that have not ended, in chats of the project's agents: { loops: [{ id, chat_id, chat_title, prompt, state }] }.
+  loops: (id) => fetchJSON(`/api/chats/projects/${enc2(id)}/loops`),
+  // The projects other people share with you: { projects: [{ ref, name,
+  // description, status, mode, owner_name, error }] }. The ref is "s:<number>"
+  // and is the only identity; it is encoded in a path. sharedMemory is
+  // { index, files: [names] }.
+  shared: () => fetchJSON('/api/chats/projects/shared'),
+  sharedGet: (ref) => fetchJSON(`/api/chats/projects/shared/${enc2(ref)}`),
+  sharedMemory: (ref) => fetchJSON(`/api/chats/projects/shared/${enc2(ref)}/memory`),
+  setChatProject: (chat, projectId) => fetchJSON(`/api/chats/${enc2(chat)}/project`, { method: 'PUT', body: JSON.stringify({ project_id: projectId || '' }) }),
+  setChatPulled: (chat, projectIds) => fetchJSON(`/api/chats/${enc2(chat)}/projects`, { method: 'PUT', body: JSON.stringify({ project_ids: projectIds || [] }) }),
+}
+
 // The built-in tool groups (such as web), the MCP servers and the connectors of
 // a chat, with their switches. The add-ons have their own calls above.
 export const chatToolsApi = {
   list: (chat) => fetchJSON(`/api/chats/${enc2(chat)}/tools`),
   // The tools of a chat that does not exist yet, on model with the agent.
-  draft: (model, agentId) => fetchJSON(`/api/chats/draft/tools${draftQuery(model, agentId)}`),
+  // switches: the add-ons switched off in the composer (addons_off), which free room under the add-on tool cap.
+  draft: (model, agentId, switches) => fetchJSON(`/api/chats/draft/tools${draftQuery(model, agentId, switches)}`),
   setMcpOff: (chat, off) => fetchJSON(`/api/chats/${enc2(chat)}/mcp`, { method: 'PUT', body: JSON.stringify({ off }) }),
   // on lists the opt-in groups that are on (saved_agents); omit it to keep them.
   setBuiltinsOff: (chat, off, on) => fetchJSON(`/api/chats/${enc2(chat)}/builtins`, { method: 'PUT', body: JSON.stringify(on ? { off, on } : { off }) }),
@@ -475,17 +710,34 @@ export const chatAgentsApi = {
   get: (id) => fetchJSON(`/api/chats/agents/${enc2(id)}`),
   create: (body) => postJSON('/api/chats/agents', body),
   update: (id, body) => fetchJSON(`/api/chats/agents/${enc2(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
-  remove: (id) => fetchJSON(`/api/chats/agents/${enc2(id)}`, { method: 'DELETE' }),
+  // memory says what to do with the agent's own notes: keep (the default) or delete.
+  // force deletes an agent that automations use (automations lists them).
+  remove: (id, memory, force) => fetchJSON(`/api/chats/agents/${enc2(id)}${q({ memory, force: force ? 'true' : undefined })}`, { method: 'DELETE' }),
+  automations: (id) => fetchJSON(`/api/chats/agents/${enc2(id)}/automations`),
+  // Moves the agent to another project, or out of its project (project_id ''):
+  // the only way to change the project of a saved agent. With dry_run true the
+  // answer is the report of what the move touches and nothing is written.
+  moveProject: (id, body) => fetchJSON(`/api/chats/agents/${enc2(id)}/project`, { method: 'PUT', body: JSON.stringify(body) }),
   // The agent file of the server (kind localai-agent). Import takes it, the
   // body of a create, or an export of the old agents; it always makes a new
   // agent and says in `warnings` what it changed.
   exportFile: (id) => fetchJSON(`/api/chats/agents/${enc2(id)}/export`),
-  importFile: (data) => postJSON('/api/chats/agents/import', data),
+  // params are query parameters: project_id or create_project=true map a file
+  // of a project agent to a project. The mapping is never part of the file.
+  importFile: (data, params) => postJSON(`/api/chats/agents/import${q(params || {})}`, data),
   // The builtin grants an agent can hold: { grants: [{ name, title, description, sensitive }] }.
   builtinGrants: () => fetchJSON('/api/chats/agents/builtin-grants'),
+  // The resources of one add-on you may give an agent, with the add-on's own
+  // word for them: { addon_id, noun, noun_plural, language, items: [{ id, name, role }], truncated }.
+  addonResources: (addon) => fetchJSON(`/api/chats/agents/addons/${enc2(addon)}/resources`),
   templates: () => fetchJSON('/api/chats/agents/templates'),
   fromTemplate: (id, name) => postJSON(`/api/chats/agents/templates/${enc2(id)}/create`, name ? { name } : {}),
   runs: (id, limit) => fetchJSON(`/api/chats/agents/${enc2(id)}/runs${q({ limit })}`),
+  // Sharing (kind agent): the ID of your agent in /api/shares, made on the
+  // first call; what your agent uses; what an agent you may use needs.
+  shareRef: (id) => postJSON(`/api/chats/agents/${enc2(id)}/share`, {}),
+  references: (id) => fetchJSON(`/api/chats/agents/${enc2(id)}/references`),
+  needs: (id) => fetchJSON(`/api/chats/agents/${enc2(id)}/needs`),
 }
 
 // The administrator's view of every user's agents, triggers and connectors.
@@ -496,6 +748,10 @@ export const chatAdminApi = {
   triggerRuns: (id) => fetchJSON(`/api/chats/admin/triggers/${enc2(id)}/runs`),
   disableTrigger: (id) => postJSON(`/api/chats/admin/triggers/${enc2(id)}/disable`, {}),
   deleteTrigger: (id) => fetchJSON(`/api/chats/admin/triggers/${enc2(id)}`, { method: 'DELETE' }),
+  workflows: () => fetchJSON('/api/chats/admin/workflows'),
+  workflowRuns: (id) => fetchJSON(`/api/chats/admin/workflows/${enc2(id)}/runs`),
+  disableWorkflow: (id) => postJSON(`/api/chats/admin/workflows/${enc2(id)}/disable`, {}),
+  deleteWorkflow: (id) => fetchJSON(`/api/chats/admin/workflows/${enc2(id)}`, { method: 'DELETE' }),
   connectors: () => fetchJSON('/api/chats/admin/connectors'),
   disableConnector: (id) => postJSON(`/api/chats/admin/connectors/${enc2(id)}/disable`, {}),
   deleteConnector: (id) => fetchJSON(`/api/chats/admin/connectors/${enc2(id)}`, { method: 'DELETE' }),
@@ -522,11 +778,79 @@ export const agentJobsApi = {
 export const chatConnectorsApi = {
   list: () => fetchJSON('/api/chats/connectors'),
   kinds: () => fetchJSON('/api/chats/connectors/kinds'),
+  create: (body) => postJSON('/api/chats/connectors', body),
   enable: (id) => postJSON(`/api/chats/connectors/${enc2(id)}/enable`, {}),
   disable: (id) => postJSON(`/api/chats/connectors/${enc2(id)}/disable`, {}),
+  // What each kind of sender may do on a connection, for the state in the body
+  // (agent_id, caps, allow...). Writes nothing; fields left out keep the saved value.
+  accessPreview: (id, body) => postJSON(`/api/chats/connectors/${enc2(id)}/access/preview`, body || {}),
+  // Where the messages for the owner go, and the chats the host knows for the
+  // connection: { notify_chat, using_chat, using_source, choices: [{ chat, name, source, direct }] }.
+  // setNotify chooses one of those chats (the person's own session; an add-on cannot).
+  notify: (id) => fetchJSON(`/api/chats/connectors/${enc2(id)}/notify`),
+  setNotify: (id, chat) => fetchJSON(`/api/chats/connectors/${enc2(id)}/notify`, { method: 'PUT', body: JSON.stringify({ chat }) }),
+  // Makes a binding of the caller shareable: { resource_id, shared_with }, the
+  // ID of the binding in /api/shares/connection (sharesApi).
+  share: (id) => postJSON(`/api/chats/connectors/${enc2(id)}/share`, {}),
+  // The login of a binding that uses OAuth: start gives { authorize_url,
+  // expires } to send the browser to; disconnect gives { revoked }, false when
+  // the service did not confirm the revocation.
+  oauthStart: (id, body) => postJSON(`/api/chats/connectors/${enc2(id)}/oauth/start`, body || {}),
+  oauthDisconnect: (id) => postJSON(`/api/chats/connectors/${enc2(id)}/oauth/disconnect`, {}),
+}
+
+// The OAuth client of an add-on (administrators). Saving approves the login
+// the add-on declares, for the digest the form showed; the secret is
+// write-only and no answer carries it.
+export const chatOAuthClientsApi = {
+  get: (addonId) => fetchJSON(`/api/chats/admin/oauth-clients/${enc2(addonId)}`),
+  save: (addonId, body) => fetchJSON(`/api/chats/admin/oauth-clients/${enc2(addonId)}`, { method: 'PUT', body: JSON.stringify(body) }),
 }
 
 // Triggers: work that starts by itself, as the user, in a new chat.
+// The one list of what starts by itself, and what an automation is built from.
+export const automationsApi = {
+  list: () => fetchJSON('/api/chats/automations'),
+  catalog: (lang) => fetchJSON(`/api/chats/automations/catalog${q({ lang })}`),
+  exportTrigger: (id) => fetchJSON(`/api/chats/triggers/${enc2(id)}/export`),
+  exportWorkflow: (id) => fetchJSON(`/api/chats/workflows/${enc2(id)}/export`),
+  importFile: (file, setup) => postJSON('/api/chats/automations/import', { file, setup }),
+  // The values of the setup choices and the user-defined fields of one event.
+  describe: (body, lang) => postJSON(`/api/chats/automations/catalog/describe${q({ lang })}`, body),
+  sample: (id) => fetchJSON(`/api/chats/triggers/${enc2(id)}/sample`),
+  waitSample: (id) => postJSON(`/api/chats/triggers/${enc2(id)}/sample`, {}),
+  forgetSample: (id) => fetchJSON(`/api/chats/triggers/${enc2(id)}/sample`, { method: 'DELETE' }),
+}
+
+// Workflows: automations with steps. A save keeps the problems with the
+// workflow; turning one on that has problems, or a graph that cannot be
+// stored, is 400 with { problems }. A replace sends the version read: an
+// older one is 409.
+//   list()                 -> { workflows: [Workflow] }
+//   get(id)                -> Workflow (with problems)
+//   create(body)/update(id, body) -> { workflow }
+//   run(id, input)         -> Run (queued); works while the workflow is off
+//   testStep(id, step, inputs) -> { outputs, skip }
+//   runs(id, limit)        -> { runs: [Run] }, newest first
+//   run detail: getRun(rid) -> { run, steps: [StepRun] }
+//   eventsUrl(rid)         -> the server-sent events of a run (event "event", id = seq)
+export const workflowsApi = {
+  list: () => fetchJSON('/api/chats/workflows'),
+  create: (body) => postJSON('/api/chats/workflows', body),
+  // The workflow as a save would see it, stored nowhere: { problems, steps: [{ approval, risky }] }.
+  check: (body) => postJSON('/api/chats/workflows/check', body),
+  update: (id, body) => fetchJSON(`/api/chats/workflows/${enc2(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  remove: (id) => fetchJSON(`/api/chats/workflows/${enc2(id)}`, { method: 'DELETE' }),
+  enable: (id) => postJSON(`/api/chats/workflows/${enc2(id)}/enable`, {}),
+  disable: (id) => postJSON(`/api/chats/workflows/${enc2(id)}/disable`, {}),
+  run: (id, input) => postJSON(`/api/chats/workflows/${enc2(id)}/run`, input ? { input } : {}),
+  testStep: (id, step, inputs) => postJSON(`/api/chats/workflows/${enc2(id)}/steps/${enc2(step)}/test`, { inputs: inputs || {} }),
+  runs: (id, limit = 50) => fetchJSON(`/api/chats/workflows/${enc2(id)}/runs${q({ limit })}`),
+  getRun: (rid) => fetchJSON(`/api/chats/workflows/runs/${enc2(rid)}`),
+  stopRun: (rid) => postJSON(`/api/chats/workflows/runs/${enc2(rid)}/stop`, {}),
+  eventsUrl: (rid) => apiUrl(`/api/chats/workflows/runs/${enc2(rid)}/events`),
+}
+
 export const chatTriggersApi = {
   list: () => fetchJSON('/api/chats/triggers'),
   create: (body) => postJSON('/api/chats/triggers', body),
@@ -535,8 +859,13 @@ export const chatTriggersApi = {
   enable: (id) => postJSON(`/api/chats/triggers/${enc2(id)}/enable`, {}),
   disable: (id) => postJSON(`/api/chats/triggers/${enc2(id)}/disable`, {}),
   run: (id) => postJSON(`/api/chats/triggers/${enc2(id)}/run`, {}),
+  // A new secret for an event trigger: { secret }. The old one stops working at once; the new one is shown once.
+  rotateSecret: (id) => postJSON(`/api/chats/triggers/${enc2(id)}/secret`, {}),
   runs: (id) => fetchJSON(`/api/chats/triggers/${enc2(id)}/runs`),
   preview: (when, tz) => fetchJSON(`/api/chats/triggers/preview${q({ when, tz, n: 3 })}`),
+  // Where a trigger can report: { connections: [{ id, kind, kind_title, addon, name, enabled, can_receive_reports, talkback_allowed,
+  // channels: [{ id, label, current }], reason }], from_chat, connectors_off }. trigger marks the channel it reports to now.
+  destinations: (agentId, trigger) => fetchJSON(`/api/chats/triggers/destinations${q({ agent_id: agentId, trigger })}`),
   proposals: (chat) => fetchJSON(`/api/chats/triggers/proposals${q({ chat })}`),
   // One proposal and what became of it: { state: pending|accepted|declined|expired|undone, trigger, answered_at, can_undo, undo_blocked }.
   proposal: (id) => fetchJSON(`/api/chats/triggers/proposals/${enc2(id)}`),
@@ -550,6 +879,16 @@ export const chatTriggersApi = {
   applyChange: (id) => postJSON(`/api/chats/triggers/changes/${enc2(id)}/apply`, {}),
   undoChange: (id) => postJSON(`/api/chats/triggers/changes/${enc2(id)}/undo`, {}),
   dismissChange: (id) => fetchJSON(`/api/chats/triggers/changes/${enc2(id)}`, { method: 'DELETE' }),
+  // The add-ons a watch can watch: { sources: [{ id, title, events: [{ type, lifecycle, label }] }] }.
+  sources: (lang) => fetchJSON(`/api/chats/triggers/sources${q({ lang })}`),
+  // The reminders of a watch, soonest first: { reminders: [{ id, title, link, task, due, start, item_time, all_day,
+  // offset_minutes, lead_minutes, at, snoozed_to, skipped, adjusted, snoozable }] }.
+  reminders: (id) => fetchJSON(`/api/chats/triggers/${enc2(id)}/reminders`),
+  // Snooze, skip, re-time or change the task of a reminder; send the old values back to undo. source is the add-on
+  // whose page asks: the server then refuses a reminder of a watch on another add-on.
+  patchReminder: (id, rid, body, source) => fetchJSON(`/api/chats/triggers/${enc2(id)}/reminders/${enc2(rid)}${q({ source })}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  // The reminders of your watches for the items of one add-on: { reminders: [{ item_id, watch_id, id, due, ... }] }.
+  sourceReminders: (source) => fetchJSON(`/api/chats/triggers/reminders${q({ source })}`),
 }
 
 // The changes a model proposed to your memory, profile and other files, and
@@ -564,14 +903,42 @@ export const chatChangesApi = {
   contextFiles: () => fetchJSON('/api/chats/context-files'),
 }
 
-// The inbox: what ended while the user was elsewhere.
+// The requests of automations that wait for a person: list them, approve
+// (with edited inputs when the step allows it) or reject. The first answer counts.
+export const chatApprovalsApi = {
+  list: () => fetchJSON('/api/chats/approvals'),
+  approve: (id, edited) => postJSON(`/api/chats/approvals/${enc2(id)}/approve`, edited === undefined ? {} : { edited }),
+  reject: (id) => postJSON(`/api/chats/approvals/${enc2(id)}/reject`, {}),
+}
+
+// Your memory choices: the On or Off switch for all chats, and how a note is
+// saved. exportUrl is the address that downloads the notes as a zip file.
+export const chatMemoryApi = {
+  get: () => fetchJSON('/api/chats/memory'),
+  set: (body) => fetchJSON('/api/chats/memory', { method: 'PUT', body: JSON.stringify(body) }),
+  exportUrl: (scope, key) => apiUrl(`/api/chats/memory/export${q({ scope, key })}`),
+  // Asks the provider that serves to forget notes; with no scope it forgets
+  // everything the provider keeps. Answers { done, proposal }.
+  forget: (scope, key) => fetchJSON(`/api/chats/memory${q({ scope, key })}`, { method: 'DELETE' }),
+}
+
+// The provider slots: a job the host does itself and lets an add-on do in its
+// place. The slot is a path segment, so it is escaped.
+export const chatProvidersApi = {
+  list: () => fetchJSON('/api/chats/providers'),
+  get: (slot) => fetchJSON(`/api/chats/providers/${encodeURIComponent(slot)}`),
+  set: (slot, provider) => fetchJSON(`/api/chats/providers/${encodeURIComponent(slot)}`, { method: 'PUT', body: JSON.stringify({ provider }) }),
+}
+
+// The notification center: updates, finished operations and what ended while the
+// user was elsewhere. It does not depend on the chats, so the paths are its own.
 export const chatNotificationsApi = {
-  list: (unread, limit = 50) => fetchJSON(`/api/chats/notifications${q({ unread: unread ? 1 : undefined, limit })}`),
-  read: (body) => postJSON('/api/chats/notifications/read', body),
-  remove: (ids) => fetchJSON('/api/chats/notifications', { method: 'DELETE', body: JSON.stringify({ ids }) }),
+  list: (unread, limit = 50) => fetchJSON(`/api/notifications${q({ unread: unread ? 1 : undefined, limit })}`),
+  read: (body) => postJSON('/api/notifications/read', body),
+  remove: (ids) => fetchJSON('/api/notifications', { method: 'DELETE', body: JSON.stringify({ ids }) }),
   // Every notification of the user, or with readOnly only the read ones.
-  clear: (readOnly) => fetchJSON('/api/chats/notifications', { method: 'DELETE', body: JSON.stringify({ all: true, read_only: readOnly || undefined }) }),
-  eventsUrl: () => apiUrl('/api/chats/notifications/events'),
+  clear: (readOnly) => fetchJSON('/api/notifications', { method: 'DELETE', body: JSON.stringify({ all: true, read_only: readOnly || undefined }) }),
+  eventsUrl: () => apiUrl('/api/notifications/events'),
 }
 
 // What the conversion of the old chat, agents and skills did, for the viewer.
@@ -581,14 +948,17 @@ export const chatConversionApi = {
 
 // Browser push for the inbox.
 export const chatPushApi = {
-  key: () => fetchJSON('/api/chats/push/key'),
-  subscribe: (subscription) => postJSON('/api/chats/push/subscribe', subscription),
-  unsubscribe: (endpoint) => fetchJSON('/api/chats/push/subscribe', { method: 'DELETE', body: JSON.stringify({ endpoint }) }),
+  key: () => fetchJSON('/api/notifications/push/key'),
+  subscribe: (subscription) => postJSON('/api/notifications/push/subscribe', subscription),
+  unsubscribe: (endpoint) => fetchJSON('/api/notifications/push/subscribe', { method: 'DELETE', body: JSON.stringify({ endpoint }) }),
 }
 
 // Resources API
 export const resourcesApi = {
   get: () => fetchJSON(API_CONFIG.endpoints.resources),
+  // This host's readings over a window, and day by day (admin; see nodeTelemetry.js).
+  history: (window) => fetchJSON(localHistoryPath(window)),
+  daily: (days) => fetchJSON(localDailyPath(days)),
 }
 
 // Operations API
@@ -597,6 +967,8 @@ export const operationsApi = {
   cancel: (jobID) => postJSON(API_CONFIG.endpoints.cancelOperation(jobID), {}),
   pause: (jobID) => postJSON(API_CONFIG.endpoints.pauseOperation(jobID), {}),
   dismiss: (jobID) => postJSON(API_CONFIG.endpoints.dismissOperation(jobID), {}),
+  // Replays the request stored with a failed model install; 404 when none is.
+  retry: (jobID) => postJSON(API_CONFIG.endpoints.retryOperation(jobID), {}),
   history: () => fetchJSON(API_CONFIG.endpoints.operationsHistory),
   clearHistory: () => fetchJSON(API_CONFIG.endpoints.operationsHistory, { method: 'DELETE' }),
 }
@@ -605,6 +977,42 @@ export const operationsApi = {
 export const settingsApi = {
   get: () => fetchJSON(API_CONFIG.endpoints.settings),
   save: (body) => postJSON(API_CONFIG.endpoints.settings, body),
+}
+
+// Storage reclaim (admin).
+//   status()                  -> { categories: [...], recent_events: [...] }
+//   reclaim(category, dryRun) -> the plan; only dryRun false deletes
+export const storageApi = {
+  status: () => fetchJSON(API_CONFIG.endpoints.storage),
+  reclaim: (category, dryRun) => postJSON(API_CONFIG.endpoints.storageReclaim, { category, dry_run: dryRun }),
+  // Dry runs of the models: the state of each one, and the plan for an install.
+  modelStates: () => postJSON(API_CONFIG.endpoints.storageReclaim, { category: 'models', dry_run: true, include_items: true }),
+  installPlan: (bytes) => postJSON(API_CONFIG.endpoints.storageReclaim, { category: 'models', dry_run: true, incoming_bytes: bytes }),
+}
+
+// The disk prompt cache of llama.cpp.
+//   status()        -> { enabled, shared, nodes: [{ node, bytes, files, namespaces, status, models }] }  (admin)
+//   clear(model)    -> { files, bytes }   one model, or every model when model is empty (admin)
+//   clearMine()     -> { files, bytes }   the cached prompts of the caller
+export const promptCacheApi = {
+  status: () => fetchJSON(API_CONFIG.endpoints.promptCache),
+  clear: (model) => postJSON(API_CONFIG.endpoints.promptCacheClear, model ? { model } : {}),
+  clearMine: () => fetchJSON(API_CONFIG.endpoints.promptCacheMine, { method: 'DELETE' }),
+}
+
+// P2P relays and identity (the P2P settings page). Status, invites and devices
+// are in their own block.
+export const p2pRelaysApi = {
+  status: () => fetchJSON(API_CONFIG.endpoints.p2pStatus),
+  list: () => fetchJSON(API_CONFIG.endpoints.p2pRelays),
+  add: (addr, label = '', claimCode = '') => postJSON(API_CONFIG.endpoints.p2pRelays, { addr, label, ...(claimCode ? { claim_code: claimCode } : {}) }),
+  remove: (id) => fetchJSON(API_CONFIG.endpoints.p2pRelay(id), { method: 'DELETE' }),
+  check: (id) => postJSON(API_CONFIG.endpoints.p2pRelayCheck(id), {}),
+  sync: (id) => postJSON(API_CONFIG.endpoints.p2pRelaySync(id), {}),
+  claim: (id, code) => postJSON(API_CONFIG.endpoints.p2pRelayClaim(id), { code }),
+  limits: (id) => fetchJSON(API_CONFIG.endpoints.p2pRelayLimits(id)),
+  setLimits: (id, body) => fetchJSON(API_CONFIG.endpoints.p2pRelayLimits(id), { method: 'PUT', body: JSON.stringify(body) }),
+  regenerateIdentity: () => postJSON(API_CONFIG.endpoints.p2pIdentityRegenerate, { confirm: true }),
 }
 
 // Branding / whitelabeling
@@ -678,16 +1086,51 @@ export const metricsApi = {
   },
 }
 
-// P2P API
-export const p2pApi = {
-  getWorkers: () => fetchJSON(API_CONFIG.endpoints.p2pWorkers),
-  getFederation: () => fetchJSON(API_CONFIG.endpoints.p2pFederation),
-  getStats: () => fetchJSON(API_CONFIG.endpoints.p2pStats),
-  getToken: async () => {
-    const response = await fetch(apiUrl(API_CONFIG.endpoints.p2pToken))
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    return response.text()
-  },
+// P2P layer: status, invites and paired devices (admin). Invites and devices
+// answer 409 outside mode "share". The invite link is in the mint answer only.
+export const p2pNetApi = {
+  status: () => fetchJSON(API_CONFIG.endpoints.p2pStatus),
+  mintInvite: (body) => postJSON(API_CONFIG.endpoints.p2pInvites, body),
+  invites: () => fetchJSON(API_CONFIG.endpoints.p2pInvites),
+  cancelInvite: (id) => fetchJSON(API_CONFIG.endpoints.p2pInvite(id), { method: 'DELETE' }),
+  devices: () => fetchJSON(API_CONFIG.endpoints.p2pDevices),
+  revokeDevice: (id) => fetchJSON(API_CONFIG.endpoints.p2pDevice(id), { method: 'DELETE' }),
+  // The policy of the invites users mint for their own devices (admin).
+  userPairing: () => fetchJSON(API_CONFIG.endpoints.p2pUserPairing),
+  setUserPairing: (patch) => fetchJSON(API_CONFIG.endpoints.p2pUserPairing, { method: 'PUT', body: JSON.stringify(patch) }),
+}
+
+// A signed-in user's own devices (feature p2p_pair). A device paired from
+// here signs in as the user. 409 needs_account without a user account, 429
+// limit_reached at a limit, 400 for a life over the cap.
+export const myP2PApi = {
+  me: () => fetchJSON(API_CONFIG.endpoints.p2pMe),
+  mintInvite: (label, ttlSeconds, allowOpenRelay) => postJSON(API_CONFIG.endpoints.p2pMyInvites, { label, ttl_seconds: ttlSeconds, allow_open_relay: allowOpenRelay }),
+  invites: () => fetchJSON(API_CONFIG.endpoints.p2pMyInvites),
+  cancelInvite: (id) => fetchJSON(API_CONFIG.endpoints.p2pMyInvite(id), { method: 'DELETE' }),
+  devices: () => fetchJSON(API_CONFIG.endpoints.p2pMyDevices),
+  renameDevice: (id, label) => fetchJSON(API_CONFIG.endpoints.p2pMyDevice(id), { method: 'PATCH', body: JSON.stringify({ label }) }),
+  revokeDevice: (id) => fetchJSON(API_CONFIG.endpoints.p2pMyDevice(id), { method: 'DELETE' }),
+}
+
+// Federation (admin): the instances that can serve a group and the groups,
+// each one model name served by several instances.
+export const federationApi = {
+  get: () => fetchJSON(API_CONFIG.endpoints.federation),
+  create: (body) => postJSON(API_CONFIG.endpoints.federationGroups, body),
+  update: (name, body) => fetchJSON(API_CONFIG.endpoints.federationGroup(name), { method: 'PATCH', body: JSON.stringify(body) }),
+  remove: (name) => fetchJSON(API_CONFIG.endpoints.federationGroup(name), { method: 'DELETE' }),
+  drain: (name, model, drain) => postJSON(API_CONFIG.endpoints.federationDrain(name), { model, drain }),
+}
+
+// Model-split workers: llama.cpp RPC and MLX workers that lend their memory to
+// models on this server, or on the cluster node each is attached to. Answers
+// 409 outside mode "share".
+export const p2pSplitApi = {
+  list: () => fetchJSON(API_CONFIG.endpoints.p2pSplitWorkers),
+  setSlowPath: (id, allow) => fetchJSON(API_CONFIG.endpoints.p2pSplitWorker(id), { method: 'PATCH', body: JSON.stringify({ allow_slow_path: allow }) }),
+  // nodeId '' attaches the worker to this instance.
+  setNode: (id, nodeId) => fetchJSON(API_CONFIG.endpoints.p2pSplitWorker(id), { method: 'PATCH', body: JSON.stringify({ node_id: nodeId }) }),
 }
 
 // Image generation
@@ -748,11 +1191,12 @@ async function parseAudioBlobResponse(response) {
   return { blob, serverUrl, inputUrl, referenceUrl }
 }
 
-async function postAudioBlob(endpoint, body) {
+async function postAudioBlob(endpoint, body, signal) {
   const response = await fetch(apiUrl(endpoint), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: incognitoHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   })
   return parseAudioBlobResponse(response)
 }
@@ -762,10 +1206,29 @@ async function postMultipartAudioBlob(endpoint, formData) {
   return parseAudioBlobResponse(response)
 }
 
+// Ends an incognito chat of this tab on the server and forgets it. keepalive
+// lets the request finish while the tab closes. A chat that is not one of the
+// tab's incognito chats is left alone: this never deletes a kept chat.
+export function discardIncognitoChat(id, { keepalive = false } = {}) {
+  const level = incognitoChatLevel(id)
+  if (!level) return
+  forgetIncognitoChat(id)
+  fetch(apiUrl(API_CONFIG.endpoints.chat(id)), { method: 'DELETE', keepalive, headers: { [INCOGNITO_HEADER]: level } }).catch(() => {})
+}
+
 // TTS
 export const ttsApi = {
   generate: (body) => postAudioBlob(API_CONFIG.endpoints.tts, body),
   generateV1: (body) => postAudioBlob(API_CONFIG.endpoints.audioSpeech, body),
+}
+
+// Live voice mode: one reply chunk as a WAV blob.
+export const liveApi = {
+  speak: (model, text, signal) => postAudioBlob(
+    API_CONFIG.endpoints.audioSpeech,
+    { model, input: text, response_format: 'wav', stream: false },
+    signal,
+  ).then(({ blob }) => blob),
 }
 
 // Reusable voice-cloning profiles. The browser uploads multipart PCM-WAV;
@@ -810,10 +1273,12 @@ export const audioTransformApi = {
 
 // Audio transcription
 export const audioApi = {
-  transcribe: async (formData) => {
+  transcribe: async (formData, signal) => {
     const response = await fetch(apiUrl(API_CONFIG.endpoints.audioTranscriptions), {
       method: 'POST',
       body: formData,
+      signal,
+      headers: incognitoHeaders(),
     })
     return handleResponse(response)
   },
@@ -867,6 +1332,7 @@ export const agentCollectionsApi = {
   entryContent: (name, entry, userId) => fetchJSON(`/api/collections/${enc(name)}/entries/${encodeURIComponent(entry)}${userQ(userId)}`),
   search: (name, query, maxResults, userId) => postJSON(`/api/collections/${enc(name)}/search${userQ(userId)}`, { query, max_results: maxResults }),
   reset: (name, userId) => postJSON(`/api/collections/${enc(name)}/reset${userQ(userId)}`),
+  remove: (name, userId) => fetchJSON(`/api/collections/${enc(name)}${userQ(userId)}`, { method: 'DELETE' }),
   deleteEntry: (name, entry, userId) => fetchJSON(`/api/collections/${enc(name)}/entry/delete${userQ(userId)}`, { method: 'DELETE', body: JSON.stringify({ entry }), headers: { 'Content-Type': 'application/json' } }),
   sources: (name, userId) => fetchJSON(`/api/collections/${enc(name)}/sources${userQ(userId)}`),
   addSource: (name, url, interval, userId) => postJSON(`/api/collections/${enc(name)}/sources${userQ(userId)}`, {
@@ -874,6 +1340,9 @@ export const agentCollectionsApi = {
     update_interval: interval === undefined ? undefined : Number(interval),
   }),
   removeSource: (name, url, userId) => fetchJSON(`/api/collections/${enc(name)}/sources${userQ(userId)}`, { method: 'DELETE', body: JSON.stringify({ url }), headers: { 'Content-Type': 'application/json' } }),
+  // Makes a collection of the caller shareable: { resource_id, shared_with },
+  // the ID of the collection in /api/shares/collection (sharesApi).
+  share: (name) => postJSON(`/api/collections/${enc(name)}/share`, {}),
 }
 
 // Usage API
@@ -898,6 +1367,7 @@ export const usageApi = {
 // Admin Users API
 export const adminUsersApi = {
   list: () => fetchJSON('/api/auth/admin/users'),
+  getLimit: () => fetchJSON('/api/auth/user-limit'),
   setRole: (id, role) => fetchJSON(`/api/auth/admin/users/${encodeURIComponent(id)}/role`, {
     method: 'PUT', body: JSON.stringify({ role }), headers: { 'Content-Type': 'application/json' },
   }),
@@ -910,7 +1380,16 @@ export const adminUsersApi = {
     method: 'PUT', body: JSON.stringify(perms), headers: { 'Content-Type': 'application/json' },
   }),
   getFeatures: () => fetchJSON('/api/auth/admin/features'),
+  // Only a feature whose meta says configurable accepts a default.
+  setFeatureDefault: (feature, enabled) => fetchJSON(`/api/auth/admin/features/${encodeURIComponent(feature)}/default`, {
+    method: 'PUT', body: JSON.stringify({ enabled }), headers: { 'Content-Type': 'application/json' },
+  }),
   setModels: (id, allowlist) => fetchJSON(`/api/auth/admin/users/${encodeURIComponent(id)}/models`, {
+    method: 'PUT', body: JSON.stringify(allowlist), headers: { 'Content-Type': 'application/json' },
+  }),
+  // The answer may carry `warning`: the access is saved, but taking away what
+  // it removed did not finish.
+  setAddons: (id, allowlist) => fetchJSON(`/api/auth/admin/users/${encodeURIComponent(id)}/addons`, {
     method: 'PUT', body: JSON.stringify(allowlist), headers: { 'Content-Type': 'application/json' },
   }),
   getQuotas: (id) => fetchJSON(`/api/auth/admin/users/${encodeURIComponent(id)}/quotas`),
@@ -1007,7 +1486,29 @@ export const failoverApi = {
 }
 
 // Nodes API (distributed)
+// Admin API of the cluster settings. A read also carries the broadcast bus of
+// the frontend that answers and the live frontends.
+export const clusterApi = {
+  settings: () => fetchJSON(API_CONFIG.endpoints.clusterSettings),
+  saveSettings: (settings) => fetchJSON(API_CONFIG.endpoints.clusterSettings, {
+    method: 'PUT',
+    body: JSON.stringify(settings),
+  }),
+  // Join tokens: mint one (the answer holds the plain token and the commands,
+  // once), list them, revoke one. Admin only; 503 on a frontend that is not
+  // distributed.
+  mintJoinToken: (body) => postJSON(API_CONFIG.endpoints.clusterJoinTokens, body),
+  joinTokens: () => fetchJSON(API_CONFIG.endpoints.clusterJoinTokens),
+  revokeJoinToken: (id) => fetchJSON(API_CONFIG.endpoints.clusterJoinToken(id), { method: 'DELETE' }),
+}
+
 export const nodesApi = {
+  // The storage reclaim of one worker. A field set to null removes its
+  // override; dry_run false deletes.
+  storage: (id) => fetchJSON(API_CONFIG.endpoints.nodeReclaim(id)),
+  setStorage: (id, body) => fetchJSON(API_CONFIG.endpoints.nodeReclaimSettings(id), { method: 'PUT', body: JSON.stringify(body) }),
+  clearStorage: (id, category) => fetchJSON(`${API_CONFIG.endpoints.nodeReclaimSettings(id)}?category=${enc(category)}`, { method: 'DELETE' }),
+  runStorage: (id, category, dryRun) => postJSON(API_CONFIG.endpoints.nodeReclaimRun(id), { category, dry_run: dryRun }),
   list: () => fetchJSON(API_CONFIG.endpoints.nodes),
   get: (id) => fetchJSON(API_CONFIG.endpoints.node(id)),
   delete: (id) => fetchJSON(API_CONFIG.endpoints.node(id), { method: 'DELETE' }),
@@ -1015,6 +1516,13 @@ export const nodesApi = {
   resume: (id) => postJSON(API_CONFIG.endpoints.nodeResume(id), {}),
   approve: (id) => postJSON(API_CONFIG.endpoints.nodeApprove(id), {}),
   getModels: (id) => fetchJSON(API_CONFIG.endpoints.nodeModels(id)),
+  // One worker's readings over a window, and day by day (optional telemetry, see nodeTelemetry.js).
+  history: (id, window) => fetchJSON(nodeHistoryPath(id, window)),
+  daily: (id, days) => fetchJSON(nodeDailyPath(id, days)),
+  dailyAll: (days) => fetchJSON(nodesDailyPath(days)),
+  historyAll: () => fetchJSON(NODES_HISTORY_PATH),
+  // The fleet totals of the readings (admin).
+  summary: () => fetchJSON('/api/nodes/summary'),
   getBackends: (id) => fetchJSON(API_CONFIG.endpoints.nodeBackends(id)),
   // installBackend installs a gallery backend on a single node. opts can
   // override the gallery path and supply a direct URI (OCI image / URL / file
@@ -1050,6 +1558,13 @@ export const nodesApi = {
   resetMaxReplicasPerModel: (id) => fetchJSON(API_CONFIG.endpoints.nodeMaxReplicasPerModel(id), {
     method: 'DELETE',
   }),
+  // Declare a node a split server (it may serve model-split workers), or
+  // clear it, which detaches its workers. An explicit admin action only.
+  setSplitServer: (id, on) => fetchJSON(API_CONFIG.endpoints.nodeSplitServer(id), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ split_server: on }),
+  }),
   // Set a sticky admin override for the per-node VRAM allocation budget. The
   // value is a string ("80%" or "12GB"); resolution to a byte ceiling happens
   // server-side. Call resetVramBudget to clear the override entirely.
@@ -1059,6 +1574,29 @@ export const nodesApi = {
     body: JSON.stringify({ value }),
   }),
   resetVramBudget: (id) => fetchJSON(API_CONFIG.endpoints.nodeVramBudget(id), {
+    method: 'DELETE',
+  }),
+  // Sticky admin override of the node's routing weight (integer >= 1, default
+  // 100). It applies to the next routing decision; resetWeight restores the
+  // default.
+  updateWeight: (id, weight) => fetchJSON(API_CONFIG.endpoints.nodeWeight(id), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ weight }),
+  }),
+  resetWeight: (id) => fetchJSON(API_CONFIG.endpoints.nodeWeight(id), {
+    method: 'DELETE',
+  }),
+  // The memory limits a node runs with, each with its source (override,
+  // worker, cluster, default). setLimits sends only the keys that change;
+  // resetLimits clears every override of the node.
+  getLimits: (id) => fetchJSON(API_CONFIG.endpoints.nodeLimits(id)),
+  setLimits: (id, limits) => fetchJSON(API_CONFIG.endpoints.nodeLimits(id), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(limits),
+  }),
+  resetLimits: (id) => fetchJSON(API_CONFIG.endpoints.nodeLimits(id), {
     method: 'DELETE',
   }),
   listScheduling: () => fetchJSON(API_CONFIG.endpoints.nodesScheduling),
@@ -1094,3 +1632,13 @@ export const diarizationApi = {
     return handleResponse(await fetch(apiUrl('/v1/audio/diarization'), { method: 'POST', body }))
   },
 }
+
+// Sharing of the resource kinds that are not add-ons (/api/shares). It goes
+// through the add-on client, so its errors have the same kinds as an add-on
+// grant call and the share dialog reads both alike. Pair it with
+// kindShareClient (components/share/shareClients.js) for the dialog.
+export const sharesApi = createSharesApi(addonsApi)
+export const folderSharesApi = createFolderSharesApi(addonsApi)
+
+// Sharing of one page of the person's own pages, with named people or everyone.
+export const pageSharesApi = createPageSharesApi(addonsApi)

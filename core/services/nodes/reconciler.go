@@ -9,9 +9,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mudler/LocalAI/core/gallery"
 	"github.com/mudler/LocalAI/core/services/advisorylock"
 	"github.com/mudler/LocalAI/core/services/nodes/prefixcache"
 	"github.com/mudler/LocalAI/core/services/workerctl"
+	grpc "github.com/mudler/LocalAI/pkg/grpc"
 	"github.com/mudler/xlog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -33,6 +35,10 @@ const (
 	// ProbeUnreachable: nothing is listening (connection refused), or the
 	// backend answered and affirmatively reported itself unhealthy.
 	ProbeUnreachable
+	// ProbeUnknown: the probe could not get a stream to the backend, because
+	// the transport failed. Nothing was learned about the backend, so it is not
+	// a vote to reap and not a proof of life.
+	ProbeUnknown
 )
 
 // ModelProber checks the state of a model's backend process.
@@ -43,7 +49,7 @@ type ModelProber interface {
 }
 
 // NodeProcessLister asks a worker which model backend processes it currently
-// has running. Implemented by RemoteUnloaderAdapter over NATS.
+// has running. NodeControl carries it.
 //
 // This is the sounder liveness signal: the worker owns the process table, so
 // its answer does not depend on whether a backend is busy. A health probe
@@ -64,9 +70,13 @@ type grpcModelProber struct{ clients BackendClientFactory }
 
 func (g grpcModelProber) Probe(ctx context.Context, nodeID, address string) ProbeOutcome {
 	client := g.clients.NewClient(nodeID, address, false)
+	defer grpc.CloseBackend(client)
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	ok, err := client.HealthCheck(probeCtx)
+	if !ok && grpc.TransportFailureOf(client) != nil {
+		return ProbeUnknown
+	}
 	return classifyProbeOutcome(ok, err)
 }
 
@@ -121,8 +131,8 @@ type ReplicaReconciler struct {
 	registry       *NodeRegistry
 	scheduler      ModelScheduler // interface for scheduling new models
 	unloader       NodeCommandSender
-	adapter        *RemoteUnloaderAdapter // NATS sender for pending-op drain
-	prober         ModelProber            // health probe for model gRPC addrs
+	adapter        NodeControl // sender for pending-op drain
+	prober         ModelProber // health probe for model gRPC addrs
 	db             *gorm.DB
 	interval       time.Duration
 	scaleDownDelay time.Duration
@@ -165,6 +175,11 @@ type ReplicaReconciler struct {
 	scaleUpFailures map[string]scaleUpFailure
 	// now is the clock used for backoff windows. Tests replace it.
 	now func() time.Time
+	// schedulable is the set of healthy backend nodes seen on the previous
+	// tick. A node that joins it (registered, approved, recovered, resumed)
+	// can hold a replica that failed to load before, so every backoff ends.
+	// nil until the first tick.
+	schedulable map[string]struct{}
 }
 
 // scaleUpFailure is the backoff state of one model.
@@ -197,9 +212,20 @@ func scaleUpBackoffDelay(failures int) time.Duration {
 // ModelScheduler abstracts the scheduling logic needed by the reconciler.
 // SmartRouter implements this interface.
 type ModelScheduler interface {
-	// ScheduleAndLoadModel picks a node (optionally from candidateNodeIDs),
-	// installs the backend, and loads the model. Returns the node used.
-	ScheduleAndLoadModel(ctx context.Context, modelName string, candidateNodeIDs []string) (*BackendNode, error)
+	// PrepareReplica picks a node for a new replica of the model (optionally
+	// from candidateNodeIDs) and claims the load of the model there. It does
+	// not load: PreparedReplica.Load does. While a prepared load is pending,
+	// the next PrepareReplica for the model does not pick its node.
+	PrepareReplica(ctx context.Context, modelName string, candidateNodeIDs []string) (PreparedReplica, error)
+}
+
+// PreparedReplica is a new replica whose node is chosen and claimed.
+type PreparedReplica interface {
+	// Node is the node chosen for the replica.
+	Node() *BackendNode
+	// Load installs the backend and loads the model on the node. It returns
+	// the node used.
+	Load(ctx context.Context) (*BackendNode, error)
 }
 
 // ReplicaReconcilerOptions holds configuration for creating a ReplicaReconciler.
@@ -207,14 +233,21 @@ type ReplicaReconcilerOptions struct {
 	Registry  *NodeRegistry
 	Scheduler ModelScheduler
 	Unloader  NodeCommandSender
-	// Adapter is the NATS sender used to retry pending backend ops. When nil,
+	// Adapter is the control carrier used to retry pending backend ops. When nil,
 	// the state-reconciler pending-drain pass is a no-op (single-node mode).
-	Adapter *RemoteUnloaderAdapter
-	// RegistrationToken is used by the default gRPC prober when probing model
-	// addresses. Matches the worker's token so HealthCheck auth succeeds.
+	Adapter NodeControl
+	// RegistrationToken is the data plane token (workerctl.WorkerAuthToken). The
+	// default gRPC prober presents it when probing model addresses. It matches
+	// the token of the worker, so that the HealthCheck auth succeeds. The name is
+	// older than the split between the registration token and the data plane
+	// token.
 	RegistrationToken string
 	// Prober overrides the default gRPC health probe (used by tests).
 	Prober ModelProber
+	// ClientFactory builds the clients of the default prober, so probes dial
+	// the way the router does. When nil it dials the address directly with
+	// RegistrationToken.
+	ClientFactory BackendClientFactory
 	// ProcessLister overrides the default worker process query. When nil and
 	// no Adapter is set, the worker-authoritative pass is skipped entirely and
 	// only the port probe runs.
@@ -253,7 +286,11 @@ func NewReplicaReconciler(opts ReplicaReconcilerOptions) *ReplicaReconciler {
 	}
 	prober := opts.Prober
 	if prober == nil {
-		prober = grpcModelProber{clients: &tokenClientFactory{token: opts.RegistrationToken}}
+		clients := opts.ClientFactory
+		if clients == nil {
+			clients = &tokenClientFactory{token: opts.RegistrationToken}
+		}
+		prober = grpcModelProber{clients: clients}
 	}
 	pressureThreshold := opts.PressureThreshold
 	if pressureThreshold == 0 {
@@ -409,26 +446,23 @@ func (rc *ReplicaReconciler) drainPendingBackendOp(ctx context.Context, op Pendi
 	case OpBackendUpgrade:
 		// Pending-op drain for admin upgrade — fires backend.upgrade so
 		// the slow re-pull doesn't head-of-line-block install traffic on
-		// the same worker. Falls back to the legacy backend.install
-		// Force=true path on ErrNoRoute for old workers that
-		// don't subscribe to backend.upgrade yet (rolling-update window).
+		// the same worker. A worker with no route for it is an error of the
+		// op, handled below like any other op with no route.
 		// Reconciler retries are background reconciliation with no live
 		// admin watching a progress bar, so opID/onProgress are empty —
 		// the adapter skips the progress subscription entirely.
 		reply, err := rc.adapter.UpgradeBackend(op.NodeID, op.Backend, string(op.Galleries), "", "", "", 0, "", nil)
 		if err != nil {
-			if errors.Is(err, ErrNoRoute) {
-				instReply, instErr := rc.adapter.installWithForceFallback(op.NodeID, op.Backend, string(op.Galleries), "", "", "", 0, "", nil)
-				if instErr != nil {
-					applyErr = instErr
-				} else if !instReply.Success {
-					applyErr = fmt.Errorf("upgrade (legacy fallback) failed: %s", instReply.Error)
-				}
-			} else {
-				applyErr = err
+			applyErr = err
+		} else if applyErr = UpgradeReplyError(reply); gallery.UpgradeRolledBack(applyErr) {
+			// The worker runs its previous build again: a retry would
+			// download the same build and fail the same way.
+			xlog.Warn("Reconciler: queued backend upgrade rolled back on the worker; dropping it",
+				"backend", op.Backend, "node", op.NodeID, "error", applyErr)
+			if err := rc.registry.DeletePendingBackendOp(ctx, op.ID); err != nil {
+				xlog.Warn("Reconciler: failed to delete rolled back op row", "id", op.ID, "error", err)
 			}
-		} else if !reply.Success {
-			applyErr = fmt.Errorf("upgrade failed: %s", reply.Error)
+			return
 		}
 	default:
 		xlog.Warn("Reconciler: unknown pending op", "op", op.Op, "id", op.ID)
@@ -491,6 +525,11 @@ const maxPendingBackendOpAttempts = 10
 // without this sweep they would leak forever and keep the UI op spinning.
 const stalePendingBackendOpGrace = 15 * time.Minute
 
+// servingNodeStatuses are the node states whose loaded replicas serve
+// requests: a draining node serves its replicas until they leave, so the
+// liveness passes check them too and a dead one is not routed to.
+var servingNodeStatuses = []string{StatusHealthy, StatusDraining}
+
 // probeFailuresBeforeReap is how many CONSECUTIVE failed liveness probes a
 // replica must accumulate before its row is deleted. The probe is a 1s gRPC
 // HealthCheck, and a backend that is merely busy cannot answer it: single
@@ -524,8 +563,8 @@ func (rc *ReplicaReconciler) probeLoadedModels(ctx context.Context) {
 	cutoff := time.Now().Add(-rc.probeStaleAfter)
 	err := currentModelRevision(rc.registry.db.WithContext(ctx)).
 		Joins("JOIN backend_nodes ON backend_nodes.id = node_models.node_id").
-		Where("node_models.state = ? AND backend_nodes.status = ? AND node_models.updated_at < ? AND node_models.address != ''",
-			"loaded", StatusHealthy, cutoff).
+		Where("node_models.state = ? AND backend_nodes.status IN ? AND node_models.updated_at < ? AND node_models.address != ''",
+			"loaded", servingNodeStatuses, cutoff).
 		Find(&stale).Error
 	if err != nil {
 		xlog.Warn("Reconciler: failed to list loaded models for probe", "error", err)
@@ -543,6 +582,12 @@ func (rc *ReplicaReconciler) probeLoadedModels(ctx context.Context) {
 			// Bump updated_at so we don't probe this row again immediately.
 			_ = rc.registry.db.WithContext(ctx).Model(&NodeModel{}).
 				Where("id = ?", m.ID).Update("updated_at", time.Now()).Error
+			continue
+		case ProbeUnknown:
+			// The transport failed. This is neither a vote to reap nor proof of
+			// life, so the streak stays as it is.
+			xlog.Debug("Reconciler: model probe could not reach the backend, not counting it",
+				"node", m.NodeID, "model", m.ModelName, "replica", m.ReplicaIndex, "address", m.Address)
 			continue
 		case ProbeBusy:
 			// Reachable but mid-request. Proof of life, so clear the streak.
@@ -606,8 +651,8 @@ func (rc *ReplicaReconciler) sweepLeakedInFlight(ctx context.Context) {
 	cutoff := time.Now().Add(-inFlightLeakIdleAfter)
 	err := currentModelRevision(rc.registry.db.WithContext(ctx)).
 		Joins("JOIN backend_nodes ON backend_nodes.id = node_models.node_id").
-		Where("node_models.state = ? AND backend_nodes.status = ? AND node_models.in_flight > 0 AND node_models.last_used < ? AND node_models.address != ''",
-			"loaded", StatusHealthy, cutoff).
+		Where("node_models.state = ? AND backend_nodes.status IN ? AND node_models.in_flight > 0 AND node_models.last_used < ? AND node_models.address != ''",
+			"loaded", servingNodeStatuses, cutoff).
 		Find(&suspects).Error
 	if err != nil {
 		xlog.Warn("Reconciler: failed to list rows for in-flight leak sweep", "error", err)
@@ -706,8 +751,8 @@ func (rc *ReplicaReconciler) reconcileNodeProcesses(ctx context.Context) {
 	cutoff := time.Now().Add(-rc.probeStaleAfter)
 	err := currentModelRevision(rc.registry.db.WithContext(ctx)).
 		Joins("JOIN backend_nodes ON backend_nodes.id = node_models.node_id").
-		Where("node_models.state = ? AND backend_nodes.status = ? AND backend_nodes.node_type = ? AND node_models.updated_at < ?",
-			"loaded", StatusHealthy, NodeTypeBackend, cutoff).
+		Where("node_models.state = ? AND backend_nodes.status IN ? AND backend_nodes.node_type = ? AND node_models.updated_at < ?",
+			"loaded", servingNodeStatuses, NodeTypeBackend, cutoff).
 		Find(&stale).Error
 	if err != nil {
 		xlog.Warn("Reconciler: failed to list loaded models for worker reconciliation", "error", err)
@@ -857,6 +902,15 @@ func (rc *ReplicaReconciler) reconcile(ctx context.Context) {
 		xlog.Warn("Reconciler: failed to refresh scheduling targets", "error", err)
 	}
 
+	// A node that joined since the last tick ends every scale-up backoff.
+	// Reading the node table here, rather than hooking the registry writes,
+	// sees a node that registered or recovered through any frontend.
+	if healthy, err := rc.registry.FindNodesBySelector(ctx, nil); err != nil {
+		xlog.Debug("Reconciler: failed to list schedulable nodes", "error", err)
+	} else {
+		rc.observeSchedulableNodes(extractNodeIDs(healthy))
+	}
+
 	configs, err := rc.registry.ListAutoScalingConfigs(ctx)
 	if err != nil {
 		xlog.Warn("Reconciler: failed to list auto-scaling configs", "error", err)
@@ -868,6 +922,42 @@ func (rc *ReplicaReconciler) reconcile(ctx context.Context) {
 			return // context cancelled
 		}
 		rc.reconcileModel(ctx, cfg)
+	}
+
+	// Replicas on draining nodes leave once they are replaced, idle, or past
+	// the drain deadline: see reconciler_drain.go.
+	rc.reconcileDraining(ctx)
+
+	// The cluster memory settings: see reconciler_sweeps.go.
+	rc.sweepIdle(ctx)
+	rc.sweepMemoryPressure(ctx)
+}
+
+// observeSchedulableNodes records the healthy backend nodes of this tick. When a
+// node is in the set that was not in it on the previous tick, it clears the
+// scale-up backoff of every model: the failure that started a backoff may have
+// been "no node could take it", and a new node changes that answer. The first
+// call only records the set.
+func (rc *ReplicaReconciler) observeSchedulableNodes(ids []string) {
+	seen := make(map[string]struct{}, len(ids))
+	joined := ""
+	for _, id := range ids {
+		seen[id] = struct{}{}
+		if _, before := rc.schedulable[id]; !before && rc.schedulable != nil && joined == "" {
+			joined = id
+		}
+	}
+	rc.schedulable = seen
+	if joined == "" {
+		return
+	}
+	rc.scaleUpMu.Lock()
+	cleared := len(rc.scaleUpFailures)
+	clear(rc.scaleUpFailures)
+	rc.scaleUpMu.Unlock()
+	if cleared > 0 {
+		xlog.Info("Reconciler: a node became schedulable; retrying models that were backing off",
+			"node", joined, "models", cleared)
 	}
 }
 
@@ -957,7 +1047,16 @@ func (rc *ReplicaReconciler) reconcileModel(ctx context.Context, cfg ModelSchedu
 		return
 	}
 
-	current, err := rc.registry.CountLoadedReplicas(ctx, target)
+	// Only replicas on nodes the rule selects count. The router places and
+	// routes the model by the same selector, so a replica elsewhere serves no
+	// request of this rule and must not hold its floor. Such a replica is left
+	// alone here: it is neither counted, trimmed nor moved.
+	//
+	// A replica on a draining node is leaving, so it does not count either:
+	// the floor places its replacement while it still serves (see
+	// reconciler_drain.go).
+	selector := parseSelector(cfg.NodeSelector)
+	current, err := rc.registry.CountStayingReplicas(ctx, target, selector)
 	if err != nil {
 		xlog.Warn("Reconciler: failed to count replicas", "model", target, "error", err)
 		return
@@ -981,7 +1080,20 @@ func (rc *ReplicaReconciler) reconcileModel(ctx context.Context, cfg ModelSchedu
 			return
 		}
 
-		needed := cfg.MinReplicas - int(current)
+		// A load of the model that runs on a matching node now will count
+		// once it finishes. Starting another one for it would overshoot the
+		// floor, and the node it runs on is not free for a second load anyway.
+		inProgress, lerr := rc.registry.CountLiveLoadJobs(ctx, target, candidateNodeIDs)
+		if lerr != nil {
+			xlog.Warn("Reconciler: failed to count loads in progress", "model", target, "error", lerr)
+			return
+		}
+		needed := cfg.MinReplicas - int(current) - inProgress
+		if needed <= 0 {
+			xlog.Debug("Reconciler: loads in progress cover the minimum", "model", target,
+				"current", current, "loading", inProgress, "min", cfg.MinReplicas)
+			return
+		}
 		if capacity == 0 {
 			// No capacity right now. Bump hysteresis; trip cooldown if it
 			// crosses the threshold. ClearAllUnsatisfiable resets this on
@@ -996,7 +1108,7 @@ func (rc *ReplicaReconciler) reconcileModel(ctx context.Context, cfg ModelSchedu
 			needed = capacity
 		}
 		xlog.Info("Reconciler: scaling up to meet minimum", "model", target,
-			"current", current, "min", cfg.MinReplicas, "adding", needed)
+			"current", current, "loading", inProgress, "min", cfg.MinReplicas, "adding", needed)
 		if rc.scaleUp(ctx, cfg, needed) {
 			// A real (or partial) scale-up clears the hysteresis so a future
 			// dip starts fresh. If scaleUp added nothing (scheduler errored or
@@ -1018,7 +1130,7 @@ func (rc *ReplicaReconciler) reconcileModel(ctx context.Context, cfg ModelSchedu
 
 	// 2. Auto-scale up if all replicas are busy
 	if current > 0 && (cfg.MaxReplicas == 0 || int(current) < cfg.MaxReplicas) {
-		if rc.allReplicasBusy(ctx, target) {
+		if rc.allReplicasBusy(ctx, target, selector) {
 			candidateNodeIDs, selectorMatched := rc.candidateNodeIDsForSelector(ctx, cfg)
 			if !selectorMatched {
 				return
@@ -1148,33 +1260,78 @@ func (rc *ReplicaReconciler) scaleUp(ctx context.Context, cfg ModelSchedulingCon
 		return false
 	}
 
-	scheduled := 0
-	for i := 0; i < count; i++ {
-		node, err := rc.scheduler.ScheduleAndLoadModel(ctx, model, candidateNodeIDs)
-		if err != nil {
-			state.count++
-			delay := scaleUpBackoffDelay(state.count)
-			state.until = now.Add(delay)
-			rc.scaleUpMu.Lock()
-			rc.scaleUpFailures[model] = state
-			rc.scaleUpMu.Unlock()
-			// A model nobody has served yet is not a fault of any node: it
-			// repeats until the first request, so it stays at debug level.
-			level := xlog.Warn
-			if errors.Is(err, ErrNoLoadInfo) {
-				level = xlog.Debug
-			}
-			level("Reconciler: failed to scale up replica", "model", model,
-				"consecutive_failures", state.count, "retry_in", delay, "error", err)
-			break // stop trying on first failure
-		}
-		scheduled++
-		xlog.Info("Reconciler: scaled up replica", "model", model, "node", node.Name)
+	// The nodes are chosen one after the other, and the loads then run in
+	// parallel. Each choice claims the job of the model on its node, so the
+	// next choice skips that node; choosing all of them from one snapshot
+	// picked the same node for every load, and all but one met
+	// ErrLoadInProgress. A slow load on one node does not delay the replicas
+	// the floor needs on the others.
+	type outcome struct {
+		node *BackendNode
+		err  error
 	}
-	if scheduled > 0 {
+	var results []outcome
+	var prepared []PreparedReplica
+	for range count {
+		p, err := rc.scheduler.PrepareReplica(ctx, model, candidateNodeIDs)
+		if err != nil {
+			// The next choice would meet the same answer in this tick.
+			results = append(results, outcome{nil, err})
+			break
+		}
+		prepared = append(prepared, p)
+	}
+	loads := make([]outcome, len(prepared))
+	var wg sync.WaitGroup
+	for i, p := range prepared {
+		wg.Go(func() {
+			node, err := p.Load(ctx)
+			loads[i] = outcome{node, err}
+		})
+	}
+	wg.Wait()
+	results = append(results, loads...)
+
+	scheduled := 0
+	var failure error
+	for _, res := range results {
+		switch {
+		case res.err == nil:
+			scheduled++
+			name := ""
+			if res.node != nil {
+				name = res.node.Name
+			}
+			xlog.Info("Reconciler: scaled up replica", "model", model, "node", name)
+		case errors.Is(res.err, ErrLoadInProgress):
+			// Another owner is loading the model there. Nothing failed: look
+			// again on the next tick.
+			xlog.Info("Reconciler: model is being loaded by another owner; retrying on the next tick",
+				"model", model, "detail", res.err)
+		case failure == nil:
+			failure = res.err
+		}
+	}
+	switch {
+	case scheduled > 0:
 		rc.scaleUpMu.Lock()
 		delete(rc.scaleUpFailures, model)
 		rc.scaleUpMu.Unlock()
+	case failure != nil:
+		state.count++
+		delay := scaleUpBackoffDelay(state.count)
+		state.until = now.Add(delay)
+		rc.scaleUpMu.Lock()
+		rc.scaleUpFailures[model] = state
+		rc.scaleUpMu.Unlock()
+		// A model nobody has served yet is not a fault of any node: it
+		// repeats until the first request, so it stays at debug level.
+		level := xlog.Warn
+		if errors.Is(failure, ErrNoLoadInfo) {
+			level = xlog.Debug
+		}
+		level("Reconciler: failed to scale up replica", "model", model,
+			"consecutive_failures", state.count, "retry_in", delay, "error", failure)
 	}
 	return scheduled > 0
 }
@@ -1183,6 +1340,9 @@ func (rc *ReplicaReconciler) scaleUp(ctx context.Context, cfg ModelSchedulingCon
 // exempt entirely: `pinned: true` promises the operator the model stays
 // resident, and trimming to a floor of one still means every request beyond
 // the survivor's capacity pays a cold reload (#11101).
+//
+// Only replicas on nodes that match the rule's selector are considered: that
+// is the set reconcileModel counted.
 func (rc *ReplicaReconciler) scaleDownIdle(ctx context.Context, cfg ModelSchedulingConfig, current, floor int) {
 	if rc.unloader == nil {
 		return
@@ -1197,24 +1357,44 @@ func (rc *ReplicaReconciler) scaleDownIdle(ctx context.Context, cfg ModelSchedul
 	// highest-indexed replicas first so subsequent scale-ups can reuse the
 	// low indexes via NextFreeReplicaIndex, keeping slot allocation compact
 	// and matching the worker supervisor's port-recycling behavior.
-	cutoff := time.Now().Add(-rc.scaleDownDelay)
+	selector := parseSelector(cfg.NodeSelector)
+	cutoff := time.Now().Add(-rc.idleDelay())
 	var idleModels []NodeModel
 	currentModelRevision(rc.registry.db.WithContext(ctx)).
+		Scopes(onNodesMatching(selector), notOnDrainingNodes).
 		Where("node_models.model_name = ? AND node_models.state = ? AND node_models.in_flight = 0 AND node_models.last_used < ?",
 			cfg.Target(), "loaded", cutoff).
 		Order("replica_index DESC, last_used ASC").
 		Find(&idleModels)
 
+	// Keep at least one idle loaded replica. When no loaded replica is idle,
+	// allReplicasBusy triggers a scale-up, so removing the last idle replica
+	// would be undone on the next tick by loading the model again. Count the
+	// idle replicas of all loaded ones, not only the candidates past the
+	// delay, and remove a candidate only while more than one idle replica
+	// remains.
+	var idleLoaded int64
+	currentModelRevision(rc.registry.db.WithContext(ctx).Model(&NodeModel{})).
+		Scopes(onNodesMatching(selector), notOnDrainingNodes).
+		Where("node_models.model_name = ? AND node_models.state = ? AND node_models.in_flight = 0", cfg.Target(), "loaded").
+		Count(&idleLoaded)
+
 	toRemove := current - floor
 	removed := 0
 	for _, nm := range idleModels {
-		if removed >= toRemove {
+		if removed >= toRemove || idleLoaded <= 1 {
 			break
 		}
 		// Remove this specific replica row from registry (sibling replicas of
-		// the same model on the same node, if any, are unaffected).
-		if err := rc.registry.RemoveNodeModel(ctx, nm.NodeID, nm.ModelName, nm.ReplicaIndex); err != nil {
+		// the same model on the same node, if any, are unaffected), and only
+		// while it is still idle: a request may have taken it since the read.
+		gone, err := rc.registry.RemoveIdleNodeModel(ctx, nm)
+		if err != nil {
 			xlog.Warn("Reconciler: failed to remove model record", "node", nm.NodeID, "model", nm.ModelName, "replica", nm.ReplicaIndex, "error", err)
+			continue
+		}
+		if !gone {
+			idleLoaded--
 			continue
 		}
 		// Unload from worker
@@ -1223,27 +1403,42 @@ func (rc *ReplicaReconciler) scaleDownIdle(ctx context.Context, cfg ModelSchedul
 		}
 		xlog.Info("Reconciler: scaled down idle replica", "model", cfg.Target(), "node", nm.NodeID, "replica", nm.ReplicaIndex)
 		removed++
+		idleLoaded--
 	}
 }
 
-// allReplicasBusy returns true if all loaded replicas of a model have in-flight requests.
-func (rc *ReplicaReconciler) allReplicasBusy(ctx context.Context, modelName string) bool {
+// allReplicasBusy returns true if all loaded replicas of a model on nodes that
+// match selector have in-flight requests. An idle replica on another node gets
+// no traffic from the router, so it does not make the model less busy.
+func (rc *ReplicaReconciler) allReplicasBusy(ctx context.Context, modelName string, selector map[string]string) bool {
 	var idleCount int64
 	currentModelRevision(rc.registry.db.WithContext(ctx).Model(&NodeModel{})).
+		Scopes(onNodesMatching(selector), notOnDrainingNodes).
 		Where("node_models.model_name = ? AND node_models.state = ? AND node_models.in_flight = 0", modelName, "loaded").
 		Count(&idleCount)
 	return idleCount == 0
 }
 
-// parseSelector decodes a JSON node selector string into a map.
+// parseSelector decodes a JSON node selector string into a map. A selector
+// that cannot be decoded is logged and read as no selector; placement uses
+// decodeSelector instead, so that such a selector fails closed there.
 func parseSelector(selectorJSON string) map[string]string {
 	if selectorJSON == "" {
 		return nil
 	}
-	var selector map[string]string
-	if err := json.Unmarshal([]byte(selectorJSON), &selector); err != nil {
+	selector, err := decodeSelector(selectorJSON)
+	if err != nil {
 		xlog.Warn("Failed to parse node selector", "selector", selectorJSON, "error", err)
 		return nil
 	}
 	return selector
+}
+
+// decodeSelector decodes a JSON node selector string into a map.
+func decodeSelector(selectorJSON string) (map[string]string, error) {
+	var selector map[string]string
+	if err := json.Unmarshal([]byte(selectorJSON), &selector); err != nil {
+		return nil, err
+	}
+	return selector, nil
 }

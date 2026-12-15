@@ -1,8 +1,15 @@
 import { test, expect } from './coverage-fixtures.js'
+import { mockLedger } from './ledger-fixtures.js'
 
 // Layers must read as layers in both themes: a card against the canvas, the
 // current row against the list, and the send button against its disabled self.
-const rgb = (css) => css.match(/[\d.]+/g).slice(0, 3).map(Number)
+// A colour the theme mixes with color-mix() is reported as color(srgb r g b)
+// with channels from 0 to 1; a plain colour is reported as rgb(r, g, b) with
+// channels from 0 to 255. Compare both on the 0 to 255 scale.
+const rgb = (css) => {
+  const channels = css.match(/[\d.]+/g).slice(0, 3).map(Number)
+  return css.startsWith('color(') ? channels.map((v) => v * 255) : channels
+}
 const distance = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]))
 
 for (const theme of ['light', 'dark']) {
@@ -12,8 +19,11 @@ for (const theme of ['light', 'dark']) {
     })
 
     test('split panes are cards with their own edge and a shadow', async ({ page }) => {
-      // The Explore inspector is always on the page, whatever the gallery holds.
+      // The Explore inspector shows once a model is selected, so the page
+      // needs a gallery with a row to select.
+      await mockLedger(page)
       await page.goto('/app/models')
+      await page.locator('[data-testid="discover-rail-item"]').first().click({ timeout: 15_000 })
       const pane = page.locator('.ledger__pane').first()
       await expect(pane).toBeVisible({ timeout: 15_000 })
       const style = await pane.evaluate((el) => {

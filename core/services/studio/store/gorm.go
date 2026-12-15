@@ -5,15 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
-
-	"github.com/mudler/xlog"
-	"gorm.io/gorm"
 
 	"github.com/mudler/LocalAI/core/services/studio/connsets"
 	"github.com/mudler/LocalAI/core/services/studio/egress"
 	"github.com/mudler/LocalAI/core/services/studio/sandbox"
 	"github.com/mudler/LocalAI/core/services/studio/session"
+	"github.com/mudler/xlog"
+	"gorm.io/gorm"
 )
 
 // chatRow is the stored form of a chat record and its turn state. NextEntry and
@@ -43,6 +43,7 @@ type chatRow struct {
 	SkillsOff    string `gorm:"type:text"` // JSON list of skill names
 	AddonsOff    string `gorm:"type:text"` // JSON list of add-on IDs
 	McpOff       string `gorm:"type:text"` // JSON list of MCP server names and connector:<id>
+	PluginsOff   string `gorm:"type:text"` // JSON list of plugin install IDs
 	BuiltinsOff  string `gorm:"type:text"` // JSON list of built-in tool groups
 	BuiltinsOn   string `gorm:"type:text"` // JSON list of opt-in built-in tool groups
 	Connections  string `gorm:"type:text"` // JSON object, add-on ID to a list of binding IDs (older rows: one ID)
@@ -52,15 +53,52 @@ type chatRow struct {
 	Assistant    bool
 	// ScopedAgent came after the table existed: the default reads the rows of
 	// chats made before as not scoped, so AutoMigrate is its migration.
-	ScopedAgent bool   `gorm:"not null;default:false"`
-	Settings    string `gorm:"type:text"` // JSON of session.ChatSettings
-	HostConsent string `gorm:"type:text"` // JSON of session.HostConsent while a card waits
-	Egress      string `gorm:"type:text"` // JSON of egress.ChatState
-	EgressRev   int64  // bumped by UpdateEgress and UpdateHostConsent; their row lock
+	ScopedAgent bool `gorm:"not null;default:false"`
+	// ProjectID and PulledProjects came after the table existed: the defaults
+	// fill the rows of chats made before, so AutoMigrate is their migration.
+	ProjectID      string `gorm:"index;size:128;not null;default:''"`
+	PulledProjects string `gorm:"type:text;not null;default:''"` // JSON list of project IDs
+	Settings       string `gorm:"type:text"`                     // JSON of session.ChatSettings
+	// Collections came after the table existed: the default fills older rows.
+	Collections string `gorm:"type:text;not null;default:''"` // JSON list of collection names
+	// AllowedTools came after the table existed: it is a nullable text
+	// column, so AutoMigrate adds it and older rows read as no list.
+	AllowedTools string `gorm:"type:text"` // JSON list of the tool names of a sub-agent
+	HostConsent  string `gorm:"type:text"` // JSON of session.HostConsent while a card waits
+	Egress       string `gorm:"type:text"` // JSON of egress.ChatState
+	// Jobs and JobsRev came after the table existed: the defaults fill the
+	// rows of chats made before, so AutoMigrate is their migration.
+	Jobs      string `gorm:"type:text;not null;default:''"` // JSON list of session.JobStub
+	JobsRev   int64  `gorm:"not null;default:0"`            // bumped by UpdateJobs; its row lock
+	EgressRev int64  // bumped by UpdateEgress and UpdateHostConsent; their row lock
 	// Goal and GoalRev came after the table existed: the defaults fill the
 	// rows of chats made before, so AutoMigrate is their migration.
 	Goal    string `gorm:"type:text;not null;default:''"` // JSON of session.Goal; empty: no goal
 	GoalRev int64  `gorm:"not null;default:0"`            // bumped by UpdateGoal; its row lock
+	// Dock and DockRev came after the table existed: the defaults fill the
+	// rows of chats made before, so AutoMigrate is their migration.
+	Dock    string `gorm:"type:text;not null;default:''"` // JSON of session.Dock; empty: no dock
+	DockRev int64  `gorm:"not null;default:0"`            // bumped by UpdateDock; its row lock
+	// The resume fields came after the table existed: the defaults read the
+	// rows of chats made before as having no resume, so AutoMigrate is their
+	// migration. ResumeNotBefore is the zero time while no resume is scheduled.
+	ResumeAttempts  int       `gorm:"not null;default:0"`
+	ResumeNotBefore time.Time `gorm:"index"`
+	InterruptedAt   time.Time
+	// PartialText is the assistant text being written (session.PartialStore),
+	// and PartialTurn its turn. Empty while no message is streaming.
+	PartialText string `gorm:"type:text"`
+	PartialTurn int
+	// OwnerInstance came after the table existed: a nullable column, so
+	// AutoMigrate adds it and older rows read as an unknown owner. It names
+	// the process that ran the last turn (SetTurnOwner).
+	OwnerInstance string `gorm:"size:128"`
+	// WaitAgent and WaitSince came after the table existed: nullable columns,
+	// so AutoMigrate adds them and older rows read as not waiting. They hold
+	// the place of the chat in the line of an agent whose runs are at their
+	// limit (JoinWaitLine).
+	WaitAgent string `gorm:"index;size:128"`
+	WaitSince time.Time
 }
 
 func (chatRow) TableName() string { return "studio_chats" }
@@ -83,7 +121,13 @@ type entryRow struct {
 	Loop string `gorm:"type:text"`
 	// Invoked is the JSON of the command of a user message; empty otherwise.
 	Invoked string `gorm:"type:text"`
-	At      time.Time
+	// Sender is the JSON of the sender of a user message that a messaging
+	// connection delivered; empty otherwise. The column came after the table
+	// existed, so AutoMigrate adds it and older rows read as empty.
+	Sender string `gorm:"type:text"`
+	// Addon is the JSON of the add-on of a message it posted; empty otherwise.
+	Addon string `gorm:"type:text"`
+	At    time.Time
 }
 
 func (entryRow) TableName() string { return "studio_entries" }
@@ -120,6 +164,20 @@ func toEntryRow(id string, seq int64, e session.Entry) (entryRow, error) {
 		}
 		r.Invoked = string(raw)
 	}
+	if e.Sender != nil {
+		raw, err := json.Marshal(e.Sender)
+		if err != nil {
+			return entryRow{}, err
+		}
+		r.Sender = string(raw)
+	}
+	if e.Addon != nil {
+		raw, err := json.Marshal(e.Addon)
+		if err != nil {
+			return entryRow{}, err
+		}
+		r.Addon = string(raw)
+	}
 	return r, nil
 }
 
@@ -132,18 +190,39 @@ type pendingRow struct {
 	// Unconfirmed: taken by a model request, not yet recorded (see Pending).
 	Unconfirmed bool
 	At          time.Time
+	// Sender is the JSON of the sender of a connector message; empty otherwise.
+	Sender string `gorm:"type:text"`
 }
 
 func (pendingRow) TableName() string { return "studio_pending" }
 
-type gormStore struct{ db *gorm.DB }
+type gormStore struct {
+	db   *gorm.DB
+	text textIndex
+
+	// The backfill of the chat search index runs in the background: Close
+	// stops it and waits, so nothing writes once the owner of the database
+	// (or of its folder) is gone.
+	stopBackfill context.CancelFunc
+	backfillDone chan struct{}
+}
+
+// Close stops the background indexing of earlier chats and waits for it. It
+// does not close the database, which the caller owns.
+func (s *gormStore) Close() error {
+	if s.stopBackfill != nil {
+		s.stopBackfill()
+		<-s.backfillDone
+	}
+	return nil
+}
 
 // NewGORM returns a Store on db (SQLite or PostgreSQL) and creates its tables.
 func NewGORM(db *gorm.DB) (Store, error) {
 	if db == nil {
 		return nil, errors.New("studio store: nil *gorm.DB")
 	}
-	if err := db.AutoMigrate(&chatRow{}, &entryRow{}, &pendingRow{}); err != nil {
+	if err := db.AutoMigrate(&chatOutput{}, &chatRow{}, &entryRow{}, &pendingRow{}, &textRow{}, &textStateRow{}); err != nil {
 		return nil, fmt.Errorf("studio store: migrate: %w", err)
 	}
 	s := &gormStore{db: db}
@@ -151,6 +230,17 @@ func NewGORM(db *gorm.DB) (Store, error) {
 		// Reads normalize the markers in memory, so the store works anyway.
 		xlog.Warn("studio store: could not rewrite the legacy skill markers", "error", err)
 	}
+	s.setupTextIndex()
+	// Indexing is true from here, so a search never reports the index as
+	// complete before the first look at the history.
+	s.text.indexing.Store(true)
+	var ctx context.Context
+	ctx, s.stopBackfill = context.WithCancel(context.Background())
+	s.backfillDone = make(chan struct{})
+	go func() {
+		defer close(s.backfillDone)
+		s.backfillTexts(ctx)
+	}()
 	return s, nil
 }
 
@@ -191,7 +281,17 @@ func (r chatRow) record() (session.ChatRecord, error) {
 		Created: r.Created, Updated: r.Updated, HarnessState: append([]byte(nil), r.HarnessState...),
 		Turns: r.Turns, Kind: r.Kind, ParentID: r.ParentID, Model: r.Model, Status: r.Status,
 		AgentID: r.AgentID, Origin: r.Origin, OriginID: r.OriginID, Assistant: r.Assistant,
-		ScopedAgent: r.ScopedAgent,
+		ScopedAgent: r.ScopedAgent, ProjectID: r.ProjectID,
+	}
+	if r.PulledProjects != "" {
+		if err := json.Unmarshal([]byte(r.PulledProjects), &rec.PulledProjects); err != nil {
+			return rec, err
+		}
+	}
+	if r.Collections != "" {
+		if err := json.Unmarshal([]byte(r.Collections), &rec.Collections); err != nil {
+			return rec, err
+		}
 	}
 	if r.SkillsOff != "" {
 		if err := json.Unmarshal([]byte(r.SkillsOff), &rec.SkillsOff); err != nil {
@@ -208,6 +308,11 @@ func (r chatRow) record() (session.ChatRecord, error) {
 			return rec, err
 		}
 	}
+	if r.PluginsOff != "" {
+		if err := json.Unmarshal([]byte(r.PluginsOff), &rec.PluginsOff); err != nil {
+			return rec, err
+		}
+	}
 	if r.BuiltinsOff != "" {
 		if err := json.Unmarshal([]byte(r.BuiltinsOff), &rec.BuiltinsOff); err != nil {
 			return rec, err
@@ -220,6 +325,11 @@ func (r chatRow) record() (session.ChatRecord, error) {
 	}
 	if r.Connections != "" {
 		if err := json.Unmarshal([]byte(r.Connections), &rec.Connections); err != nil {
+			return rec, err
+		}
+	}
+	if r.AllowedTools != "" {
+		if err := json.Unmarshal([]byte(r.AllowedTools), &rec.AllowedTools); err != nil {
 			return rec, err
 		}
 	}
@@ -239,6 +349,18 @@ func (r chatRow) record() (session.ChatRecord, error) {
 			return rec, err
 		}
 		rec.Goal = &g
+	}
+	if r.Dock != "" {
+		var d session.Dock
+		if err := json.Unmarshal([]byte(r.Dock), &d); err != nil {
+			return rec, err
+		}
+		rec.Dock = &d
+	}
+	if r.Jobs != "" {
+		if err := json.Unmarshal([]byte(r.Jobs), &rec.Jobs); err != nil {
+			return rec, err
+		}
 	}
 	if r.HostConsent != "" {
 		var c session.HostConsent
@@ -275,14 +397,28 @@ func (s *gormStore) CreateChat(ctx context.Context, rec session.ChatRecord) erro
 		Created: rec.Created, Updated: rec.Updated, Snapshot: snap, HarnessState: rec.HarnessState,
 		Turns: rec.Turns, Kind: rec.Kind, ParentID: rec.ParentID, Model: rec.Model, Status: rec.Status,
 		AgentID: rec.AgentID, Origin: rec.Origin, OriginID: rec.OriginID, Assistant: rec.Assistant,
-		ScopedAgent: rec.ScopedAgent,
+		ScopedAgent: rec.ScopedAgent, ProjectID: rec.ProjectID,
+	}
+	if len(rec.PulledProjects) > 0 {
+		raw, err := json.Marshal(rec.PulledProjects)
+		if err != nil {
+			return err
+		}
+		row.PulledProjects = string(raw)
+	}
+	if len(rec.Collections) > 0 {
+		raw, err := json.Marshal(rec.Collections)
+		if err != nil {
+			return err
+		}
+		row.Collections = string(raw)
 	}
 	// A chat can start with its switches (the composer of a new chat drafts
 	// them), so they are written with the row.
 	for _, l := range []struct {
 		to   *string
 		list []string
-	}{{&row.SkillsOff, rec.SkillsOff}, {&row.AddonsOff, rec.AddonsOff}, {&row.McpOff, rec.McpOff}, {&row.BuiltinsOff, rec.BuiltinsOff}, {&row.BuiltinsOn, rec.BuiltinsOn}} {
+	}{{&row.SkillsOff, rec.SkillsOff}, {&row.AddonsOff, rec.AddonsOff}, {&row.McpOff, rec.McpOff}, {&row.PluginsOff, rec.PluginsOff}, {&row.BuiltinsOff, rec.BuiltinsOff}, {&row.BuiltinsOn, rec.BuiltinsOn}} {
 		if len(l.list) == 0 {
 			continue
 		}
@@ -291,6 +427,13 @@ func (s *gormStore) CreateChat(ctx context.Context, rec session.ChatRecord) erro
 			return err
 		}
 		*l.to = string(raw)
+	}
+	if len(rec.AllowedTools) > 0 {
+		raw, err := json.Marshal(rec.AllowedTools)
+		if err != nil {
+			return err
+		}
+		row.AllowedTools = string(raw)
 	}
 	if len(rec.Connections) > 0 {
 		raw, err := json.Marshal(rec.Connections)
@@ -319,6 +462,13 @@ func (s *gormStore) CreateChat(ctx context.Context, rec session.ChatRecord) erro
 			return err
 		}
 		row.Goal = string(raw)
+	}
+	if rec.Dock != nil {
+		raw, err := json.Marshal(rec.Dock)
+		if err != nil {
+			return err
+		}
+		row.Dock = string(raw)
 	}
 	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
 		var n int64
@@ -460,6 +610,95 @@ func (s *gormStore) SetConnections(ctx context.Context, principal, id string, co
 	return nil
 }
 
+func (s *gormStore) SetProject(ctx context.Context, principal, id, projectID string) error {
+	res := s.db.WithContext(ctx).Model(&chatRow{}).Where("id = ? AND principal = ?", id, principal).Update("project_id", projectID)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		// An update to the value the row already has counts no row on some
+		// drivers; tell that apart from a missing chat.
+		var n int64
+		if err := s.db.WithContext(ctx).Model(&chatRow{}).Where("id = ? AND principal = ?", id, principal).Count(&n).Error; err != nil {
+			return err
+		}
+		if n == 0 {
+			return session.ErrNotFound
+		}
+	}
+	return nil
+}
+
+func (s *gormStore) SetCollections(ctx context.Context, principal, id string, names []string) error {
+	raw := ""
+	if len(names) > 0 {
+		b, err := json.Marshal(names)
+		if err != nil {
+			return err
+		}
+		raw = string(b)
+	}
+	res := s.db.WithContext(ctx).Model(&chatRow{}).Where("id = ? AND principal = ?", id, principal).Update("collections", raw)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		var n int64
+		if err := s.db.WithContext(ctx).Model(&chatRow{}).Where("id = ? AND principal = ?", id, principal).Count(&n).Error; err != nil {
+			return err
+		}
+		if n == 0 {
+			return session.ErrNotFound
+		}
+	}
+	return nil
+}
+
+func (s *gormStore) SetPulledProjects(ctx context.Context, principal, id string, ids []string) error {
+	raw := ""
+	if len(ids) > 0 {
+		b, err := json.Marshal(ids)
+		if err != nil {
+			return err
+		}
+		raw = string(b)
+	}
+	res := s.db.WithContext(ctx).Model(&chatRow{}).Where("id = ? AND principal = ?", id, principal).Update("pulled_projects", raw)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		var n int64
+		if err := s.db.WithContext(ctx).Model(&chatRow{}).Where("id = ? AND principal = ?", id, principal).Count(&n).Error; err != nil {
+			return err
+		}
+		if n == 0 {
+			return session.ErrNotFound
+		}
+	}
+	return nil
+}
+
+func (s *gormStore) ListChatsInProject(ctx context.Context, principal, projectID string, limit int) ([]session.ChatRecord, error) {
+	q := s.db.WithContext(ctx).Where("principal = ? AND project_id = ?", principal, projectID).Order("updated DESC, id DESC")
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	var rows []chatRow
+	if err := q.Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]session.ChatRecord, 0, len(rows))
+	for _, r := range rows {
+		rec, err := r.record()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
 func (s *gormStore) SetScopedAgent(ctx context.Context, principal, id string, scoped bool) error {
 	res := s.db.WithContext(ctx).Model(&chatRow{}).Where("id = ? AND principal = ?", id, principal).Update("scoped_agent", scoped)
 	if res.Error != nil {
@@ -500,6 +739,10 @@ func (s *gormStore) SetHostConsent(ctx context.Context, principal, id string, c 
 
 func (s *gormStore) SetMcpOff(ctx context.Context, principal, id string, off []string) error {
 	return s.setList(ctx, "mcp_off", principal, id, off)
+}
+
+func (s *gormStore) SetPluginsOff(ctx context.Context, principal, id string, off []string) error {
+	return s.setList(ctx, "plugins_off", principal, id, off)
 }
 
 func (s *gormStore) ListChildren(ctx context.Context, principal, parentID string) ([]session.ChatRecord, error) {
@@ -620,21 +863,20 @@ func (s *gormStore) UpdateEgress(ctx context.Context, principal, id string, chan
 	})
 }
 
-func (s *gormStore) UpdateGoal(ctx context.Context, principal, id string, change func(*session.Goal) (*session.Goal, error)) error {
+func (s *gormStore) UpdateJobs(ctx context.Context, principal, id string, change func([]session.JobStub) ([]session.JobStub, error)) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// As in UpdateEgress: the bump takes the row lock, so a second
-		// frontend's change waits and then reads what this one wrote.
-		if _, err := lock(tx, principal, id, "goal_rev"); err != nil {
+		// As in UpdateGoal: the bump takes the row lock, so a second node's
+		// change waits and then reads what this one wrote.
+		if _, err := lock(tx, principal, id, "jobs_rev"); err != nil {
 			return err
 		}
 		var raw string
-		if err := tx.Model(&chatRow{}).Where("id = ?", id).Select("goal").Row().Scan(&raw); err != nil {
+		if err := tx.Model(&chatRow{}).Where("id = ?", id).Select("jobs").Row().Scan(&raw); err != nil {
 			return err
 		}
-		var cur *session.Goal
+		var cur []session.JobStub
 		if raw != "" {
-			cur = &session.Goal{}
-			if err := json.Unmarshal([]byte(raw), cur); err != nil {
+			if err := json.Unmarshal([]byte(raw), &cur); err != nil {
 				return err
 			}
 		}
@@ -643,15 +885,108 @@ func (s *gormStore) UpdateGoal(ctx context.Context, principal, id string, change
 			return err
 		}
 		out := ""
-		if next != nil {
+		if len(next) > 0 {
 			b, err := json.Marshal(next)
 			if err != nil {
 				return err
 			}
 			out = string(b)
 		}
-		return tx.Model(&chatRow{}).Where("id = ?", id).UpdateColumn("goal", out).Error
+		return tx.Model(&chatRow{}).Where("id = ?", id).UpdateColumn("jobs", out).Error
 	})
+}
+
+func (s *gormStore) UpdateGoal(ctx context.Context, principal, id string, change func(*session.Goal) (*session.Goal, error)) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// As in UpdateEgress: the bump takes the row lock, so a second
+		// frontend's change waits and then reads what this one wrote.
+		if _, err := lock(tx, principal, id, "goal_rev"); err != nil {
+			return err
+		}
+		return updateJSONColumn(tx, id, "goal", change)
+	})
+}
+
+func (s *gormStore) UpdateDock(ctx context.Context, principal, id string, change func(*session.Dock) (*session.Dock, error)) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// As in UpdateGoal: the bump takes the row lock.
+		if _, err := lock(tx, principal, id, "dock_rev"); err != nil {
+			return err
+		}
+		return updateJSONColumn(tx, id, "dock", change)
+	})
+}
+
+// updateJSONColumn runs change on the value that column of chat id holds as
+// JSON, in tx, and writes back what it returns. An empty column reads as nil
+// and a nil result empties it. The caller holds the row lock.
+func updateJSONColumn[T any](tx *gorm.DB, id, column string, change func(*T) (*T, error)) error {
+	var raw string
+	if err := tx.Model(&chatRow{}).Where("id = ?", id).Select(column).Row().Scan(&raw); err != nil {
+		return err
+	}
+	var cur *T
+	if raw != "" {
+		cur = new(T)
+		if err := json.Unmarshal([]byte(raw), cur); err != nil {
+			return err
+		}
+	}
+	next, err := change(cur)
+	if err != nil {
+		return err
+	}
+	out := ""
+	if next != nil {
+		b, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		out = string(b)
+	}
+	return tx.Model(&chatRow{}).Where("id = ?", id).UpdateColumn(column, out).Error
+}
+
+func (s *gormStore) SavePartial(ctx context.Context, id string, turn int, text string) error {
+	text = session.CapPartial(text)
+	res := s.db.WithContext(ctx).Model(&chatRow{}).Where("id = ?", id).
+		Updates(map[string]any{"partial_text": text, "partial_turn": turn})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return session.ErrNotFound
+	}
+	return nil
+}
+
+func (s *gormStore) TakePartial(ctx context.Context, id string) (int, string, error) {
+	var turn int
+	var text string
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var row chatRow
+		if err := tx.Select("partial_text", "partial_turn").Where("id = ?", id).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return session.ErrNotFound
+			}
+			return err
+		}
+		if row.PartialText == "" {
+			return nil
+		}
+		// Conditional on the text read, so a second caller that read the same
+		// text finds it gone and gets none.
+		res := tx.Model(&chatRow{}).Where("id = ? AND partial_text = ?", id, row.PartialText).
+			Updates(map[string]any{"partial_text": "", "partial_turn": 0})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 1 {
+			turn, text = row.PartialTurn, row.PartialText
+		}
+		return nil
+	})
+	return turn, text, err
 }
 
 func (s *gormStore) TruncateEntries(ctx context.Context, principal, id string, keep int64) error {
@@ -659,7 +994,14 @@ func (s *gormStore) TruncateEntries(ctx context.Context, principal, id string, k
 		if _, err := lock(tx, principal, id, "next_entry"); err != nil {
 			return err
 		}
+		// The text of an answer that was cut belongs to the lines that are gone.
+		if err := tx.Model(&chatRow{}).Where("id = ?", id).Updates(map[string]any{"partial_text": "", "partial_turn": 0}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("chat_id = ? AND seq > ?", id, keep).Delete(&entryRow{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("chat_id = ? AND seq > ?", id, keep).Delete(&textRow{}).Error; err != nil {
 			return err
 		}
 		// lock bumped the counter; the next entry is keep+1.
@@ -676,7 +1018,13 @@ func (s *gormStore) DeleteChat(ctx context.Context, principal, id string) error 
 		if res.RowsAffected == 0 {
 			return session.ErrNotFound
 		}
+		if err := tx.Where("chat_id = ?", id).Delete(&chatOutput{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("chat_id = ?", id).Delete(&entryRow{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("chat_id = ?", id).Delete(&textRow{}).Error; err != nil {
 			return err
 		}
 		return tx.Where("chat_id = ?", id).Delete(&pendingRow{}).Error
@@ -722,6 +1070,9 @@ func (s *gormStore) AppendEntry(ctx context.Context, id string, e session.Entry)
 		if err := tx.Create(&row).Error; err != nil {
 			return err
 		}
+		if err := putTexts(tx, textRows(id, seq, []session.Entry{e})); err != nil {
+			return err
+		}
 		stored = seq
 		return nil
 	})
@@ -747,17 +1098,22 @@ func (s *gormStore) AppendEntries(ctx context.Context, id string, entries []sess
 			}
 		}
 		rows := make([]entryRow, len(entries))
+		stamped := make([]session.Entry, len(entries))
 		for i, e := range entries {
 			if e.At.IsZero() {
 				e.At = time.Now().UTC()
 			}
+			stamped[i] = e
 			row, err := toEntryRow(id, first+int64(i), e)
 			if err != nil {
 				return err
 			}
 			rows[i] = row
 		}
-		return tx.CreateInBatches(&rows, 100).Error
+		if err := tx.CreateInBatches(&rows, 100).Error; err != nil {
+			return err
+		}
+		return putTexts(tx, textRows(id, first, stamped))
 	})
 }
 
@@ -777,6 +1133,20 @@ func (s *gormStore) Entries(ctx context.Context, id string, after int64, limit i
 	if err := q.Find(&rows).Error; err != nil {
 		return nil, err
 	}
+	return toEntries(rows)
+}
+
+// LastEntries implements session.TailStore.
+func (s *gormStore) LastEntries(ctx context.Context, id string, n int) ([]session.Entry, error) {
+	var rows []entryRow
+	if err := s.db.WithContext(ctx).Where("chat_id = ?", id).Order("seq DESC").Limit(n).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	slices.Reverse(rows)
+	return toEntries(rows)
+}
+
+func toEntries(rows []entryRow) ([]session.Entry, error) {
 	out := make([]session.Entry, 0, len(rows))
 	for _, r := range rows {
 		e := session.Entry{
@@ -809,16 +1179,41 @@ func (s *gormStore) Entries(ctx context.Context, id string, after int64, limit i
 			}
 			e.Invoked = &inv
 		}
+		if r.Sender != "" {
+			var sd session.Sender
+			if err := json.Unmarshal([]byte(r.Sender), &sd); err != nil {
+				return nil, err
+			}
+			e.Sender = &sd
+		}
+		if r.Addon != "" {
+			var m session.AddonMessage
+			if err := json.Unmarshal([]byte(r.Addon), &m); err != nil {
+				return nil, err
+			}
+			e.Addon = &m
+		}
 		out = append(out, e)
 	}
 	return out, nil
 }
 
 func toPending(r pendingRow) Pending {
-	return Pending{ID: r.ID, Text: r.Text, Seq: r.Seq, Delivered: r.Delivered, Unconfirmed: r.Unconfirmed, At: r.At}
+	p := Pending{ID: r.ID, Text: r.Text, Seq: r.Seq, Delivered: r.Delivered, Unconfirmed: r.Unconfirmed, At: r.At}
+	if r.Sender != "" {
+		var sd session.Sender
+		if json.Unmarshal([]byte(r.Sender), &sd) == nil {
+			p.Sender = &sd
+		}
+	}
+	return p
 }
 
 func (s *gormStore) AddPending(ctx context.Context, principal, id, text string) (Pending, error) {
+	return s.AddPendingFrom(ctx, principal, id, text, nil)
+}
+
+func (s *gormStore) AddPendingFrom(ctx context.Context, principal, id, text string, sender *session.Sender) (Pending, error) {
 	var out Pending
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		seq, err := lock(tx, principal, id, "next_pending")
@@ -826,6 +1221,13 @@ func (s *gormStore) AddPending(ctx context.Context, principal, id, text string) 
 			return err
 		}
 		row := pendingRow{ChatID: id, ID: fmt.Sprintf("p%d", seq), Seq: seq, Text: text, At: time.Now().UTC()}
+		if sender != nil {
+			raw, err := json.Marshal(sender)
+			if err != nil {
+				return err
+			}
+			row.Sender = string(raw)
+		}
 		if err := tx.Create(&row).Error; err != nil {
 			return err
 		}
@@ -957,16 +1359,22 @@ func (s *gormStore) ConfirmPending(ctx context.Context, principal, id string, id
 // frontend that runs it and read by the one that reaps, so both use this one
 // clock: a skew between the machines must not end a live turn.
 func (s *gormStore) now(ctx context.Context) (time.Time, error) {
-	switch s.db.Dialector.Name() {
+	return dbNow(s.db.WithContext(ctx))
+}
+
+// dbNow is now on db. Inside a transaction db must be the transaction: a query
+// to the pool needs a second connection, which a pool of one never gives.
+func dbNow(db *gorm.DB) (time.Time, error) {
+	switch db.Dialector.Name() {
 	case "sqlite":
 		var v string
-		if err := s.db.WithContext(ctx).Raw("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')").Scan(&v).Error; err != nil {
+		if err := db.Raw("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')").Scan(&v).Error; err != nil {
 			return time.Time{}, err
 		}
 		return time.ParseInLocation("2006-01-02 15:04:05.000", v, time.UTC)
 	case "postgres":
 		var t time.Time
-		if err := s.db.WithContext(ctx).Raw("SELECT now()").Scan(&t).Error; err != nil {
+		if err := db.Raw("SELECT now()").Scan(&t).Error; err != nil {
 			return time.Time{}, err
 		}
 		return t.UTC(), nil
@@ -981,7 +1389,10 @@ func (s *gormStore) ClaimTurn(ctx context.Context, principal, id, runID string) 
 	}
 	db := s.db.WithContext(ctx)
 	res := db.Model(&chatRow{}).Where("id = ? AND principal = ? AND (run_id = ? OR run_id IS NULL)", id, principal, "").
-		Updates(map[string]any{"run_id": runID, "run_since": now, "run_beat": now})
+		Updates(map[string]any{"run_id": runID, "run_since": now, "run_beat": now,
+			// A new turn starts the count of resumes again.
+			"resume_attempts": 0, "resume_not_before": time.Time{}, "interrupted_at": time.Time{},
+			"wait_agent": "", "wait_since": time.Time{}})
 	if res.Error != nil {
 		return res.Error
 	}
@@ -994,10 +1405,252 @@ func (s *gormStore) ClaimTurn(ctx context.Context, principal, id, runID string) 
 	return ErrTurnRunning
 }
 
-func (s *gormStore) ReleaseTurn(ctx context.Context, principal, id, runID string, status TurnStatus) error {
+// runCounts counts the claimed turns of agent and of all saved agents, on tx.
+func runCounts(tx *gorm.DB, agent string) (RunCount, error) {
+	var c RunCount
+	var n int64
+	base := func() *gorm.DB {
+		return tx.Model(&chatRow{}).Where("run_id <> ? AND agent_id <> ? AND kind <> ?", "", "", session.KindSubAgent)
+	}
+	if err := base().Count(&n).Error; err != nil {
+		return c, err
+	}
+	c.Server = int(n)
+	if agent != "" {
+		if err := base().Where("agent_id = ?", agent).Count(&n).Error; err != nil {
+			return c, err
+		}
+		c.Agent = int(n)
+	}
+	return c, nil
+}
+
+func (s *gormStore) RunsOf(ctx context.Context, agent string) (RunCount, error) {
+	return runCounts(s.db.WithContext(ctx), agent)
+}
+
+// ClaimTurnFor counts and claims in one transaction. On PostgreSQL the
+// transaction first takes one advisory lock that every limited claim takes, so
+// frontends count one at a time; SQLite lets one writer at a time in.
+func (s *gormStore) ClaimTurnFor(ctx context.Context, principal, id, runID string, l RunLimits) error {
+	if l.Agent == "" || (l.AgentAtOnce <= 0 && l.ServerAtOnce <= 0) {
+		return s.ClaimTurn(ctx, principal, id, runID)
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector.Name() == "postgres" {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "studio-agent-run-claims").Error; err != nil {
+				return err
+			}
+		}
+		var row chatRow
+		if err := tx.Select("kind", "run_id").Where("id = ? AND principal = ?", id, principal).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return session.ErrNotFound
+			}
+			return err
+		}
+		if row.RunID != "" {
+			return ErrTurnRunning
+		}
+		if row.Kind != session.KindSubAgent {
+			c, err := runCounts(tx, l.Agent)
+			if err != nil {
+				return err
+			}
+			if (l.AgentAtOnce > 0 && c.Agent >= l.AgentAtOnce) || (l.ServerAtOnce > 0 && c.Server >= l.ServerAtOnce) {
+				return ErrAgentBusy
+			}
+		}
+		now, err := dbNow(tx)
+		if err != nil {
+			return err
+		}
+		res := tx.Model(&chatRow{}).Where("id = ? AND principal = ? AND (run_id = ? OR run_id IS NULL)", id, principal, "").
+			Updates(map[string]any{"run_id": runID, "run_since": now, "run_beat": now,
+				"resume_attempts": 0, "resume_not_before": time.Time{}, "interrupted_at": time.Time{},
+				"wait_agent": "", "wait_since": time.Time{}})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return ErrTurnRunning
+		}
+		return nil
+	})
+}
+
+func (s *gormStore) JoinWaitLine(ctx context.Context, principal, id, agent string, max int, timeout time.Duration) (Waiter, error) {
+	var out Waiter
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if tx.Dialector.Name() == "postgres" {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", "studio-agent-wait-line").Error; err != nil {
+				return err
+			}
+		}
+		var row chatRow
+		if err := tx.Select("id", "principal", "wait_agent", "wait_since").Where("id = ? AND principal = ?", id, principal).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return session.ErrNotFound
+			}
+			return err
+		}
+		now, err := dbNow(tx)
+		if err != nil {
+			return err
+		}
+		lapsed := time.Time{}
+		if timeout > 0 {
+			lapsed = now.Add(-timeout)
+		}
+		if row.WaitAgent == agent && row.WaitSince.After(lapsed) {
+			out = Waiter{Principal: principal, ChatID: id, Agent: agent, Since: row.WaitSince}
+			return nil
+		}
+		var n int64
+		if err := tx.Model(&chatRow{}).Where("wait_agent = ? AND id <> ? AND wait_since > ?", agent, id, lapsed).Count(&n).Error; err != nil {
+			return err
+		}
+		if max > 0 && int(n) >= max {
+			return ErrWaitLineFull
+		}
+		if err := tx.Model(&chatRow{}).Where("id = ? AND principal = ?", id, principal).
+			Updates(map[string]any{"wait_agent": agent, "wait_since": now}).Error; err != nil {
+			return err
+		}
+		out = Waiter{Principal: principal, ChatID: id, Agent: agent, Since: now}
+		return nil
+	})
+	return out, err
+}
+
+func (s *gormStore) LeaveWaitLine(ctx context.Context, principal, id string) error {
+	return s.db.WithContext(ctx).Model(&chatRow{}).Where("id = ? AND principal = ? AND wait_agent <> ?", id, principal, "").
+		Updates(map[string]any{"wait_agent": "", "wait_since": time.Time{}}).Error
+}
+
+func (s *gormStore) WaitLine(ctx context.Context, agent string) ([]Waiter, error) {
+	var rows []chatRow
+	q := s.db.WithContext(ctx).Select("id", "principal", "wait_agent", "wait_since").Where("wait_agent <> ?", "")
+	if agent != "" {
+		q = q.Where("wait_agent = ?", agent)
+	}
+	if err := q.Order("wait_since ASC, id ASC").Limit(1000).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make([]Waiter, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, Waiter{Principal: r.Principal, ChatID: r.ID, Agent: r.WaitAgent, Since: r.WaitSince})
+	}
+	return out, nil
+}
+
+func (s *gormStore) ClaimResume(ctx context.Context, principal, id, runID string) error {
+	now, err := s.now(ctx)
+	if err != nil {
+		return err
+	}
+	db := s.db.WithContext(ctx)
+	// The conditions and the count are one statement, so two sweepers cannot
+	// both win and a lost race does not spend an attempt.
+	res := db.Model(&chatRow{}).
+		Where("id = ? AND principal = ? AND (run_id = ? OR run_id IS NULL) AND last_turn = ? AND resume_attempts < ? AND resume_not_before > ? AND resume_not_before <= ? AND interrupted_at >= ?",
+			id, principal, "", string(TurnInterrupted), MaxResumeAttempts, time.Time{}, now, now.Add(-ResumeWindow)).
+		Updates(map[string]any{"run_id": runID, "run_since": now, "run_beat": now,
+			"resume_attempts": gorm.Expr("resume_attempts + 1"), "resume_not_before": time.Time{}})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 1 {
+		return nil
+	}
+	if err := s.owns(db, principal, id); err != nil {
+		return err
+	}
+	var row chatRow
+	if err := db.Select("run_id").Where("id = ?", id).Take(&row).Error; err == nil && row.RunID != "" {
+		return ErrTurnRunning
+	}
+	return ErrNotResumable
+}
+
+func (s *gormStore) ListResumable(ctx context.Context) ([]ResumableTurn, error) {
+	now, err := s.now(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var rows []chatRow
+	err = s.db.WithContext(ctx).
+		Select("id", "principal", "resume_attempts", "interrupted_at", "resume_not_before").
+		Where("(run_id = ? OR run_id IS NULL) AND last_turn = ? AND resume_attempts < ? AND resume_not_before > ? AND resume_not_before <= ? AND interrupted_at >= ?",
+			"", string(TurnInterrupted), MaxResumeAttempts, time.Time{}, now, now.Add(-ResumeWindow)).
+		Order("resume_not_before").Limit(200).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ResumableTurn, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, ResumableTurn{Principal: r.Principal, ChatID: r.ID, Attempts: r.ResumeAttempts, InterruptedAt: zeroTime(r.InterruptedAt)})
+	}
+	return out, nil
+}
+
+func (s *gormStore) CancelResume(ctx context.Context, principal, id string) error {
+	db := s.db.WithContext(ctx)
+	res := db.Model(&chatRow{}).Where("id = ? AND principal = ?", id, principal).
+		Update("resume_not_before", time.Time{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 1 {
+		return nil
+	}
+	return s.owns(db, principal, id)
+}
+
+func (s *gormStore) MarkInterrupted(ctx context.Context, principal, id, runID string, delay time.Duration) error {
+	now, err := s.now(ctx)
+	if err != nil {
+		return err
+	}
 	db := s.db.WithContext(ctx)
 	res := db.Model(&chatRow{}).Where("id = ? AND principal = ? AND run_id = ?", id, principal, runID).
-		Updates(map[string]any{"run_id": "", "run_since": time.Time{}, "run_beat": time.Time{}, "last_turn": string(status)})
+		Updates(interruptedFields(now, delay))
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 1 {
+		return nil
+	}
+	if err := s.owns(db, principal, id); err != nil {
+		return err
+	}
+	return ErrNotClaimed
+}
+
+// interruptedFields is the update that ends a claim as interrupted at now and
+// schedules the resume after delay (none when delay is negative).
+func interruptedFields(now time.Time, delay time.Duration) map[string]any {
+	notBefore := time.Time{}
+	if delay >= 0 {
+		notBefore = now.Add(delay)
+	}
+	return map[string]any{"run_id": "", "run_since": time.Time{}, "run_beat": time.Time{},
+		"last_turn": string(TurnInterrupted), "interrupted_at": now, "resume_not_before": notBefore}
+}
+
+func (s *gormStore) ReleaseTurn(ctx context.Context, principal, id, runID string, status TurnStatus) error {
+	if status == TurnInterrupted {
+		attempts := 0
+		var row chatRow
+		if err := s.db.WithContext(ctx).Select("resume_attempts").Where("id = ? AND principal = ?", id, principal).Take(&row).Error; err == nil {
+			attempts = row.ResumeAttempts
+		}
+		return s.MarkInterrupted(ctx, principal, id, runID, ResumeBackoff(attempts))
+	}
+	db := s.db.WithContext(ctx)
+	res := db.Model(&chatRow{}).Where("id = ? AND principal = ? AND run_id = ?", id, principal, runID).
+		Updates(map[string]any{"run_id": "", "run_since": time.Time{}, "run_beat": time.Time{}, "last_turn": string(status),
+			"resume_not_before": time.Time{}, "interrupted_at": time.Time{}})
 	if res.Error != nil {
 		return res.Error
 	}
@@ -1019,7 +1672,43 @@ func (s *gormStore) Turn(ctx context.Context, principal, id string) (TurnInfo, e
 	if err != nil {
 		return TurnInfo{}, err
 	}
-	return TurnInfo{Running: row.RunID != "", RunID: row.RunID, Since: row.RunSince, Beat: row.RunBeat, Last: TurnStatus(row.LastTurn)}, nil
+	info := TurnInfo{Running: row.RunID != "", RunID: row.RunID, Since: zeroTime(row.RunSince), Beat: zeroTime(row.RunBeat), Last: TurnStatus(row.LastTurn),
+		ResumeAttempts: row.ResumeAttempts, InterruptedAt: zeroTime(row.InterruptedAt), ResumeNotBefore: zeroTime(row.ResumeNotBefore),
+		Owner: row.OwnerInstance}
+	if !info.Running && info.Last == TurnInterrupted {
+		now, err := s.now(ctx)
+		if err != nil {
+			return TurnInfo{}, err
+		}
+		info.WillResume, _ = resumeOpen(info.ResumeAttempts, info.InterruptedAt, info.ResumeNotBefore, now)
+	}
+	return info, nil
+}
+
+// zeroTime gives the zero time.Time for a zero instant. PostgreSQL reads the
+// zero time back in UTC, which IsZero accepts but is not the zero value the
+// JSON store gives, so the two stores would answer differently.
+func zeroTime(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Time{}
+	}
+	return t
+}
+
+func (s *gormStore) SetTurnOwner(ctx context.Context, principal, id, runID, instance string) error {
+	db := s.db.WithContext(ctx)
+	res := db.Model(&chatRow{}).Where("id = ? AND principal = ? AND run_id = ?", id, principal, runID).
+		Update("owner_instance", instance)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 1 {
+		return nil
+	}
+	if err := s.owns(db, principal, id); err != nil {
+		return err
+	}
+	return ErrNotClaimed
 }
 
 func (s *gormStore) TouchTurn(ctx context.Context, principal, id, runID string) error {
@@ -1065,7 +1754,7 @@ func (s *gormStore) ReapTurns(ctx context.Context, idle time.Duration) ([]Reaped
 		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			res := tx.Model(&chatRow{}).
 				Where("id = ? AND run_id = ? AND run_beat < ?", r.ID, r.RunID, olderThan).
-				Updates(map[string]any{"run_id": "", "run_since": time.Time{}, "run_beat": time.Time{}, "last_turn": string(TurnInterrupted)})
+				Updates(interruptedFields(now, ResumeBackoff(r.ResumeAttempts)))
 			if res.Error != nil {
 				return res.Error
 			}
@@ -1085,4 +1774,44 @@ func (s *gormStore) ReapTurns(ctx context.Context, idle time.Duration) ([]Reaped
 		}
 	}
 	return out, nil
+}
+
+func (s *gormStore) HeldOutputResult(ctx context.Context, principal, id string) (string, error) {
+	var r entryRow
+	db := s.db.WithContext(ctx)
+	err := db.Where("chat_id IN (?)", db.Model(&chatRow{}).Select("id").Where("principal = ? AND id = ?", principal, id)).Where("role IN ? OR (role = ? AND (note = ? OR substr(note,1,?) = ?))", []string{session.RoleUser, session.RoleCleared}, session.RoleTool, session.NoteHeldOutput, len(session.NoteHeldOutput)+1, session.NoteHeldOutput+":").Order("seq DESC").Limit(1).Find(&r).Error
+	if err != nil || r.Role != session.RoleTool {
+		return "", err
+	}
+	return r.Text, nil
+}
+
+func (s *gormStore) AppendOutputOnce(ctx context.Context, user, id, op, text string) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		q := tx.Model(&chatRow{}).Where("id = ? AND principal = ?", id, user).UpdateColumn("next_entry", gorm.Expr("next_entry"))
+		if q.Error != nil {
+			return q.Error
+		}
+		if q.RowsAffected != 1 {
+			return session.ErrNotFound
+		}
+		note := session.NoteHeldOutput + ":" + op
+		var n int64
+		if err := tx.Model(&entryRow{}).Where("chat_id = ? AND role = ? AND note = ?", id, session.RoleTool, note).Count(&n).Error; err != nil || n != 0 {
+			return err
+		}
+		seq, err := lock(tx, user, id, "next_entry")
+		if err != nil {
+			return err
+		}
+		e := session.Entry{Role: session.RoleTool, Text: text, Note: note, At: time.Now().UTC()}
+		row, err := toEntryRow(id, seq, e)
+		if err != nil {
+			return err
+		}
+		if err = tx.Create(&row).Error; err != nil {
+			return err
+		}
+		return putTexts(tx, textRows(id, seq, []session.Entry{e}))
+	})
 }

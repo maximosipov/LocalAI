@@ -1,5 +1,6 @@
 /* eslint-disable no-unused-vars -- components used only inside JSX look unused to this config, which has no eslint-plugin-react */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
 import Icon from '../Icon'
@@ -7,7 +8,7 @@ import Skeleton from '../Skeleton'
 import { ProblemDetails } from './WellKnownCard'
 import { useWellKnown } from '../../hooks/useWellKnown'
 import { filesApi } from '../../utils/api'
-import { widgetList, widgetData, cleanWidgets, move, sparkPath, formatMetric, wellKnownProblem, itemLinkTarget, WIDGET_TYPES } from '../../utils/wellKnown'
+import { widgetList, widgetData, cleanWidgets, withoutWidget, move, sparkPath, formatMetric, wellKnownProblem, itemLinkTarget, WIDGET_TYPES } from '../../utils/wellKnown'
 import PageLinkAsk from '../PageLinkAsk'
 import { usePageLinks } from '../../hooks/usePageLinks'
 import { cadenceOf, footerState, linkedTrigger, scheduledCount } from '../../utils/widgetTrigger'
@@ -16,9 +17,20 @@ import WidgetFooter from './WidgetFooter'
 import PageTile from './PageTile'
 import { usePages } from '../../hooks/usePages'
 import { useSharedPages } from '../../hooks/useSharedPages'
-import { MAX_PAGE_TILES, eligiblePages, refKey, tileRef, tileSize } from '../../utils/pageTiles'
+import { MAX_PAGE_TILES, eligiblePages, refKey, tileRef } from '../../utils/pageTiles'
+import { areaChoices, areaKey, areaTarget, areaValue } from '../../utils/pageArea'
+import { CHATS_ROWS, LIST_ROWS, WIDGET_SIZES, contentUnits, unitsKey, widgetSize, widgetUnits } from '../../utils/homeGrid'
+import { useGridColumns } from '../../hooks/useGridColumns'
+import PackedGrid from './PackedGrid'
+import Segmented from '../ui/Segmented'
+import Button from '../ui/Button'
+import AddonWidget from './AddonWidget'
+import { RegistryContext, EMPTY_LIST } from '../../addons/registryContext'
+import { widgetChoices, widgetDecl } from '../../addons/homeWidgets'
+import { addonDisplayName, localizedText } from '../addons/addonState'
 import '../../pages/pages.css'
 import './wellKnown.css'
+import './pageArea.css'
 
 function shortTime(ts, locale) {
   if (!ts) return ''
@@ -35,8 +47,9 @@ function shortTime(ts, locale) {
 // DataWidget draws a list or a metric from its data file. A file that is
 // missing, broken or unreadable shows a line that says so; the page never breaks.
 // A widget that a trigger feeds says when it runs, and its footer pauses,
-// resumes or retries the trigger.
-function DataWidget({ w, triggers }) {
+// resumes or retries the trigger. onUnits(key, units) gets the height of what
+// it shows in row units, for the grid.
+function DataWidget({ w, triggers, onUnits }) {
   const { t } = useTranslation('workspace')
   const { t: tp } = useTranslation('pages')
   // An external item link asks first, like a link of a page: the data file is
@@ -48,6 +61,9 @@ function DataWidget({ w, triggers }) {
   const { trigger, proposal } = linkedTrigger(w, triggers.triggers, triggers.proposals)
   const state = d.state === 'loading' || !w.source ? '' : footerState({ data: d, trigger, proposal })
   const footId = `wk-foot-${w.id}`
+  // What the body shows, for its height: a line (no source, loading, empty or
+  // broken), a metric, or the rows of a list.
+  let shows = { kind: 'list', rows: 0 }
 
   let body
   if (!w.source) body = <p className="wk-widget__empty">{t('wellKnown.home.noSource')}</p>
@@ -56,6 +72,7 @@ function DataWidget({ w, triggers }) {
     body = <p className="wk-widget__empty">{d.state === 'empty' ? t('wellKnown.home.footer.noData') : t('wellKnown.home.broken')}</p>
   } else if (w.type === 'metric') {
     const path = sparkPath(d.series, 240, 56)
+    shows = { kind: 'metric', spark: !!path }
     body = (
       <div className="wk-metric">
         <span className="wk-metric__v">{formatMetric(d.value)}</span>
@@ -71,9 +88,10 @@ function DataWidget({ w, triggers }) {
   } else if (d.items.length === 0) {
     body = <p className="wk-widget__empty">{t('wellKnown.home.nothing')}</p>
   } else {
+    shows = { kind: 'list', rows: d.items.length }
     body = (
       <ul className="wk-wlist">
-        {d.items.slice(0, 8).map((it, i) => (
+        {d.items.slice(0, LIST_ROWS).map((it, i) => (
           <li key={i} className={it.done ? 'is-done' : undefined}>
             <span className={`wk-box${it.done ? ' wk-box--done' : ''}`} aria-hidden="true">{it.done && <Icon name="check" />}</span>
             {itemLinkTarget(it.link) ? (
@@ -96,6 +114,10 @@ function DataWidget({ w, triggers }) {
       </ul>
     )
   }
+
+  const units = contentUnits(shows.kind, { ...shows, footer: !!state })
+  // Before the paint, so the grid never draws the tile at another height first.
+  useLayoutEffect(() => { onUnits?.(unitsKey(w), units) }, [w.id, w.type, w.source, units, onUnits]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const cadence = cadenceOf(trigger)
   let aside = ''
@@ -134,7 +156,7 @@ function ChatsWidget({ w, conversations, onResume }) {
         ? <p className="wk-widget__empty">{t('wellKnown.home.noChats')}</p>
         : (
           <ul className="wk-wlist">
-            {conversations.slice(0, 5).map(c => (
+            {conversations.slice(0, CHATS_ROWS).map(c => (
               <li key={c.id}>
                 <button type="button" onClick={() => onResume(c)}>
                   <Icon name="chat" />
@@ -150,12 +172,11 @@ function ChatsWidget({ w, conversations, onResume }) {
 }
 
 // PagePick chooses the page of a page widget among the pages with a widget
-// block, and shows the size of its tile. A page the widget names that is no
-// longer eligible stays in the list, marked, so a save does not drop it.
+// block. A page the widget names that is no longer eligible stays in the list,
+// marked, so a save does not drop it.
 function PagePick({ r, eligible, byKey, onPick, t }) {
   const key = refKey(tileRef(r))
   const current = byKey.get(key)
-  const size = current ? tileSize(current.page) : ''
   return (
     <span className="wk-wrow__page">
       <span className="dk-select-wrap">
@@ -168,12 +189,6 @@ function PagePick({ r, eligible, byKey, onPick, t }) {
           ))}
         </select>
       </span>
-      {size && (
-        <span className="wk-sizechip" data-size={size} title={t(`wellKnown.home.page.sizes.${size}`)} data-testid="home-layout-page-size">
-          <span className="wk-sizechip__box" aria-hidden="true" />
-          {t(`wellKnown.home.page.sizes.${size}`)}
-        </span>
-      )}
     </span>
   )
 }
@@ -181,14 +196,25 @@ function PagePick({ r, eligible, byKey, onPick, t }) {
 // LayoutEditor edits home.json: add, remove and reorder widgets, and pick the
 // data file of each. The data files offered are the .json files of the home
 // and of its data folder; any other path can be typed.
-function LayoutEditor({ wk, onDone }) {
+function LayoutEditor({ wk, onDone, cols, eligible, byKey, areaPages, areaOn, unitsOf, addons }) {
   const { t } = useTranslation('workspace')
   const [rows, setRows] = useState(() => widgetList(wk.doc))
-  // The pages that can be a tile: the ones whose page.json has a widget block.
-  const own = usePages()
-  const shared = useSharedPages()
-  const eligible = useMemo(() => eligiblePages(own.pages, shared.pages), [own.pages, shared.pages])
-  const byKey = useMemo(() => new Map(eligible.map(e => [e.key, e])), [eligible])
+  const sizeOf = (r) => widgetSize(r, byKey.get(refKey(tileRef(r)))?.page, addons.declOf(r))
+  const nameOf = (r) => (r.type === 'addon'
+    ? r.title || addons.declOf(r)?.title || addons.titleOf(r)
+    : r.title || byKey.get(refKey(tileRef(r)))?.page?.title || t('wellKnown.home.title'))
+  const addAddonWidget = (c) => {
+    setRows([...rows, { id: '', type: 'addon', addon: c.addonId, widget: c.id, title: '', source: '' }])
+    setProblem(null)
+  }
+  // The page area: the pageArea of the file as it is, kept as it was unless
+  // the person picks another page.
+  const areaWas = wk.doc?.data?.pageArea
+  const [area, setArea] = useState(areaWas ?? null)
+  const areaRef = areaTarget(area).ref
+  const areaSel = areaKey(areaRef)
+  const areaByKey = useMemo(() => new Map(areaPages.map(e => [e.key, e])), [areaPages])
+  const pickArea = (key) => { setArea(key ? areaValue(areaByKey.get(key)?.ref) : null); setProblem(null) }
   const pageRows = rows.filter(r => r.type === 'page').length
   // The version the rows came from: a save starts from it, so a change by
   // someone else while editing is a conflict and not lost. After the conflict
@@ -238,7 +264,8 @@ function LayoutEditor({ wk, onDone }) {
   const save = async () => {
     setBusy(true)
     try {
-      await wk.save({ widgets: cleanWidgets(rows) }, { version: baseVersion.current })
+      const changed = JSON.stringify(area ?? null) !== JSON.stringify(areaWas ?? null)
+      await wk.save({ widgets: cleanWidgets(rows), ...(changed ? { pageArea: area ?? null } : {}) }, { version: baseVersion.current })
       onDone()
     } catch (e) {
       setProblem(e.conflict ? { message: t('wellKnown.conflict'), errors: [] } : wellKnownProblem(e, t))
@@ -253,29 +280,78 @@ function LayoutEditor({ wk, onDone }) {
     <div className="wk-layout" data-testid="home-layout-editor">
       <h3>{t('wellKnown.home.editLayout')}</h3>
       <datalist id="wk-data-files">{files.map(f => <option key={f} value={f} />)}</datalist>
+      <div className="wk-area__pick" data-testid="home-layout-area">
+        <span className="wk-area__pick-label" id="wk-area-label">{t('wellKnown.home.area.label')}</span>
+        <span className="dk-select-wrap">
+          <select className="dk-select" aria-labelledby="wk-area-label" value={areaSel} onChange={e => pickArea(e.target.value)} data-testid="home-layout-area-pick">
+            <option value="">{t('wellKnown.home.area.none')}</option>
+            {areaSel && !areaByKey.has(areaSel) && <option value={areaSel}>{t('wellKnown.home.page.unavailable', { name: areaRef?.name || '' })}</option>}
+            {areaPages.map(e => (
+              <option key={e.key} value={e.key}>
+                {e.page.title || e.page.name}{e.ref.folder ? ` (${t('wellKnown.home.page.sharedLabel')})` : ''}
+              </option>
+            ))}
+          </select>
+        </span>
+        <span className="wk-note wk-area__pick-hint" data-testid="home-layout-area-hint">{areaOn === false ? t('wellKnown.home.area.pickOff') : t('wellKnown.home.area.pickHint')}</span>
+      </div>
       {rows.length === 0 && <p className="wk-widget__empty">{t('wellKnown.home.noWidgets')}</p>}
+      {rows.length > 0 && (
+        <div className="wk-preview" data-testid="home-layout-preview">
+          <p className="wk-note">{t('wellKnown.home.preview')}</p>
+          <PackedGrid sizes={rows.map(sizeOf)} units={rows.map(unitsOf)} cols={cols} className="wk-widgets--preview" testId="home-layout-grid">
+            {rows.map((r, i) => (
+              <div key={i} className="wk-pv" data-testid="home-layout-block" data-size={sizeOf(r)}>
+                <span className="wk-pv__name">{nameOf(r)}</span>
+                <span className="wk-pv__size">{sizeOf(r).toUpperCase()}</span>
+              </div>
+            ))}
+          </PackedGrid>
+        </div>
+      )}
       {rows.map((r, i) => (
         <div key={i} className="wk-wrow" data-testid="home-layout-row">
-          <span className="dk-select-wrap">
-            <select className="dk-select" aria-label={t('wellKnown.home.type')} value={r.type} onChange={e => setType(i, e.target.value)} data-testid="home-layout-type">
-              {WIDGET_TYPES.map(ty => (
-                <option key={ty} value={ty} disabled={ty === 'page' && r.type !== 'page' && (pageRows >= MAX_PAGE_TILES || eligible.length === 0)}>{t(`wellKnown.home.types.${ty}`)}</option>
-              ))}
-            </select>
-          </span>
-          <input
-            className="dk-input" aria-label={t('wellKnown.home.title')} maxLength={60} value={r.title} onChange={e => set(i, 'title', e.target.value)}
-            placeholder={r.type === 'page' ? (byKey.get(refKey(tileRef(r)))?.page?.widget?.title || byKey.get(refKey(tileRef(r)))?.page?.title || t('wellKnown.home.title')) : t('wellKnown.home.title')}
-          />
-          {r.type === 'page' ? (
-            <PagePick r={r} eligible={eligible} byKey={byKey} onPick={key => setPage(i, key)} t={t} />
+          {r.type === 'addon' ? (
+            <>
+              <span className="wk-wrow__kind" data-testid="home-layout-addon-kind"><Icon name="puzzle" /> {t('wellKnown.home.types.addon')}</span>
+              <input
+                className="dk-input" aria-label={t('wellKnown.home.title')} maxLength={60} value={r.title} onChange={e => set(i, 'title', e.target.value)}
+                placeholder={addons.declOf(r)?.title || t('wellKnown.home.title')}
+              />
+              <span className="wk-wrow__from">{addons.titleOf(r)}</span>
+            </>
           ) : (
+            <>
+            <span className="dk-select-wrap">
+              <select className="dk-select" aria-label={t('wellKnown.home.type')} value={r.type} onChange={e => setType(i, e.target.value)} data-testid="home-layout-type">
+                {WIDGET_TYPES.filter(ty => ty !== 'addon').map(ty => (
+                  <option key={ty} value={ty} disabled={ty === 'page' && r.type !== 'page' && (pageRows >= MAX_PAGE_TILES || eligible.length === 0)}>{t(`wellKnown.home.types.${ty}`)}</option>
+                ))}
+              </select>
+            </span>
             <input
-              className="dk-input dk-mono" list="wk-data-files" aria-label={t('wellKnown.home.source')} placeholder={r.type === 'chats' ? t('wellKnown.home.noSourceNeeded') : 'data/tasks.json'}
-              value={r.type === 'chats' ? '' : r.source} disabled={r.type === 'chats'} onChange={e => set(i, 'source', e.target.value)}
+              className="dk-input" aria-label={t('wellKnown.home.title')} maxLength={60} value={r.title} onChange={e => set(i, 'title', e.target.value)}
+              placeholder={r.type === 'page' ? (byKey.get(refKey(tileRef(r)))?.page?.widget?.title || byKey.get(refKey(tileRef(r)))?.page?.title || t('wellKnown.home.title')) : t('wellKnown.home.title')}
             />
+            {r.type === 'page' ? (
+              <PagePick r={r} eligible={eligible} byKey={byKey} onPick={key => setPage(i, key)} t={t} />
+            ) : (
+              <input
+                className="dk-input dk-mono" list="wk-data-files" aria-label={t('wellKnown.home.source')} placeholder={r.type === 'chats' ? t('wellKnown.home.noSourceNeeded') : 'data/tasks.json'}
+                value={r.type === 'chats' ? '' : r.source} disabled={r.type === 'chats'} onChange={e => set(i, 'source', e.target.value)}
+              />
+            )}
+            </>
           )}
           <span className="wk-wrow__tools">
+            {(r.type !== 'addon' || addons.declOf(r)) && (
+              <span className="wk-wrow__size">
+                <Segmented
+                  label={t('wellKnown.home.size')} value={sizeOf(r)} onChange={v => set(i, 'size', v)}
+                  options={(addons.declOf(r)?.sizes || WIDGET_SIZES).map(z => ({ id: z, label: z.toUpperCase() }))} testId="home-layout-size" itemTestId="home-layout-size-"
+                />
+              </span>
+            )}
             <button type="button" className="dk-btn dk-btn--ghost dk-btn--sm dk-btn--icon" aria-label={t('wellKnown.moveUp')} disabled={i === 0} onClick={() => setRows(move(rows, i, i - 1))}><Icon name="arrow-up" /></button>
             <button type="button" className="dk-btn dk-btn--ghost dk-btn--sm dk-btn--icon" aria-label={t('wellKnown.moveDown')} disabled={i === rows.length - 1} onClick={() => setRows(move(rows, i, i + 1))}><Icon name="arrow-down" /></button>
             <button type="button" className="dk-btn dk-btn--ghost dk-btn--sm dk-btn--icon" aria-label={t('wellKnown.remove')} onClick={() => setRows(rows.filter((_, j) => j !== i))}><Icon name="trash" /></button>
@@ -284,6 +360,26 @@ function LayoutEditor({ wk, onDone }) {
       ))}
       {pageRows >= MAX_PAGE_TILES && <p className="wk-note" data-testid="home-layout-page-limit"><Icon name="info" /> {t('wellKnown.home.page.limit', { max: MAX_PAGE_TILES })}</p>}
       {eligible.length === 0 && <p className="wk-note" data-testid="home-layout-no-pages"><Icon name="info" /> {t('wellKnown.home.page.noneEligible')}</p>}
+      {addons.choices.length > 0 && (
+        <div className="wk-from" data-testid="home-layout-addons">
+          <h4>{t('wellKnown.home.addon.from')}</h4>
+          <ul>
+            {/* Not data-addon: that attribute marks the root the add-on's own
+                style sheet is scoped to, and these rows are the host's. */}
+            {addons.choices.map(c => (
+              <li key={c.key} data-testid="home-layout-addon-widget" data-from={c.addonId} data-widget={c.id}>
+                <span className="wk-from__text">
+                  <span className="wk-from__name">{c.title} <span className="wk-from__addon">{c.addonTitle}</span></span>
+                  <span className="wk-from__about">{c.description}</span>
+                </span>
+                <Button size="sm" variant="secondary" icon="plus" onClick={() => addAddonWidget(c)} disabled={rows.length >= 12} aria-label={t('wellKnown.home.addon.addNamed', { name: c.title })}>
+                  {t('wellKnown.home.addon.add')}
+                </Button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {problem && <div className="wk-note wk-note--error" role="alert"><Icon name="alert-circle" /><div><p>{problem.message}</p><ProblemDetails errors={problem.errors} /></div></div>}
       <div className="wk-actions">
         <button type="button" className="dk-btn dk-btn--secondary dk-btn--sm" onClick={add} disabled={rows.length >= 12} data-testid="home-layout-add"><Icon name="plus" /> {t('wellKnown.home.add')}</button>
@@ -306,53 +402,102 @@ function LayoutEditor({ wk, onDone }) {
 //   onAsk          opens a chat with a prompt about the layout
 //   editRequest    a number that, when it grows, opens Edit layout (the
 //                  "Customise Home" link of the library line)
-export default function HomeWidgets({ wk, conversations, onResume, onAsk, editRequest = 0 }) {
+//   barSlot        an element above Home's grid that takes the layout bar and
+//                  its editor, so they head the built-in widgets too
+export default function HomeWidgets({ wk, conversations, onResume, onAsk, editRequest = 0, barSlot = null }) {
   const { t } = useTranslation('workspace')
   const [editing, setEditing] = useState(false)
   const own = usePages()
+  const shared = useSharedPages()
+  // The pages that can be a tile: the ones whose page.json has a widget block.
+  const eligible = useMemo(() => eligiblePages(own.pages, shared.pages), [own.pages, shared.pages])
+  const byKey = useMemo(() => new Map(eligible.map(e => [e.key, e])), [eligible])
+  const areaPages = useMemo(() => areaChoices(own.pages, shared.pages), [own.pages, shared.pages])
   const listedPage = (w) => {
     const ref = tileRef(w)
     return ref && !ref.folder ? own.pages.find(p => p.name === ref.name) : undefined
   }
 
   const box = useRef(null)
+  const [boxEl, setBoxEl] = useState(null)
+  const holdBox = useCallback((n) => { box.current = n; setBoxEl(n) }, [])
+  const cols = useGridColumns(boxEl)
+  // The editor sits in the bar above the grid when Home gives one.
+  const reveal = () => (barSlot || box.current)?.scrollIntoView?.({ block: 'nearest' })
   const fix = () => {
     setEditing(true)
-    box.current?.scrollIntoView?.({ block: 'nearest' })
+    reveal()
   }
   useEffect(() => {
     if (editRequest <= 0) return
     setEditing(true)
-    box.current?.scrollIntoView?.({ block: 'nearest' })
+    reveal()
   }, [editRequest])
   const widgets = useMemo(() => widgetList(wk.doc), [wk.doc])
-  const triggers = useHomeTriggers(widgets.some(w => w.type !== 'chats' && w.type !== 'page' && w.source))
+  // The apps list of the signed-in person: it alone says which add-on widgets
+  // exist for them. Read while a widget or the editor needs it.
+  const registry = useContext(RegistryContext)
+  const apps = registry?.apps || EMPTY_LIST
+  const language = registry?.language || 'en'
+  const wantsApps = editing || widgets.some(w => w.type === 'addon')
+  const acquire = registry?.acquire
+  const addonsAllowed = registry?.allowed === true
+  useEffect(() => (wantsApps && addonsAllowed ? acquire() : undefined), [wantsApps, addonsAllowed, acquire])
+  const choices = useMemo(() => widgetChoices(apps, { allowed: addonsAllowed, language }), [apps, addonsAllowed, language])
+  const appOf = (w) => apps.find(a => a.id === w.addon)
+  const addons = {
+    choices,
+    declOf: (w) => (w.type === 'addon' ? widgetDecl(appOf(w), w.widget, language) || undefined : undefined),
+    titleOf: (w) => localizedText(appOf(w), 'title', language) || addonDisplayName(w.addon),
+  }
+  const [removeProblem, setRemoveProblem] = useState(null)
+  const remove = async (id) => {
+    setRemoveProblem(null)
+    try {
+      await wk.save({ widgets: withoutWidget(wk.doc, id) }, { version: wk.doc.version })
+    } catch (e) {
+      setRemoveProblem(e.conflict ? { message: t('wellKnown.conflict'), errors: [] } : wellKnownProblem(e, t))
+      if (e.conflict) await wk.reload()
+    }
+  }
+  // The content height of each list and metric, as each reports it.
+  const [reported, setReported] = useState({})
+  const onUnits = useCallback((k, n) => setReported(r => (r[k] === n ? r : { ...r, [k]: n })), [])
+  const unitsOf = (w) => widgetUnits(w, reported, conversations?.length || 0)
+  const fed = (w) => w.type !== 'chats' && w.type !== 'page' && w.type !== 'addon'
+  const triggers = useHomeTriggers(widgets.some(w => fed(w) && w.source))
   if (!wk.doc) return null
-  const scheduled = scheduledCount(widgets.filter(w => w.type !== 'chats' && w.type !== 'page'), triggers.triggers)
+  const sizes = widgets.map(w => widgetSize(w, byKey.get(refKey(tileRef(w)))?.page, addons.declOf(w)))
+  const scheduled = scheduledCount(widgets.filter(fed), triggers.triggers)
+
+  const bar = editing ? (
+        <LayoutEditor wk={wk} onDone={() => setEditing(false)} cols={cols} eligible={eligible} byKey={byKey} areaPages={areaPages} areaOn={own.pageAreaOn} unitsOf={unitsOf} addons={addons} />
+      ) : (
+        <div className="wk-layoutbar">
+          <button type="button" className="dk-btn dk-btn--ghost dk-btn--sm" onClick={() => setEditing(true)} data-testid="home-edit-layout"><Icon name="pencil" /> {t('wellKnown.home.editLayout')}</button>
+          <button type="button" className="wk-linkbtn" onClick={onAsk} data-testid="home-ask-layout"><Icon name="sparkles" /> {t('wellKnown.home.ask')}</button>
+          {scheduled > 0 && <span className="wk-src" data-testid="home-schedule-note"><Icon name="clock" /> {t('wellKnown.home.footer.scheduleNote', { count: scheduled })}</span>}
+        </div>
+      )
 
   return (
-    <div className="wk-home" data-testid="home-widgets" ref={box}>
+    <div className="wk-home" data-testid="home-widgets" ref={holdBox}>
       {wk.doc.exists && !wk.doc.valid && (
         <p className="wk-note wk-note--warn" role="status"><Icon name="warning" /> {t(wk.doc.fallback ? 'wellKnown.home.invalidFallback' : 'wellKnown.home.invalid')}</p>
       )}
       {widgets.length > 0 && (
-        <div className="wk-widgets">
-          {widgets.map(w => (w.type === 'chats'
+        <PackedGrid sizes={sizes} units={widgets.map(unitsOf)} cols={cols} testId="home-widget-grid">
+          {widgets.map((w, i) => (w.type === 'chats'
             ? <ChatsWidget key={w.id} w={w} conversations={conversations} onResume={onResume} />
             : w.type === 'page'
-              ? <PageTile key={w.id} w={w} listed={listedPage(w)} onFix={fix} />
-              : <DataWidget key={w.id} w={w} triggers={triggers} />))}
-        </div>
+              ? <PageTile key={w.id} w={w} size={sizes[i]} listed={listedPage(w)} onFix={fix} />
+              : w.type === 'addon'
+                ? <AddonWidget key={w.id} w={w} size={sizes[i]} onUnits={onUnits} onRemove={remove} />
+                : <DataWidget key={w.id} w={w} triggers={triggers} onUnits={onUnits} />))}
+        </PackedGrid>
       )}
-      {editing ? (
-        <LayoutEditor wk={wk} onDone={() => setEditing(false)} />
-      ) : (
-        <div className="wk-layoutbar">
-          <button type="button" className="dk-btn dk-btn--secondary dk-btn--sm" onClick={() => setEditing(true)} data-testid="home-edit-layout"><Icon name="pencil" /> {t('wellKnown.home.editLayout')}</button>
-          <button type="button" className="wk-linkbtn" onClick={onAsk} data-testid="home-ask-layout"><Icon name="sparkles" /> {t('wellKnown.home.ask')}</button>
-          {scheduled > 0 && <span className="wk-src" data-testid="home-schedule-note"><Icon name="clock" /> {t('wellKnown.home.footer.scheduleNote', { count: scheduled })}</span>}
-        </div>
-      )}
+      {removeProblem && <div className="wk-note wk-note--error" role="alert"><Icon name="alert-circle" /><div><p>{removeProblem.message}</p><ProblemDetails errors={removeProblem.errors} /></div></div>}
+      {barSlot ? createPortal(bar, barSlot) : bar}
     </div>
   )
 }

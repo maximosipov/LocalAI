@@ -4,7 +4,7 @@ import { Link, Navigate, useLocation, useOutletContext, useSearchParams } from '
 import { useTranslation } from 'react-i18next'
 import { settingsApi, resourcesApi, brandingApi } from '../utils/api'
 import { useBranding } from '../contexts/BrandingContext'
-import { Button, EmptyState, LoadError, SkeletonRows } from '../components/ui'
+import { Button, Callout, EmptyState, LoadError, SearchField, SkeletonRows } from '../components/ui'
 import { HubHeader } from '../components/hub/HubHeader'
 import UnsavedChangesGuard from '../components/UnsavedChangesGuard'
 import HomeUndoToast from '../components/home/HomeUndoToast'
@@ -14,6 +14,12 @@ import AddonUpgradeSettings from '../components/settings/AddonUpgradeSettings'
 import ConnectorFilesSettings from '../components/settings/ConnectorFilesSettings'
 import OwnerBuiltinToolsSection from '../components/settings/OwnerBuiltinToolsSection'
 import PendingBar from '../components/settings/PendingBar'
+import PromptCacheStatus from '../components/settings/PromptCacheStatus'
+import StorageSection from '../components/settings/StorageSection'
+import { localizeField } from '../components/settings/localizeField'
+import ClusterSettings from '../components/cluster/ClusterSettings'
+import { useHubAuth } from '../components/hub/useHubAuth'
+import { matchSections } from '../utils/clusterSettings'
 import HistorySheet from '../components/settings/HistorySheet'
 import Icon from '../components/Icon'
 import { useAddonsWithSettings } from '../addons/useAddonRegistry'
@@ -23,12 +29,13 @@ import { apiUrl } from '../utils/basePath'
 import { LEGACY_NETWORK_HASH, addonSettingsAddress, legacySectionTarget } from '../utils/addonSettings'
 import { NETWORK_POLICY, TOOL_PROVIDERS, hasControl, ownedByControl } from '../addons/hostControls'
 import { formatBytes } from '../utils/format'
+import { reclaimSaveError, storageFieldError } from '../utils/storageReclaim'
 import {
-  FIELDS, GROUPS, OLD_SECTIONS, FIELD_BY_KEY, getValue, setValue, isChanged, hasDefault, searchFields, normalizeLoaded,
+  FIELDS, GROUPS, OLD_SECTIONS, FIELD_BY_KEY, BLOCKS, getValue, setValue, isChanged, hasDefault, searchFields, normalizeLoaded, layoutFields,
 } from '../utils/settingsSchema'
 import {
-  pendingChanges, visibleChanges, runChecks, payloadFor, historyEntries,
-  loadHistory, appendHistory, clearHistory,
+  pendingChanges, visibleChanges, runChecks, storageChecks, payloadFor, historyEntries,
+  loadHistory, appendHistory, clearHistory, isMemoryConflict, withMemoryRevision,
 } from '../utils/settingsPending'
 import './settings.css'
 
@@ -36,14 +43,20 @@ const UNDO_MS = 10000
 // The Add-ons group is not a group of runtime settings: it lists the add-ons
 // that have settings, each a link to the Settings tab of its details.
 const ADDONS_GROUP = 'addons'
+// The Cluster group draws the cluster settings form, which keeps its own
+// settings and saves itself (see components/cluster). It exists only when the
+// cluster is enabled, and it sits after "Swarm and sharing" in the rail.
+const CLUSTER_GROUP = 'cluster'
 
-function AddonsGroup({ items }) {
+function AddonsGroup({ items, owner, children }) {
   const { t, i18n } = useTranslation('admin')
   return (
     <section aria-labelledby="st-group-title" data-testid="settings-addons">
       <h2 className="st-h2" id="st-group-title">{t('settings.addons.title')}<span className="st-sub">{t('settings.addons.hint')}</span></h2>
-      <p className="st-note">{t('settings.addons.intro')}</p>
-      <ul className="st-addons">
+      {owner}
+      {children?.length > 0 && <div className="st-list">{children}</div>}
+      {items.length > 0 && <p className="st-note st-addons__intro">{t('settings.addons.intro')}</p>}
+      {items.length > 0 && <ul className="st-addons">
         {items.map(({ app, usable }) => {
           const title = localizedText(app, 'title', i18n.language) || app.id
           const description = localizedText(app, 'description', i18n.language)
@@ -61,7 +74,7 @@ function AddonsGroup({ items }) {
             </li>
           )
         })}
-      </ul>
+      </ul>}
     </section>
   )
 }
@@ -97,8 +110,8 @@ function MemoryNow({ resources, settings, onRefresh }) {
   let total = 0
   let label = 'Memory'
   if (resources?.gpus?.length > 0) {
-    used = resources.gpus.reduce((n, g) => n + (g.used || 0), 0)
-    total = resources.gpus.reduce((n, g) => n + (g.total || 0), 0)
+    used = resources.gpus.reduce((n, g) => n + (g.used_vram || 0), 0)
+    total = resources.gpus.reduce((n, g) => n + (g.total_vram || 0), 0)
     label = resources.gpus.length > 1 ? `GPU memory (${resources.gpus.length} GPUs)` : 'GPU memory'
   } else if (resources?.ram) {
     used = resources.ram.used || 0
@@ -134,6 +147,9 @@ function MemoryNow({ resources, settings, onRefresh }) {
 export default function Settings() {
   const { addToast } = useOutletContext()
   const { t } = useTranslation('admin')
+  const { t: tc } = useTranslation('cluster')
+  const { features, featuresLoaded } = useHubAuth()
+  const clusterOn = features.distributed === true
   const branding = useBranding()
   const [settings, setSettings] = useState(null)
   const [initial, setInitial] = useState(null)
@@ -148,15 +164,25 @@ export default function Settings() {
   // server settings of its feature use it, with the block's id as the hash.
   const [group, setGroup] = useState(() => {
     const asked = params.get('group')
-    return asked === ADDONS_GROUP || GROUPS.some(g => g.id === asked) ? asked : GROUPS[0].id
+    return asked === ADDONS_GROUP || asked === CLUSTER_GROUP || GROUPS.some(g => g.id === asked) ? asked : GROUPS[0].id
   })
   const [query, setQuery] = useState('')
+  // A link to the Cluster group on a server that has no cluster opens the first group.
+  useEffect(() => {
+    if (featuresLoaded && !clusterOn && group === CLUSTER_GROUP) setGroup(GROUPS[0].id)
+  }, [featuresLoaded, clusterOn, group])
   const [showDiff, setShowDiff] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [history, setHistory] = useState(loadHistory)
   const [undo, setUndo] = useState(null)
   const [busyAsset, setBusyAsset] = useState(null)
   const searchRef = useRef(null)
+  // The server's refusal of a storage setting, shown by the field and in the
+  // Apply bar until the person edits again. The version re-reads the storage
+  // figures after a save.
+  const [storageError, setStorageError] = useState(null)
+  const [storageVersion, setStorageVersion] = useState(0)
+  const localize = useCallback((f) => localizeField(f, t), [t])
 
   const fetchResources = useCallback(async () => {
     try { setResources(await resourcesApi.get()) } catch { /* the memory line says it is unavailable */ }
@@ -190,7 +216,7 @@ export default function Settings() {
 
   const changes = useMemo(() => pendingChanges(initial, settings), [initial, settings])
   const visible = useMemo(() => visibleChanges(changes), [changes])
-  const checks = useMemo(() => (settings ? runChecks(changes, initial, settings) : []), [changes, initial, settings])
+  const checks = useMemo(() => (settings ? [...runChecks(changes, initial, settings), ...storageChecks(changes, localize, t)] : []), [changes, initial, settings, localize, t])
   const pendingKeys = useMemo(() => new Set(visible.map(c => c.field.key)), [visible])
   const isDirty = visible.length > 0
 
@@ -201,7 +227,8 @@ export default function Settings() {
   const assets = useMemo(() => ({
     state: (kind) => {
       const url = { logo: branding.logoUrl, logo_horizontal: branding.logoHorizontalUrl, favicon: branding.faviconUrl }[kind] || ''
-      return { url, custom: !!url && url.startsWith('/branding/asset/'), busy: busyAsset === kind }
+      // An image of an add-on is under the same route but cannot be reset here.
+      return { url, custom: !!url && url.startsWith('/branding/asset/') && !url.includes('?v=addon-'), busy: busyAsset === kind }
     },
     upload: async (kind, file) => {
       setBusyAsset(kind)
@@ -228,31 +255,42 @@ export default function Settings() {
   const apply = async () => {
     if (!isDirty || saving) return
     setSaving(true)
+    setStorageError(null)
     try {
       const body = payloadFor(changes, settings)
-      await settingsApi.save(body)
+      const reply = await settingsApi.save(body)
       const before = initial
-      let applied = settings
-      // The server makes the real token when it is sent 0; read it back so the
-      // field does not keep showing the placeholder.
-      if (body.p2p_token === '0') {
-        try {
-          const fresh = await settingsApi.get()
-          applied = { ...settings, p2p_token: fresh.p2p_token || '' }
-          setSettings(prev => ({ ...prev, p2p_token: fresh.p2p_token || '' }))
-        } catch { /* the field keeps what was typed; a reload shows the token */ }
-      }
-      setInitial(structuredClone(applied))
+      // The next save of a memory setting names the revision this one made.
+      const saved = withMemoryRevision(settings, reply)
+      setSettings(saved)
+      setInitial(structuredClone(saved))
       setHistory(appendHistory(historyEntries(changes)))
+      setStorageVersion(v => v + 1)
       // Name and tagline reach the sidebar, footer and tab title without a reload.
       branding.refresh()
       // The undo toast is the confirmation: a second toast would sit on it.
       setUndo({ changes, before, id: Date.now() })
     } catch (err) {
-      addToast(t('settings.saveFailed', { message: err.message }), 'error')
+      failedSave(err)
     } finally {
       setSaving(false)
     }
+  }
+
+  // A save from a stale read of the cluster memory settings is refused: show
+  // the values in force now and ask to apply again.
+  const failedSave = (err) => {
+    if (isMemoryConflict(err)) {
+      addToast(t('settings.memoryConflict'), 'warning')
+      loadSettings()
+      return
+    }
+    const refused = reclaimSaveError(err)
+    if (refused) {
+      setStorageError(refused)
+      return
+    }
+    addToast(t('settings.saveFailed', { message: err.message }), 'error')
   }
 
   // Undo is a second save of the values the server held before. It is not a
@@ -271,19 +309,20 @@ export default function Settings() {
     }
     const restoredInitial = restore(initial)
     try {
-      await settingsApi.save(payloadFor(entry.changes, restoredInitial))
-      setInitial(restoredInitial)
-      setSettings(restore)
+      const reply = await settingsApi.save(payloadFor(entry.changes, restoredInitial))
+      setInitial(withMemoryRevision(restoredInitial, reply))
+      setSettings(prev => withMemoryRevision(restore(prev), reply))
       const reverted = entry.changes.map(c => ({ ...c, from: c.to, to: c.from }))
       setHistory(appendHistory(historyEntries(reverted)))
+      setStorageVersion(v => v + 1)
       branding.refresh()
       addToast('Previous values saved again', 'success')
     } catch (err) {
-      addToast(t('settings.saveFailed', { message: err.message }), 'error')
+      failedSave(err)
     }
   }
 
-  const discard = () => { setSettings(structuredClone(initial)); setShowDiff(false) }
+  const discard = () => { setSettings(structuredClone(initial)); setShowDiff(false); setStorageError(null) }
 
   const revertEntry = (entry) => {
     const field = FIELD_BY_KEY[entry.key]
@@ -294,7 +333,16 @@ export default function Settings() {
     setGroup(field.group)
   }
 
-  const onChange = (next) => setSettings(next)
+  const onChange = (next) => { setSettings(next); setStorageError(null) }
+
+  const switchOnReclaim = (category) => {
+    // After the dialog has given the focus back to its opener.
+    requestAnimationFrame(() => {
+      const control = document.getElementById(`st-reclaim_${category}_enabled`)
+      control?.scrollIntoView({ block: 'center' })
+      control?.focus()
+    })
+  }
 
   // The sections of add-ons were at the end of this page, under the anchor
   // #ad-section-<addon>-<contribution>. That address opens the add-on's
@@ -304,19 +352,19 @@ export default function Settings() {
   const toolLinks = new Set(addonSettings.filter(x => x.usable && hasControl(x.app, TOOL_PROVIDERS)).map(x => x.app.id))
   if (location.hash === LEGACY_NETWORK_HASH) {
     // The network block moved to the page of the add-on that runs commands.
-    if (!addonsSettled) return <div className="page page--wide st-page"><SkeletonRows /></div>
+    if (!addonsSettled) return <div className="page page--medium st-page"><SkeletonRows /></div>
     if (networkApps.length > 0) return <Navigate to={addonSettingsAddress(networkApps[0].id)} replace />
   }
   if (legacy) {
     // Wait for the list, so an add-on id with a dash is found whole.
-    if (!addonsSettled) return <div className="page page--wide st-page"><SkeletonRows /></div>
+    if (!addonsSettled) return <div className="page page--medium st-page"><SkeletonRows /></div>
     return <Navigate to={addonSettingsAddress(legacy)} replace />
   }
 
-  if (loading) return <div className="page page--wide st-page"><SkeletonRows /></div>
+  if (loading) return <div className="page page--medium st-page"><SkeletonRows /></div>
   if (!settings) {
     return (
-      <div className="page page--wide st-page">
+      <div className="page page--medium st-page">
         <h1 className="dk-sr-only">{t('settings.title')}</h1>
         <LoadError title={t('settings.loadFailedTitle')} error={loadError} onRetry={loadSettings} />
       </div>
@@ -324,29 +372,58 @@ export default function Settings() {
   }
 
   const searching = query.trim().length > 0
-  // A setting that a host control draws is on the add-on's page, not here.
-  const results = searching ? searchFields(query, settings).filter(f => !ownedByControl(f.key) && !(settings.addon_host_settings_authority && f.key === 'auto_upgrade_addons')) : []
-  const withDefaults = FIELDS.filter(f => hasDefault(f) && !ownedByControl(f.key) && !(settings.addon_host_settings_authority && f.key === 'auto_upgrade_addons'))
+  // A setting that a host control draws is on the add-on's page, not here. In
+  // distributed mode a frontend never reclaims models, so it has no settings
+  // for it.
+  const onPage = f => !ownedByControl(f.key)
+    && !(settings.addon_host_settings_authority && f.key === 'auto_upgrade_addons')
+    && !(clusterOn && f.category === 'models')
+  const results = searching ? searchFields(query, settings, localize).filter(onPage) : []
+  const withDefaults = FIELDS.filter(f => hasDefault(f) && onPage(f))
   const changedFromDefault = withDefaults.filter(f => isChanged(f, settings)).length
-  const showAddons = addonSettings.length > 0
+  // The Add-ons group always exists: it holds the add-on settings of the host
+  // (updates, connector files) next to the list of add-ons with settings.
+  const showAddons = true
   const onAddons = group === ADDONS_GROUP && showAddons
-  const pageFields = FIELDS.filter(f => !ownedByControl(f.key) && !(settings.addon_host_settings_authority && f.key === 'auto_upgrade_addons')).length
-  const groupFields = onAddons ? [] : FIELDS.filter(f => f.group === group && !ownedByControl(f.key) && !(settings.addon_host_settings_authority && f.key === 'auto_upgrade_addons'))
+  const onCluster = group === CLUSTER_GROUP && clusterOn
+  // The sections of the cluster form that a search finds.
+  const clusterFound = searching && clusterOn ? matchSections(query, id => `${tc(`${id}.title`)} ${tc('group.title')}`) : []
+  const shown = results.length + clusterFound.length
+  const pageFields = FIELDS.filter(onPage).length
+  const addonFields = FIELDS.filter(f => f.group === ADDONS_GROUP && onPage(f))
+  const groupFields = onAddons || onCluster ? [] : FIELDS.filter(f => f.group === group && onPage(f))
   const active = GROUPS.find(g => g.id === group) || GROUPS[0]
-
-  const countFor = (g) => FIELDS.filter(f => f.group === g.id && !ownedByControl(f.key) && !(settings.addon_host_settings_authority && f.key === 'auto_upgrade_addons') && isChanged(f, settings)).length
-  const draftIn = (g) => FIELDS.some(f => f.group === g.id && pendingKeys.has(f.key))
-
-  const renderField = (field, showWhere) => (
-    <SettingField
-      key={field.key} field={field} settings={settings} onChange={onChange} assets={assets}
-      showWhere={showWhere} pending={pendingKeys.has(field.key)}
-    />
+  const clusterButton = clusterOn && (
+    <button
+      key={CLUSTER_GROUP} type="button" className="st-group"
+      aria-current={!searching && onCluster ? 'true' : undefined}
+      data-group={CLUSTER_GROUP}
+      onClick={() => { setQuery(''); setGroup(CLUSTER_GROUP) }}
+    >
+      <span className="st-group__label">{tc('group.title')}</span>
+    </button>
   )
 
+  const countFor = (g) => FIELDS.filter(f => f.group === g.id && onPage(f) && isChanged(f, settings)).length
+  const draftIn = (g) => FIELDS.some(f => f.group === g.id && pendingKeys.has(f.key))
+
+  const renderField = (field, showWhere) => {
+    const problem = pendingKeys.has(field.key) ? storageFieldError(field, getValue(field, settings)) : ''
+    const refused = storageError?.key === field.key ? storageError.message : null
+    return (
+      <SettingField
+        key={field.key} field={localize(field)} settings={settings} onChange={onChange} assets={assets}
+        showWhere={showWhere} pending={pendingKeys.has(field.key)}
+        error={problem ? t(`storage.errors.${problem}`) : refused}
+      />
+    )
+  }
+  const groupText = (g) => (g.i18n ? { label: t(`${g.i18n}.label`), hint: t(`${g.i18n}.hint`) } : g)
+
   let lastWas = null
+  let lastBlock = null
   return (
-    <div className="page page--wide st-page" data-testid="settings-page">
+    <div className="page page--medium st-page" data-testid="settings-page">
       <UnsavedChangesGuard when={isDirty} />
 
       {/* The header above says what the page does; the title is a section
@@ -355,15 +432,11 @@ export default function Settings() {
       <HubHeader supporting={<p className="st-lede">{t('settings.subtitle')}. Edits wait here until you apply them.</p>} />
 
       <div className="st-bar">
-        <div className="dk-input-icon st-search">
-          <Icon name="search" className="dk-icon" />
-          <input
-            ref={searchRef} className="dk-input" type="search" value={query}
-            aria-label={`Search all ${pageFields} settings`} placeholder={`Search all ${pageFields} settings`}
-            onChange={e => setQuery(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Escape' && query) { e.preventDefault(); setQuery('') } }}
-          />
-        </div>
+        <SearchField
+          ref={searchRef} className="st-search" value={query} onChange={setQuery}
+          label={`Search all ${pageFields} settings`}
+          onKeyDown={e => { if (e.key === 'Escape' && query) { e.preventDefault(); setQuery('') } }}
+        />
         <p className="st-bar__count" data-testid="settings-changed-count">
           <strong className="st-bar__n">{changedFromDefault}</strong> changed from default
         </p>
@@ -372,20 +445,21 @@ export default function Settings() {
 
       <div className="st-layout">
         <nav className="st-groups" aria-label="Setting groups">
-          {GROUPS.map(g => {
+          {GROUPS.flatMap(g => {
             const n = countFor(g)
-            return (
+            const button = (
               <button
                 key={g.id} type="button" className="st-group"
                 aria-current={!searching && group === g.id ? 'true' : undefined}
                 data-group={g.id}
                 onClick={() => { setQuery(''); setGroup(g.id) }}
               >
-                <span className="st-group__label">{g.label}</span>
+                <span className="st-group__label">{groupText(g).label}</span>
                 {draftIn(g) && <span className="dk-dot dk-dot--warn" title="Has a draft" role="img" aria-label="Has a draft" />}
                 {n > 0 && <span className="st-group__count" title={`${n} changed from default`}>{n}<span className="dk-sr-only"> changed from default</span></span>}
               </button>
             )
+            return g.id === 'swarm' && clusterButton ? [button, clusterButton] : [button]
           })}
           {showAddons && (
             <button
@@ -395,7 +469,8 @@ export default function Settings() {
               onClick={() => { setQuery(''); setGroup(ADDONS_GROUP) }}
             >
               <span className="st-group__label">{t('settings.addons.title')}</span>
-              <span className="st-group__count" title={t('settings.addons.count', { count: addonSettings.length })}>{addonSettings.length}<span className="dk-sr-only"> {t('settings.addons.count', { count: addonSettings.length })}</span></span>
+              {draftIn({ id: ADDONS_GROUP }) && <span className="dk-dot dk-dot--warn" title="Has a draft" role="img" aria-label="Has a draft" />}
+              {addonSettings.length > 0 && <span className="st-group__count" title={t('settings.addons.count', { count: addonSettings.length })}>{addonSettings.length}<span className="dk-sr-only"> {t('settings.addons.count', { count: addonSettings.length })}</span></span>}
             </button>
           )}
         </nav>
@@ -404,46 +479,88 @@ export default function Settings() {
           {searching ? (
             <section aria-label="Search results">
               <h2 className="st-h2" data-testid="settings-results-title">
-                {results.length === 0 ? 'No settings found' : `${results.length} ${results.length === 1 ? 'setting' : 'settings'} for “${query.trim()}”`}
-                {results.length > 0 && <span className="st-sub">across all groups</span>}
+                {shown === 0 ? 'No settings found' : `${shown} ${shown === 1 ? 'setting' : 'settings'} for “${query.trim()}”`}
+                {shown > 0 && <span className="st-sub">across all groups</span>}
               </h2>
-              {results.length === 0 ? (
+              {shown === 0 ? (
                 <EmptyState
                   variant="no-results"
                   body={<>Nothing matches. Try a word from the setting&apos;s name, its description, its key, or the section it used to be in, such as {OLD_SECTIONS.watchdog}.</>}
                   actions={<Button variant="ghost" size="sm" onClick={() => setQuery('')}>Clear search</Button>}
                 />
               ) : (
-                <div className="st-list" data-testid="settings-results">{results.map(f => renderField(f, true))}</div>
+                <>
+                  {results.length > 0 && <div className="st-list" data-testid="settings-results">{results.map(f => renderField(f, true))}</div>}
+                  {clusterFound.length > 0 && (
+                    <div className="st-cluster-results" data-testid="settings-cluster-results">
+                      <h3 className="st-h3">{tc('group.title')}</h3>
+                      <ClusterSettings sections={clusterFound} />
+                    </div>
+                  )}
+                </>
               )}
             </section>
           ) : onAddons ? (
-            <AddonsGroup items={addonSettings} />
+            <AddonsGroup
+              items={addonSettings}
+              owner={settings.addon_host_settings_authority && <><AddonUpgradeSettings /><ConnectorFilesSettings /></>}
+            >
+              {addonFields.map(f => renderField(f, false))}
+            </AddonsGroup>
+          ) : onCluster ? (
+            <section aria-labelledby="st-group-title" data-testid="settings-cluster">
+              <h2 className="st-h2" id="st-group-title">{tc('group.title')}<span className="st-sub">{tc('group.hint')}</span></h2>
+              <ClusterSettings />
+            </section>
+          ) : group === 'storage' ? (
+            <section aria-labelledby="st-group-title">
+              <h2 className="st-h2" id="st-group-title">{groupText(active).label}<span className="st-sub">{groupText(active).hint}</span></h2>
+              <StorageSection
+                distributed={clusterOn} ready={featuresLoaded} version={storageVersion}
+                renderField={f => renderField(f, false)} onSwitchOn={switchOnReclaim}
+              />
+            </section>
           ) : (
             <section aria-labelledby="st-group-title">
               <h2 className="st-h2" id="st-group-title">{active.label}<span className="st-sub">{active.hint}</span></h2>
-              {group === 'backends' && settings.addon_host_settings_authority && <AddonUpgradeSettings />}
-              {group === 'backends' && settings.addon_host_settings_authority && <ConnectorFilesSettings />}
+              {group === 'memory' && settings.memory_scope === 'cluster' && (
+                <Callout testId="settings-memory-cluster">{t('settings.memoryCluster')}</Callout>
+              )}
               {group === 'memory' && <MemoryNow resources={resources} settings={settings} onRefresh={fetchResources} />}
               {group === 'access' && (
-                <p className="st-note">Sign-in, users, invites and per-user API keys are under Users and keys when authentication is on.</p>
+                <p className="st-note">Sign-in, users, invites and per-user API keys are under Access when authentication is on.</p>
               )}
               {group === 'tools' && (settings.addon_host_settings_authority
                 ? <OwnerBuiltinToolsSection settings={settings} onChange={onChange} addonLinks={toolLinks} />
                 : <BuiltinToolsSection settings={settings} onChange={onChange} addonLinks={toolLinks} />)}
               {group === 'tools' && networkApps.length > 0 && <ControlledElsewhere apps={networkApps} />}
               <div className="st-list">
-                {groupFields.filter(f => f.custom !== group).map(f => {
-                  const head = group === 'agents' && f.was !== lastWas ? OLD_SECTIONS[f.was] : null
+                {layoutFields(groupFields.filter(f => f.custom !== group)).map(item => {
+                  if (item.advanced) {
+                    // The advanced limits of a block: closed unless one of
+                    // them differs from its default or waits to be applied.
+                    const open = item.advanced.some(f => isChanged(f, settings) || pendingKeys.has(f.key))
+                    return (
+                      <details key={`${item.block}-advanced`} className="st-advanced" open={open || undefined} data-testid={`settings-advanced-${item.block}`}>
+                        <summary className="st-advanced__summary">{BLOCKS[item.block]?.advanced || 'Advanced'}</summary>
+                        <div className="st-list">{item.advanced.map(f => <div key={f.key} className="st-item">{renderField(f, false)}</div>)}</div>
+                      </details>
+                    )
+                  }
+                  const f = item.field
+                  let head = group === 'agents' && f.was !== lastWas ? OLD_SECTIONS[f.was] : null
                   lastWas = f.was
+                  if (f.block && f.block !== lastBlock) head = BLOCKS[f.block]?.label || head
+                  lastBlock = f.block
                   return (
-                    <div key={f.key} className="st-item">
+                    <div key={f.key} className="st-item" data-block={f.block || undefined}>
                       {head && <h3 className="st-h3">{head}</h3>}
                       {renderField(f, false)}
                     </div>
                   )
                 })}
               </div>
+              {group === 'memory' && <PromptCacheStatus addToast={addToast} />}
             </section>
           )}
         </div>
@@ -451,14 +568,16 @@ export default function Settings() {
 
       {isDirty && (
         <PendingBar
-          changes={visible} checks={checks} saving={saving} showDiff={showDiff}
+          changes={visible.map(c => ({ ...c, field: localize(c.field) }))} checks={checks} saving={saving} showDiff={showDiff}
           onToggleDiff={() => setShowDiff(v => !v)} onApply={apply} onDiscard={discard}
+          error={storageError?.message}
+          note={visible.some(c => c.field.group === 'storage') ? t('storage.pendingNote') : null}
         />
       )}
 
       {historyOpen && (
         <HistorySheet
-          entries={history} onRevert={revertEntry} onClose={() => setHistoryOpen(false)}
+          entries={history} onRevert={revertEntry} onClose={() => setHistoryOpen(false)} localize={localize}
           onClear={() => setHistory(clearHistory())}
         />
       )}

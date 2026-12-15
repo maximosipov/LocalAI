@@ -3,16 +3,20 @@ package collections
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	"github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/core/http/tlsconf"
 )
 
 const (
@@ -129,6 +133,48 @@ var _ = Describe("the per-user service", func() {
 		Expect(s.httpClient).To(BeNil(), "an operator key was set, but the service still uses the in-process client")
 	})
 
+	It("calls the API over TLS and pins its certificate when the server serves TLS", func() {
+		m, err := tlsconf.SelfSigned("", time.Now())
+		Expect(err).ToNot(HaveOccurred())
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "pong") }))
+		srv.TLS = m.Config()
+		srv.StartTLS()
+		DeferCleanup(srv.Close)
+		_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+		Expect(err).ToNot(HaveOccurred())
+
+		cfg := config.NewApplicationConfig()
+		cfg.DataPath = GinkgoT().TempDir()
+		cfg.APIAddress = ":" + port
+		cfg.TLSFingerprint = m.Fingerprint
+		cfg.Collections.APIKey = "operator-key"
+		s, err := New(cfg, nil)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(s.apiURL).To(Equal("https://127.0.0.1:" + port))
+		Expect(s.httpClient).ToNot(BeNil())
+		resp, err := s.httpClient.Get(s.apiURL + "/ping")
+		Expect(err).ToNot(HaveOccurred(), "the pinned local certificate is trusted")
+		_ = resp.Body.Close()
+
+		other, err := tlsconf.SelfSigned("", time.Now())
+		Expect(err).ToNot(HaveOccurred())
+		cfg.TLSFingerprint = other.Fingerprint
+		s, err = New(cfg, nil)
+		Expect(err).ToNot(HaveOccurred())
+		_, err = s.httpClient.Get(s.apiURL + "/ping")
+		Expect(err).To(HaveOccurred(), "another certificate is refused")
+	})
+
+	It("keeps plain HTTP for the API when TLS is off", func() {
+		cfg := config.NewApplicationConfig()
+		cfg.DataPath = GinkgoT().TempDir()
+		cfg.APIAddress = ":8080"
+		cfg.Collections.APIKey = "operator-key"
+		s, err := New(cfg, nil)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(s.apiURL).To(Equal("http://127.0.0.1:8080"))
+	})
+
 	It("resets a collection to empty and keeps it", func() {
 		cfg := config.NewApplicationConfig()
 		cfg.DataPath = GinkgoT().TempDir()
@@ -149,6 +195,44 @@ var _ = Describe("the per-user service", func() {
 		// It takes uploads again.
 		_, err = s.UploadForUser(context.Background(), userA, "notes", "b.txt", strings.NewReader("again"))
 		Expect(err).ToNot(HaveOccurred(), "upload after the reset")
+	})
+
+	It("deletes a collection with its entries and files", func() {
+		cfg := config.NewApplicationConfig()
+		cfg.DataPath = GinkgoT().TempDir()
+		cfg.Collections.VectorEngine = "chromem"
+		cfg.Collections.EmbeddingModel = "embed"
+		s, err := New(cfg, nil, WithHTTPClient(embeddingClient()))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(s.CreateForUser(userA, "notes")).To(Succeed())
+		Expect(s.CreateForUser(userA, "keep")).To(Succeed())
+		key, err := s.UploadForUser(context.Background(), userA, "notes", "a.txt", strings.NewReader("hello there"))
+		Expect(err).ToNot(HaveOccurred())
+		file, err := s.EntryFilePathForUser(userA, "notes", key)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(file).To(BeAnExistingFile())
+
+		Expect(s.DeleteForUser(userA, "notes")).To(Succeed())
+		names, err := s.ListForUser(userA)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(names).To(Equal([]string{"keep"}), "collections after the delete")
+		Expect(file).ToNot(BeAnExistingFile(), "the file of the entry")
+		_, err = s.ListEntriesForUser(userA, "notes")
+		Expect(err).To(HaveOccurred(), "the deleted collection is not found")
+
+		// The name is free again, and the new collection starts empty.
+		Expect(s.CreateForUser(userA, "notes")).To(Succeed())
+		entries, err := s.ListEntriesForUser(userA, "notes")
+		Expect(err).ToNot(HaveOccurred())
+		Expect(entries).To(BeEmpty())
+	})
+
+	It("does not delete a collection of another user", func() {
+		s, _ := newService()
+		Expect(s.CreateForUser(userA, "notes")).To(Succeed())
+		Expect(s.DeleteForUser(userB, "notes")).ToNot(Succeed())
+		names, _ := s.ListForUser(userA)
+		Expect(names).To(Equal([]string{"notes"}))
 	})
 
 	It("lists an empty list, not nil", func() {

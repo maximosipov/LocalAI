@@ -2,7 +2,10 @@ import { useState, useEffect, useCallback } from 'react'
 import { nodesApi } from '../../utils/api'
 import LoadingSpinner from '../LoadingSpinner'
 import { formatVRAM } from './nodeStatus'
+import { nodeWeightError, DEFAULT_NODE_WEIGHT } from './nodeWeight'
 import Icon from '../Icon'
+import { Button, Tag } from '../ui'
+import './nodes.css'
 
 /**
  * Inline editor for a node's per-model replica capacity.
@@ -144,17 +147,72 @@ export default function CapacityEditor({ node, loadedModelCounts, onUpdate, conf
     }
   }, [node, onUpdate, addToast])
 
+  // Routing weight: relative priority of this node (integer >= 1, default 100).
+  // Heavier nodes are preferred and carry proportionally more in-flight work.
+  const currentWeight = node.node_weight || DEFAULT_NODE_WEIGHT
+  const weightIsOverride = !!node.node_weight_manually_set
+  const [weightEditing, setWeightEditing] = useState(false)
+  const [weightDraft, setWeightDraft] = useState(String(currentWeight))
+  const [weightSaving, setWeightSaving] = useState(false)
+  const [weightResetting, setWeightResetting] = useState(false)
+  const weightErr = weightEditing ? nodeWeightError(weightDraft) : ''
+
+  useEffect(() => {
+    if (!weightEditing) setWeightDraft(String(currentWeight))
+  }, [currentWeight, weightEditing])
+
+  const cancelWeight = useCallback(() => {
+    setWeightEditing(false)
+    setWeightDraft(String(currentWeight))
+  }, [currentWeight])
+
+  const saveWeight = useCallback(async () => {
+    if (nodeWeightError(weightDraft)) return
+    const value = parseInt(weightDraft, 10)
+    if (value === currentWeight) {
+      setWeightEditing(false)
+      return
+    }
+    setWeightSaving(true)
+    try {
+      await nodesApi.updateWeight(node.id, value)
+      addToast(`Weight set to ${value} on ${node.name}`, 'success')
+      setWeightEditing(false)
+      onUpdate?.(value)
+    } catch (err) {
+      addToast(`Could not change weight: ${err.message || err}`, 'error')
+    } finally {
+      setWeightSaving(false)
+    }
+  }, [weightDraft, currentWeight, node, onUpdate, addToast])
+
+  const onWeightKeyDown = (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveWeight() }
+    else if (e.key === 'Escape') { e.preventDefault(); cancelWeight() }
+  }
+
+  const resetWeight = useCallback(async () => {
+    setWeightResetting(true)
+    try {
+      await nodesApi.resetWeight(node.id)
+      addToast(`Weight reset to ${DEFAULT_NODE_WEIGHT} on ${node.name}`, 'success')
+      onUpdate?.(null)
+    } catch (err) {
+      addToast(`Could not reset weight: ${err.message || err}`, 'error')
+    } finally {
+      setWeightResetting(false)
+    }
+  }, [node, onUpdate, addToast])
+
   return (
     <div className="stack">
-    <div style={{
-      display: 'flex', alignItems: 'flex-start', gap: 'var(--spacing-md)',
-    }}>
-      <Icon name="layers" style={{ color: 'var(--color-text-muted)', marginTop: 3 }} />
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--spacing-sm)', flexWrap: 'wrap' }}>
+    <div className="cap-row">
+      <Icon name="layers" className="cap-row__icon" />
+      <div className="cap-row__body">
+        <div className="cap-row__line">
           <label
             htmlFor={`capacity-${node.id}`}
-            style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--color-text-primary)' }}
+            className="cap-row__label"
           >
             Max replicas per model
           </label>
@@ -170,29 +228,14 @@ export default function CapacityEditor({ node, loadedModelCounts, onUpdate, conf
                 onKeyDown={onKeyDown}
                 autoFocus
                 aria-describedby={`capacity-hint-${node.id}`}
-                style={{
-                  width: 72, padding: '4px 8px', borderRadius: 'var(--radius-sm)',
-                  border: '1px solid var(--color-border)', background: 'var(--color-bg-primary)',
-                  fontFamily: 'var(--font-mono)', fontSize: '0.8125rem',
-                  color: 'var(--color-text-primary)',
-                }}
+                className="dk-input cap-row__input cap-row__input--num"
               />
-              <button
-                className="btn btn-primary btn-sm min-h-control"
-                onClick={save}
-                disabled={saving}
-                aria-label="Save replica capacity"
-              >
+              <Button variant="primary" size="sm" onClick={save} disabled={saving} aria-label="Save replica capacity">
                 {saving ? <LoadingSpinner size="xs" /> : <><Icon name="check" /> Save</>}
-              </button>
-              <button
-                className="btn btn-secondary btn-sm min-h-control"
-                onClick={cancel}
-                disabled={saving}
-                aria-label="Cancel"
-              >
+              </Button>
+              <Button size="sm" onClick={cancel} disabled={saving} aria-label="Cancel">
                 Cancel
-              </button>
+              </Button>
             </>
           ) : (
             <>
@@ -202,49 +245,32 @@ export default function CapacityEditor({ node, loadedModelCounts, onUpdate, conf
                 {current}
               </span>
               {isOverride && (
-                <span
+                <Tag
+                  tone="warn"
                   title="This value was set from the UI. It will persist across worker restarts until you click Reset."
-                  style={{
-                    display: 'inline-block', fontSize: '0.6875rem', padding: '1px 6px',
-                    borderRadius: 'var(--radius-sm)', fontWeight: 500,
-                    background: 'var(--color-bg-primary)',
-                    border: '1px solid var(--color-warning, #d97706)',
-                    color: 'var(--color-warning, #d97706)',
-                  }}
                 >
                   override
-                </span>
+                </Tag>
               )}
-              <button
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="pencil"
                 onClick={() => setEditing(true)}
                 aria-label={`Edit replica capacity (currently ${current})`}
                 title="Change replica capacity for this node"
-                style={{
-                  display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-                  minWidth: 32, minHeight: 32, padding: 4, borderRadius: 'var(--radius-sm)',
-                  border: '1px solid var(--color-border-subtle)',
-                  background: 'transparent', color: 'var(--color-text-muted)', cursor: 'pointer',
-                }}
-              >
-                <Icon name="pencil" />
-              </button>
+              />
               {isOverride && (
-                <button
-                  onClick={reset}
-                  disabled={resetting}
-                  aria-label="Clear admin override and let the worker flag apply"
-                  title="Clear override; the worker's --max-replicas-per-model flag will apply on the next re-registration"
-                  className="btn btn-secondary btn-sm min-h-control"
-                >
+                <Button size="sm" onClick={reset} disabled={resetting} aria-label="Clear admin override and let the worker flag apply" title="Clear override; the worker's --max-replicas-per-model flag will apply on the next re-registration">
                   {resetting ? <LoadingSpinner size="xs" /> : <><Icon name="undo" /> Reset</>}
-                </button>
+                </Button>
               )}
             </>
           )}
         </div>
         <div
           id={`capacity-hint-${node.id}`}
-          style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', marginTop: 4, lineHeight: 1.4 }}
+          className="cap-row__hint"
         >
           {isOverride
             ? <>Set from here. <strong>Reset</strong> to use the worker's default.</>
@@ -253,15 +279,13 @@ export default function CapacityEditor({ node, loadedModelCounts, onUpdate, conf
       </div>
     </div>
 
-    <div style={{
-      display: 'flex', alignItems: 'flex-start', gap: 'var(--spacing-md)',
-    }}>
-      <Icon name="cpu" style={{ color: 'var(--color-text-muted)', marginTop: 3 }} />
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--spacing-sm)', flexWrap: 'wrap' }}>
+    <div className="cap-row">
+      <Icon name="cpu" className="cap-row__icon" />
+      <div className="cap-row__body">
+        <div className="cap-row__line">
           <label
             htmlFor={`vram-budget-${node.id}`}
-            style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--color-text-primary)' }}
+            className="cap-row__label"
           >
             VRAM budget
           </label>
@@ -277,29 +301,14 @@ export default function CapacityEditor({ node, loadedModelCounts, onUpdate, conf
                 onKeyDown={onBudgetKeyDown}
                 autoFocus
                 aria-describedby={`vram-budget-hint-${node.id}`}
-                style={{
-                  width: 140, padding: '4px 8px', borderRadius: 'var(--radius-sm)',
-                  border: '1px solid var(--color-border)', background: 'var(--color-bg-primary)',
-                  fontFamily: 'var(--font-mono)', fontSize: '0.8125rem',
-                  color: 'var(--color-text-primary)',
-                }}
+                className="dk-input cap-row__input cap-row__input--text"
               />
-              <button
-                className="btn btn-primary btn-sm min-h-control"
-                onClick={saveBudget}
-                disabled={budgetSaving}
-                aria-label="Save VRAM budget"
-              >
+              <Button variant="primary" size="sm" onClick={saveBudget} disabled={budgetSaving} aria-label="Save VRAM budget">
                 {budgetSaving ? <LoadingSpinner size="xs" /> : <><Icon name="check" /> Save</>}
-              </button>
-              <button
-                className="btn btn-secondary btn-sm min-h-control"
-                onClick={cancelBudget}
-                disabled={budgetSaving}
-                aria-label="Cancel"
-              >
+              </Button>
+              <Button size="sm" onClick={cancelBudget} disabled={budgetSaving} aria-label="Cancel">
                 Cancel
-              </button>
+              </Button>
             </>
           ) : (
             <>
@@ -316,38 +325,96 @@ export default function CapacityEditor({ node, loadedModelCounts, onUpdate, conf
                   {formatVRAM(budgetBytes)} / {formatVRAM(node.total_vram)}
                 </span>
               )}
-              <button
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="pencil"
                 onClick={() => setBudgetEditing(true)}
                 aria-label={`Edit VRAM budget (currently ${hasBudget ? currentBudget : 'none'})`}
                 title="Change the VRAM allocation budget for this node"
-                style={{
-                  display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-                  minWidth: 32, minHeight: 32, padding: 4, borderRadius: 'var(--radius-sm)',
-                  border: '1px solid var(--color-border-subtle)',
-                  background: 'transparent', color: 'var(--color-text-muted)', cursor: 'pointer',
-                }}
-              >
-                <Icon name="pencil" />
-              </button>
+              />
               {hasBudget && (
-                <button
-                  onClick={clearBudget}
-                  disabled={budgetClearing}
-                  aria-label="Clear the VRAM budget for this node"
-                  title="Clear the VRAM budget; this node's full VRAM becomes available again"
-                  className="btn btn-secondary btn-sm min-h-control"
-                >
+                <Button size="sm" onClick={clearBudget} disabled={budgetClearing} aria-label="Clear the VRAM budget for this node" title="Clear the VRAM budget; this node's full VRAM becomes available again">
                   {budgetClearing ? <LoadingSpinner size="xs" /> : <><Icon name="undo" /> Clear</>}
-                </button>
+                </Button>
               )}
             </>
           )}
         </div>
         <div
           id={`vram-budget-hint-${node.id}`}
-          style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)', marginTop: 4, lineHeight: 1.4 }}
+          className="cap-row__hint"
         >
           Cap how much of this node's VRAM the scheduler may allocate. Accepts a percentage or a size (e.g. 80% or 12GB).
+        </div>
+      </div>
+    </div>
+    <div className="cap-row">
+      <Icon name="scale" className="cap-row__icon" />
+      <div className="cap-row__body">
+        <div className="cap-row__line">
+          <label
+            htmlFor={`node-weight-${node.id}`}
+            className="cap-row__label"
+          >
+            Routing weight
+          </label>
+          {weightEditing ? (
+            <>
+              <input
+                id={`node-weight-${node.id}`}
+                type="number"
+                min={1}
+                step={1}
+                value={weightDraft}
+                disabled={weightSaving}
+                onChange={(e) => setWeightDraft(e.target.value)}
+                onKeyDown={onWeightKeyDown}
+                autoFocus
+                aria-invalid={!!weightErr}
+                aria-describedby={`node-weight-hint-${node.id}`}
+                className="dk-input cap-row__input cap-row__input--num"
+              />
+              <Button variant="primary" size="sm" onClick={saveWeight} disabled={weightSaving || !!weightErr} aria-label="Save routing weight">
+                {weightSaving ? <LoadingSpinner size="xs" /> : <><Icon name="check" /> Save</>}
+              </Button>
+              <Button size="sm" onClick={cancelWeight} disabled={weightSaving} aria-label="Cancel">
+                Cancel
+              </Button>
+            </>
+          ) : (
+            <>
+              <span className="cell-mono text-sub">{currentWeight}</span>
+              {weightIsOverride && (
+                <Tag
+                  tone="warn"
+                  title="This value was set from the UI. It will persist across worker restarts until you click Reset."
+                >
+                  override
+                </Tag>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                icon="pencil"
+                onClick={() => setWeightEditing(true)}
+                aria-label={`Edit routing weight (currently ${currentWeight})`}
+                title="Change the routing weight of this node"
+              />
+              {weightIsOverride && (
+                <Button size="sm" onClick={resetWeight} disabled={weightResetting} aria-label="Reset the routing weight to the default" title={`Reset to ${DEFAULT_NODE_WEIGHT}; the worker's own weight applies again on its next re-registration`}>
+                  {weightResetting ? <LoadingSpinner size="xs" /> : <><Icon name="undo" /> Reset</>}
+                </Button>
+              )}
+            </>
+          )}
+        </div>
+        <div
+          id={`node-weight-hint-${node.id}`}
+          className={weightErr ? 'cap-row__hint text-error' : 'cap-row__hint'}
+          role={weightErr ? 'alert' : undefined}
+        >
+          {weightErr || `Relative priority, a whole number of 1 or higher (default ${DEFAULT_NODE_WEIGHT}). A node with twice the weight is preferred and takes about twice the load. Applies to the next request.`}
         </div>
       </div>
     </div>
